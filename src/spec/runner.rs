@@ -22,6 +22,7 @@ use std::collections::HashMap;
 
 use crate::env::MapInfo;
 use crate::insn::{BpfInsn, MemSize};
+use crate::tnum::Tnum;
 
 use super::helper::{SpecArg, SpecRet, dynptr_slots_of, spec_helper};
 use super::state::{SPEC_SLOTS, SPEC_STACK_SIZE, SpecFrame, SpecStack, SpecState, Spill};
@@ -79,7 +80,7 @@ impl Default for SpecLimits {
 /// The exact value of a spec scalar, when its interval is a point.
 fn spec_const(v: SpecValue) -> Option<u64> {
     match v {
-        SpecValue::Scalar { lo, hi } if lo == hi => Some(lo),
+        SpecValue::Scalar { lo, hi, .. } if lo == hi => Some(lo),
         _ => None,
     }
 }
@@ -116,10 +117,43 @@ pub(crate) fn verify_spec_limited(
         visited: HashMap::new(),
         loop_heads,
         next_ref_id: 0x4000_0000,
+        aux_ptr_types: vec![None; program.len()],
         limits: *limits,
         prog_type,
     };
     runner.run()
+}
+
+/// Pointer-type identity recorded per memory instruction (mirrors the
+/// kernel's `save_aux_ptr_type` / `reg_type_mismatch_ok`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpecAuxPtrKind {
+    Stack,
+    Ctx,
+    Map,
+    MapValue,
+    MapValueOrNull,
+    Mem,
+    MemOrNull,
+}
+
+impl SpecAuxPtrKind {
+    fn allows_mismatch(self) -> bool {
+        !matches!(self, SpecAuxPtrKind::Ctx)
+    }
+}
+
+fn spec_ptr_kind(v: SpecValue) -> Option<SpecAuxPtrKind> {
+    match v {
+        SpecValue::PtrToStack { .. } => Some(SpecAuxPtrKind::Stack),
+        SpecValue::PtrToCtx { .. } => Some(SpecAuxPtrKind::Ctx),
+        SpecValue::PtrToMap { .. } => Some(SpecAuxPtrKind::Map),
+        SpecValue::PtrToMapValue { .. } => Some(SpecAuxPtrKind::MapValue),
+        SpecValue::PtrToMapValueOrNull { .. } => Some(SpecAuxPtrKind::MapValueOrNull),
+        SpecValue::PtrToMem { .. } => Some(SpecAuxPtrKind::Mem),
+        SpecValue::PtrToMemOrNull { .. } => Some(SpecAuxPtrKind::MemOrNull),
+        SpecValue::Scalar { .. } | SpecValue::Uninit => None,
+    }
 }
 
 struct SpecRunner<'a> {
@@ -132,6 +166,10 @@ struct SpecRunner<'a> {
     /// Back-edge targets: the pc of every jump whose target is
     /// strictly below the jump (kernel loop heads).
     loop_heads: Vec<u32>,
+    /// Per-pc memory-access pointer type (kernel
+    /// `insn_aux_data[pc].ptr_type`, `save_aux_ptr_type`): the same
+    /// insn may not mix incompatible pointer types across paths.
+    aux_ptr_types: Vec<Option<SpecAuxPtrKind>>,
     next_ref_id: u32,
     limits: SpecLimits,
     /// The program type of the run (#135): selects the ctx model.
@@ -147,6 +185,20 @@ struct WorkItem {
 impl<'a> SpecRunner<'a> {
     fn failure(&self, pc: u32, msg: impl Into<String>) -> SpecVerdict {
         SpecVerdict::Reject(SpecFailure::new(pc, msg))
+    }
+
+    fn note_ptr_type(&mut self, pc: u32, kind: Option<SpecAuxPtrKind>) -> Option<SpecVerdict> {
+        let kind = kind?;
+        let prev = self.aux_ptr_types[pc as usize];
+        match prev {
+            None => {
+                self.aux_ptr_types[pc as usize] = Some(kind);
+                None
+            }
+            Some(prev) if prev == kind => None,
+            Some(prev) if prev.allows_mismatch() && kind.allows_mismatch() => None,
+            Some(_) => Some(self.failure(pc, "same insn cannot be used with different pointers")),
+        }
     }
 
     fn run(&mut self) -> SpecVerdict {
@@ -256,13 +308,14 @@ impl<'a> SpecRunner<'a> {
                                 format!("register r{src} is uninitialized (read by mov)"),
                             );
                         }
-                        SpecValue::Scalar { lo, hi } => {
+                        SpecValue::Scalar { lo, hi, tnum } => {
                             state.set_reg(
                                 dst,
-                                SpecValue::Scalar {
-                                    lo: lo & 0xffff_ffff,
-                                    hi: hi.min(0xffff_ffff),
-                                },
+                                SpecValue::scalar_with_tnum(
+                                    lo & 0xffff_ffff,
+                                    hi.min(0xffff_ffff),
+                                    tnum.subreg(),
+                                ),
                             );
                         }
                         other => {
@@ -608,19 +661,27 @@ impl<'a> SpecRunner<'a> {
                     offset,
                     size,
                     sign_extend,
-                } => match self.load(&mut state, pc, base, offset as i64, size, sign_extend) {
-                    Ok(v) => {
-                        state.set_reg(dst, v);
-                        self.push(&mut worklist, pc + 1, state);
+                } => {
+                    if let Some(v) = self.note_ptr_type(pc, spec_ptr_kind(state.reg(base))) {
+                        return v;
                     }
-                    Err(v) => return v,
-                },
+                    match self.load(&mut state, pc, base, offset as i64, size, sign_extend) {
+                        Ok(v) => {
+                            state.set_reg(dst, v);
+                            self.push(&mut worklist, pc + 1, state);
+                        }
+                        Err(v) => return v,
+                    }
+                }
                 BpfInsn::StMem {
                     src,
                     base,
                     offset,
                     size,
                 } => {
+                    if let Some(v) = self.note_ptr_type(pc, spec_ptr_kind(state.reg(base))) {
+                        return v;
+                    }
                     let value = state.reg(src);
                     match self.store(&mut state, pc, base, offset as i64, size, value) {
                         Ok(()) => self.push(&mut worklist, pc + 1, state),
@@ -633,6 +694,9 @@ impl<'a> SpecRunner<'a> {
                     offset,
                     size,
                 } => {
+                    if let Some(v) = self.note_ptr_type(pc, spec_ptr_kind(state.reg(base))) {
+                        return v;
+                    }
                     let v = SpecValue::const_scalar(imm as u64);
                     match self.store(&mut state, pc, base, offset as i64, size, v) {
                         Ok(()) => self.push(&mut worklist, pc + 1, state),
@@ -698,38 +762,46 @@ impl<'a> SpecRunner<'a> {
                     if offset % bytes != 0 {
                         return self.failure(pc, "misaligned atomic access");
                     }
+                    if let Some(v) = self.note_ptr_type(pc, spec_ptr_kind(state.reg(dst))) {
+                        return v;
+                    }
                     if state.reg(src) == SpecValue::Uninit {
                         return self.failure(pc, "atomic operand is uninitialized");
                     }
                     let mut old = SpecValue::unknown_scalar();
                     match state.reg(dst) {
-                        SpecValue::PtrToStack { lo, hi } => {
+                        SpecValue::PtrToStack { lo, hi, frameno } => {
                             let start = lo.saturating_add(offset);
                             let end = hi.saturating_add(offset).saturating_add(bytes);
                             if let Err(v) = self.check_stack_range(pc, start, end, bytes) {
                                 return v;
                             }
+                            let Some(frame_stack) = state.frame_stack_mut(frameno) else {
+                                return self.failure(pc, "atomic access through an inactive frame");
+                            };
                             // a full-slot spill gives the old value (the
                             // kernel propagates it, e.g. atomic_bounds)
                             if bytes == 8
                                 && lo == hi
                                 && let Some(slot) = slot_of(SPEC_STACK_SIZE as i64 + start)
-                                && let Some(spill) = state.cur.stack.spill[slot]
+                                && let Some(spill) = frame_stack.spill[slot]
                             {
                                 old = match spill {
-                                    Spill::Scalar { lo, hi } => SpecValue::Scalar { lo, hi },
+                                    Spill::Scalar { lo, hi, tnum } => {
+                                        SpecValue::scalar_with_tnum(lo, hi, tnum)
+                                    }
                                     Spill::Ptr(p) => p,
                                 };
                             }
                             for idx in
                                 (SPEC_STACK_SIZE as i64 + start)..(SPEC_STACK_SIZE as i64 + end)
                             {
-                                state.cur.stack.init[idx as usize] = true;
+                                frame_stack.init[idx as usize] = true;
                             }
                             for slot in (SPEC_STACK_SIZE as i64 + start) / 8
                                 ..((SPEC_STACK_SIZE as i64 + end - 1) / 8 + 1)
                             {
-                                state.cur.stack.spill[slot as usize] = None;
+                                frame_stack.spill[slot as usize] = None;
                             }
                         }
                         SpecValue::PtrToMapValue { lo, hi, size: v } => {
@@ -751,27 +823,35 @@ impl<'a> SpecRunner<'a> {
                     }
                     self.push(&mut worklist, pc + 1, state);
                 }
-                // JSET / JMP32 (#136): a constant-only test is decided
-                // statically (the kernel's is_branch_taken), otherwise
-                // both successors stay reachable
+                // JSET / JMP32 (#136): decided like the kernel's
+                // is_branch_taken (known-one bits in the tnum, or no
+                // possible overlap); otherwise the branches carry the
+                // kernel's bit refinement: a single-bit true test sets
+                // the bit, and the false branch clears the tested bits
                 BpfInsn::Jset { dst, src, offset } => {
                     let d = state.reg(dst);
                     let s = state.reg(src);
                     if d == SpecValue::Uninit || s == SpecValue::Uninit {
                         return self.failure(pc, "uninitialized register read by jset");
                     }
-                    match (spec_const(d), spec_const(s)) {
-                        (Some(d), Some(s)) => {
-                            let target = if (d & s) != 0 {
-                                branch_target(pc, offset)
-                            } else {
-                                pc + 1
-                            };
-                            self.push(&mut worklist, target, state);
-                        }
-                        _ => {
+                    match jset_verdict_spec(d, s) {
+                        Some(true) => {
                             self.push(&mut worklist, branch_target(pc, offset), state);
+                        }
+                        Some(false) => {
                             self.push(&mut worklist, pc + 1, state);
+                        }
+                        None => {
+                            let (td, ts) = refine_jset_taken(d, s);
+                            let mut t = state;
+                            t.set_reg(dst, td);
+                            t.set_reg(src, ts);
+                            self.push(&mut worklist, branch_target(pc, offset), t);
+                            let (fd, fs) = refine_jset_not_taken(d, s);
+                            let mut f = state;
+                            f.set_reg(dst, fd);
+                            f.set_reg(src, fs);
+                            self.push(&mut worklist, pc + 1, f);
                         }
                     }
                 }
@@ -780,18 +860,24 @@ impl<'a> SpecRunner<'a> {
                     if d == SpecValue::Uninit {
                         return self.failure(pc, "uninitialized register read by jset");
                     }
-                    match spec_const(d) {
-                        Some(d) => {
-                            let target = if (d & (imm as i64 as u64)) != 0 {
-                                branch_target(pc, offset)
-                            } else {
-                                pc + 1
-                            };
-                            self.push(&mut worklist, target, state);
+                    let mask = imm as i64 as u64;
+                    let s = SpecValue::const_scalar(mask);
+                    match jset_verdict_spec(d, s) {
+                        Some(true) => {
+                            self.push(&mut worklist, branch_target(pc, offset), state);
+                        }
+                        Some(false) => {
+                            self.push(&mut worklist, pc + 1, state);
                         }
                         None => {
-                            self.push(&mut worklist, branch_target(pc, offset), state);
-                            self.push(&mut worklist, pc + 1, state);
+                            let (td, _) = refine_jset_taken(d, s);
+                            let mut t = state;
+                            t.set_reg(dst, td);
+                            self.push(&mut worklist, branch_target(pc, offset), t);
+                            let (fd, _) = refine_jset_not_taken(d, s);
+                            let mut f = state;
+                            f.set_reg(dst, fd);
+                            self.push(&mut worklist, pc + 1, f);
                         }
                     }
                 }
@@ -1159,7 +1245,8 @@ impl<'a> SpecRunner<'a> {
                     };
                     match push_frame(&mut state.saved, caller) {
                         Ok(()) => {
-                            let mut callee = SpecFrame::callee();
+                            let next_frame = state.curframe + 1;
+                            let mut callee = SpecFrame::callee(next_frame);
                             callee.ret_pc = pc + 1;
                             for r in 1..=5 {
                                 callee.regs[r] = state.cur.regs[r];
@@ -1168,6 +1255,7 @@ impl<'a> SpecRunner<'a> {
                                 callee.regs[r] = state.cur.regs[r];
                             }
                             state.cur = callee;
+                            state.curframe = next_frame;
                             self.push(&mut worklist, target, state);
                         }
                         Err(_) => return self.failure(pc, "call depth exceeded (max call frames)"),
@@ -1189,44 +1277,40 @@ impl<'a> SpecRunner<'a> {
                 }
                 BpfInsn::Exit | BpfInsn::UnwindExit => {
                     let unwinds = matches!(*insn, BpfInsn::UnwindExit);
-                    // R0 must be a scalar (kernel check_return_code)
-                    match state.reg(0) {
-                        SpecValue::Uninit => {
-                            return self.failure(pc, "R0 is uninitialized at exit");
-                        }
-                        v if v.is_pointer() => {
-                            return self.failure(pc, "R0 is not a scalar value at exit");
-                        }
-                        _ => {}
-                    }
-                    // SP3: every acquired reference must be released
-                    if state.refs_cnt > 0 {
-                        return self.failure(
-                            pc,
-                            format!("unreleased reference id={} at exit", state.refs[0]),
-                        );
-                    }
                     if caller_exists(state.saved) {
-                        let return_pc = state.cur.ret_pc;
                         let return_value = state.cur.regs[0];
-                        let mut state_has_caller = state;
-                        let mut caller = pop_frame(&mut state_has_caller.saved).unwrap();
-                        caller.regs[0] = return_value;
-                        // the call clobbered the caller's argument
-                        // registers
-                        for r in 1..=5 {
-                            caller.regs[r] = SpecValue::Uninit;
-                        }
                         if matches!(return_value, SpecValue::PtrToStack { .. }) {
                             return self.failure(pc, "cannot return stack pointer to the caller");
                         }
-                        let mut state = state_has_caller;
+                        let return_pc = state.cur.ret_pc;
+                        let mut caller = pop_frame(&mut state.saved).unwrap();
+                        caller.regs[0] = return_value;
+                        for r in 1..=5 {
+                            caller.regs[r] = SpecValue::Uninit;
+                        }
+                        state.curframe = state.curframe.saturating_sub(1);
                         state.cur = caller;
                         state.unwound |= unwinds;
                         self.push(&mut worklist, return_pc, state);
                     } else {
-                        // main exit (or unwind_exit, which is an exit
-                        // in the main program) — this path is safe
+                        // Main exit: R0 must be a scalar (kernel
+                        // check_return_code) and every acquired
+                        // reference must be released (SP3)
+                        match state.reg(0) {
+                            SpecValue::Uninit => {
+                                return self.failure(pc, "R0 is uninitialized at exit");
+                            }
+                            v if v.is_pointer() => {
+                                return self.failure(pc, "R0 is not a scalar value at exit");
+                            }
+                            _ => {}
+                        }
+                        if state.refs_cnt > 0 {
+                            return self.failure(
+                                pc,
+                                format!("unreleased reference id={} at exit", state.refs[0]),
+                            );
+                        }
                         continue;
                     }
                 }
@@ -1273,6 +1357,27 @@ impl<'a> SpecRunner<'a> {
             }
             if op == Op::Sub {
                 if r.is_pointer() {
+                    // pointer subtraction is legal when both operands
+                    // share the same base/object (kernel
+                    // adjust_reg_min_max_vals: privileged pointer
+                    // subtraction yields an arbitrary scalar); check the
+                    // spec's provenance metadata before widening
+                    let same_base = match (d, r) {
+                        (
+                            SpecValue::PtrToMapValue { size: ds, .. },
+                            SpecValue::PtrToMapValue { size: rs, .. },
+                        ) => ds == rs,
+                        (
+                            SpecValue::PtrToStack { frameno: df, .. },
+                            SpecValue::PtrToStack { frameno: rf, .. },
+                        ) => df == rf,
+                        (SpecValue::PtrToCtx { .. }, SpecValue::PtrToCtx { .. }) => true,
+                        _ => false,
+                    };
+                    if same_base {
+                        state.set_reg(dst, SpecValue::unknown_scalar());
+                        return Ok(());
+                    }
                     return Err(self.failure(pc, "math between two pointers is not allowed (SUB)"));
                 }
                 // ptr -= scalar is legal for non-stack pointer bases
@@ -1292,7 +1397,7 @@ impl<'a> SpecRunner<'a> {
                 // only when the pointer IS R10 (lo == hi == 0). Any
                 // other PtrToStack has already moved off R10 by an add.
                 let is_stack = matches!(state.reg(dst), SpecValue::PtrToStack { .. });
-                let is_r10 = matches!(state.reg(dst), SpecValue::PtrToStack { lo: 0, hi: 0 });
+                let is_r10 = matches!(state.reg(dst), SpecValue::PtrToStack { lo: 0, hi: 0, .. });
                 if is_stack && is_r10 {
                     return Err(self.failure(pc, "subtraction from stack pointer is not allowed"));
                 }
@@ -1335,13 +1440,15 @@ impl<'a> SpecRunner<'a> {
         let rd = d.as_scalar().unwrap();
         let rs = r.as_scalar().unwrap();
         let out = alu_range(op, rd, rs);
-        state.set_reg(
-            dst,
-            SpecValue::Scalar {
-                lo: out.0,
-                hi: out.1,
-            },
-        );
+        let tnum = spec_alu_tnum(
+            op,
+            d.scalar_tnum().unwrap_or_else(Tnum::unknown),
+            r.scalar_tnum().unwrap_or_else(Tnum::unknown),
+            rs,
+            false,
+        )
+        .intersect(Tnum::from_range(out.0, out.1));
+        state.set_reg(dst, SpecValue::scalar_with_tnum(out.0, out.1, tnum));
         Ok(())
     }
 
@@ -1402,13 +1509,15 @@ impl<'a> SpecRunner<'a> {
         } else {
             out
         };
-        state.set_reg(
-            dst,
-            SpecValue::Scalar {
-                lo: out.0,
-                hi: out.1,
-            },
-        );
+        let tnum = spec_alu_tnum(
+            op,
+            d.scalar_tnum().unwrap_or_else(Tnum::unknown),
+            r.scalar_tnum().unwrap_or_else(Tnum::unknown),
+            r.as_scalar().unwrap(),
+            true,
+        )
+        .intersect(Tnum::from_range(out.0, out.1));
+        state.set_reg(dst, SpecValue::scalar_with_tnum(out.0, out.1, tnum));
         Ok(())
     }
 
@@ -1469,10 +1578,10 @@ impl<'a> SpecRunner<'a> {
         }
         let shifted = |lo: i64, hi: i64| (lo.saturating_add(slo), hi.saturating_add(shi));
         let result = match ptr {
-            SpecValue::PtrToStack { lo, hi } => {
+            SpecValue::PtrToStack { lo, hi, frameno } => {
                 let (lo, hi) = shifted(lo, hi);
                 self.check_sane_result_offset(pc, "stack", lo)?;
-                SpecValue::PtrToStack { lo, hi }
+                SpecValue::PtrToStack { lo, hi, frameno }
             }
             SpecValue::PtrToMapValue { lo, hi, size } => {
                 let (lo, hi) = shifted(lo, hi);
@@ -1523,7 +1632,7 @@ impl<'a> SpecRunner<'a> {
             ));
         }
         match state.reg(dst) {
-            SpecValue::PtrToStack { lo, hi } => {
+            SpecValue::PtrToStack { lo, hi, frameno } => {
                 let new_lo = lo.saturating_add(slo);
                 self.check_sane_result_offset(pc, "stack", new_lo)?;
                 state.set_reg(
@@ -1531,6 +1640,7 @@ impl<'a> SpecRunner<'a> {
                     SpecValue::PtrToStack {
                         lo: new_lo,
                         hi: hi.saturating_add(shi),
+                        frameno,
                     },
                 );
                 Ok(())
@@ -1590,29 +1700,33 @@ impl<'a> SpecRunner<'a> {
         // slot in R4; dynptr_read writes R1's buffer — both BEFORE the
         // call-clobber (they read the pre-call registers)
         if id == 197
-            && let SpecValue::PtrToStack { lo, hi } = state.reg(4)
+            && let SpecValue::PtrToStack { lo, hi, frameno } = state.reg(4)
             && lo == hi
         {
             let (s1, s2) = dynptr_slots_of(lo).ok_or_else(|| {
                 SpecVerdict::Reject(SpecFailure::new(pc, "dynptr slot out of frame"))
             })?;
-            state.cur.stack.dynptr[s1] = true;
-            state.cur.stack.dynptr[s2] = true;
-            mark_range_init(&mut state.cur.stack, lo, 16);
+            if let Some(stack) = state.frame_stack_mut(frameno) {
+                stack.dynptr[s1] = true;
+                stack.dynptr[s2] = true;
+                mark_range_init(stack, lo, 16);
+            }
         }
         if id == 201
-            && let SpecValue::PtrToStack { lo, hi } = state.reg(1)
+            && let SpecValue::PtrToStack { lo, hi, frameno } = state.reg(1)
             && lo == hi
         {
             let len = match state.reg(2) {
-                SpecValue::Scalar { lo, hi } if lo == hi => lo as i64,
+                SpecValue::Scalar { lo, hi, .. } if lo == hi => lo as i64,
                 _ => return Err(self.failure(pc, "dynptr_read length is not a constant")),
             };
             // the dst buffer must be fully inside the frame (SP2)
             if lo < -(SPEC_STACK_SIZE as i64) || lo + len > 0 {
                 return Err(self.failure(pc, "dynptr_read dst buffer out of the frame"));
             }
-            mark_range_init(&mut state.cur.stack, lo, len);
+            if let Some(stack) = state.frame_stack_mut(frameno) {
+                mark_range_init(stack, lo, len);
+            }
         }
         // ringbuf submit/discard releases the R1 reference (kernel
         // ARG_PTR_TO_MEM | OBJ_RELEASE)
@@ -1626,13 +1740,7 @@ impl<'a> SpecRunner<'a> {
             SpecRet::Zero => state.set_reg(0, SpecValue::const_scalar(0)),
             SpecRet::UnknownScalar => state.set_reg(0, SpecValue::unknown_scalar()),
             SpecRet::UnknownU32 => {
-                state.set_reg(
-                    0,
-                    SpecValue::Scalar {
-                        lo: 0,
-                        hi: u32::MAX as u64,
-                    },
-                );
+                state.set_reg(0, SpecValue::scalar_range(0, u32::MAX as u64));
             }
             SpecRet::MapValueOrNull => {
                 let size = match state.reg(1) {
@@ -1652,7 +1760,7 @@ impl<'a> SpecRunner<'a> {
                 self.next_ref_id += 1;
                 let id = self.next_ref_id;
                 let size = match state.reg(2) {
-                    SpecValue::Scalar { lo, hi } if lo == hi => lo as u32,
+                    SpecValue::Scalar { lo, hi, .. } if lo == hi => lo as u32,
                     _ => 0,
                 };
                 state.set_reg(0, SpecValue::PtrToMemOrNull { size, id });
@@ -1674,6 +1782,7 @@ impl<'a> SpecRunner<'a> {
                 *slot = Some(Spill::Scalar {
                     lo: 0,
                     hi: u64::MAX,
+                    tnum: Tnum::unknown(),
                 });
             }
         }
@@ -1695,7 +1804,7 @@ impl<'a> SpecRunner<'a> {
             SpecArg::PtrToMap => matches!(actual, SpecValue::PtrToMap { .. }),
             SpecArg::PtrToStack => matches!(actual, SpecValue::PtrToStack { .. }),
             SpecArg::PtrToStackInit { size } => {
-                if let SpecValue::PtrToStack { lo, hi } = actual
+                if let SpecValue::PtrToStack { lo, hi, frameno } = actual
                     && lo == hi
                 {
                     // determine the required size from the map metadata
@@ -1712,11 +1821,11 @@ impl<'a> SpecRunner<'a> {
                         size
                     };
                     let abs = SPEC_STACK_SIZE as i64 + lo;
-                    (0..(n as i64)).all(|i| {
-                        let idx = abs + i;
-                        idx >= 0
-                            && (idx as usize) < SPEC_STACK_SIZE
-                            && state.cur.stack.init[idx as usize]
+                    state.frame_stack(frameno).is_some_and(|stack| {
+                        (0..(n as i64)).all(|i| {
+                            let idx = abs + i;
+                            idx >= 0 && (idx as usize) < SPEC_STACK_SIZE && stack.init[idx as usize]
+                        })
                     })
                 } else {
                     false
@@ -1726,10 +1835,14 @@ impl<'a> SpecRunner<'a> {
             SpecArg::PtrToMapValue => matches!(actual, SpecValue::PtrToMapValue { .. }),
             SpecArg::PtrToMem => matches!(actual, SpecValue::PtrToMem { .. }),
             SpecArg::PtrToDynptr => {
-                if let SpecValue::PtrToStack { lo, hi } = actual
+                if let SpecValue::PtrToStack {
+                    lo, hi, frameno, ..
+                } = actual
                     && lo == hi
                 {
-                    matches!(dynptr_slots_of(lo), Some((s1, s2)) if state.cur.stack.dynptr[s1] && state.cur.stack.dynptr[s2])
+                    state.frame_stack(frameno).is_some_and(|stack| {
+                        matches!(dynptr_slots_of(lo), Some((s1, s2)) if stack.dynptr[s1] && stack.dynptr[s2])
+                    })
                 } else {
                     false
                 }
@@ -1737,7 +1850,7 @@ impl<'a> SpecRunner<'a> {
             SpecArg::PtrToDynptrW => {
                 // the write target: the slot must be in frame (the
                 // runner marks the slot initialized after the call)
-                if let SpecValue::PtrToStack { lo, hi } = actual
+                if let SpecValue::PtrToStack { lo, hi, .. } = actual
                     && lo == hi
                 {
                     dynptr_slots_of(lo).is_some()
@@ -1768,28 +1881,38 @@ impl<'a> SpecRunner<'a> {
         size: MemSize,
         value: SpecValue,
     ) -> Result<(), SpecVerdict> {
-        // (the spilled-value path below uses `value`; a lint keeps it
-        // used across branches)
-        let _ = &value;
         let base_v = state.reg(base);
         let bytes = size_bytes(size);
         match base_v {
-            SpecValue::PtrToStack { lo, hi } => {
+            SpecValue::PtrToStack { lo, hi, frameno } => {
                 let start = lo.saturating_add(off);
                 let end = hi.saturating_add(off).saturating_add(bytes as i64);
                 self.check_stack_range(pc, start, end, bytes as i64)?;
+                // kernel check_stack_write_fixed_off: writing a stack
+                // pointer into a caller frame is rejected ("cannot
+                // spill pointers to stack into stack frame of the
+                // caller")
+                if frameno != state.curframe && matches!(value, SpecValue::PtrToStack { .. }) {
+                    return Err(self.failure(
+                        pc,
+                        "cannot spill pointers to stack into stack frame of the caller",
+                    ));
+                }
+                let Some(frame_stack) = state.frame_stack_mut(frameno) else {
+                    return Err(self.failure(pc, "stack access through an inactive frame"));
+                };
                 // a full 8-byte spill or a plain byte write
                 if bytes == 8 && lo == hi {
                     let slot = slot_of(SPEC_STACK_SIZE as i64 + start).ok_or_else(|| {
                         SpecVerdict::Reject(SpecFailure::new(pc, "stack slot out of the frame"))
                     })?;
                     let spill = match value {
-                        SpecValue::Scalar { lo, hi } => Spill::Scalar { lo, hi },
+                        SpecValue::Scalar { lo, hi, tnum } => Spill::Scalar { lo, hi, tnum },
                         other => Spill::Ptr(other),
                     };
                     // a spill over an existing spill replaces it
-                    state.cur.stack.spill[slot] = Some(spill);
-                    mark_range_init(&mut state.cur.stack, start, 8);
+                    frame_stack.spill[slot] = Some(spill);
+                    mark_range_init(frame_stack, start, 8);
                     // the spilled scalar's bytes must land in the byte
                     // array: a narrow (sub-dword) load from a spilled
                     // slot reads through the bytes, not the spill (the
@@ -1798,13 +1921,12 @@ impl<'a> SpecRunner<'a> {
                     // zero, so `ldxb` of a spilled 0x…80 read 0 and
                     // downstream branches refined the wrong state
                     // (mseed-202608263555-76710).
-                    if let SpecValue::Scalar { lo, hi } = value
+                    if let SpecValue::Scalar { lo, hi, .. } = value
                         && lo == hi
                     {
                         let abs = SPEC_STACK_SIZE as i64 + start;
                         for i in 0..8 {
-                            state.cur.stack.bytes[(abs + i) as usize] =
-                                (lo >> (8 * i as u32)) as u8;
+                            frame_stack.bytes[(abs + i) as usize] = (lo >> (8 * i as u32)) as u8;
                         }
                     }
                     return Ok(());
@@ -1819,15 +1941,15 @@ impl<'a> SpecRunner<'a> {
                     if slot >= SPEC_SLOTS {
                         return Err(self.failure(pc, "stack slot out of the frame"));
                     }
-                    if matches!(state.cur.stack.spill[slot], Some(Spill::Ptr(_))) {
+                    if matches!(frame_stack.spill[slot], Some(Spill::Ptr(_))) {
                         return Err(
                             self.failure(pc, "attempt to corrupt spilled pointer (narrow write)")
                         );
                     }
-                    let had_spill = state.cur.stack.spill[slot].is_some();
+                    let had_spill = frame_stack.spill[slot].is_some();
                     // A partial write changes the bytes but no longer
                     // represents the previous full-width spill value.
-                    state.cur.stack.spill[slot] = None;
+                    frame_stack.spill[slot] = None;
                     // the privileged kernel rule: a 4-byte store to the
                     // LSB half of an empty slot initializes the slot's
                     // other half as unknown (save_register_state marks
@@ -1836,8 +1958,8 @@ impl<'a> SpecRunner<'a> {
                     if bytes == 4 && start.rem_euclid(8) == 0 && !had_spill {
                         for i in 4..8 {
                             let idx = abs + i;
-                            state.cur.stack.init[idx as usize] = true;
-                            state.cur.stack.bytes[idx as usize] = 0;
+                            frame_stack.init[idx as usize] = true;
+                            frame_stack.bytes[idx as usize] = 0;
                         }
                     }
                 } else {
@@ -1848,9 +1970,7 @@ impl<'a> SpecRunner<'a> {
                     let first = (SPEC_STACK_SIZE as i64 + start) / 8;
                     let last = (SPEC_STACK_SIZE as i64 + end - 1) / 8;
                     for slot in first..=last {
-                        if state
-                            .cur
-                            .stack
+                        if frame_stack
                             .spill
                             .get(slot as usize)
                             .is_some_and(|s| s.is_some())
@@ -1861,19 +1981,21 @@ impl<'a> SpecRunner<'a> {
                     for idx in (SPEC_STACK_SIZE as i64 + start).max(0)
                         ..(SPEC_STACK_SIZE as i64 + end).min(SPEC_STACK_SIZE as i64)
                     {
-                        state.cur.stack.init[idx as usize] = true;
-                        state.cur.stack.bytes[idx as usize] = 0;
+                        frame_stack.init[idx as usize] = true;
+                        frame_stack.bytes[idx as usize] = 0;
                     }
                     return Ok(());
                 }
                 for i in 0..bytes {
                     let idx = SPEC_STACK_SIZE as i64 + start + i as i64;
                     let b = match value {
-                        SpecValue::Scalar { lo, hi } if lo == hi => (lo >> (8 * i as u32)) as u8,
+                        SpecValue::Scalar { lo, hi, .. } if lo == hi => {
+                            (lo >> (8 * i as u32)) as u8
+                        }
                         _ => 0,
                     };
-                    state.cur.stack.init[idx as usize] = true;
-                    state.cur.stack.bytes[idx as usize] = b;
+                    frame_stack.init[idx as usize] = true;
+                    frame_stack.bytes[idx as usize] = b;
                 }
                 Ok(())
             }
@@ -1919,10 +2041,13 @@ impl<'a> SpecRunner<'a> {
         let base_v = state.reg(base);
         let bytes = size_bytes(size);
         match base_v {
-            SpecValue::PtrToStack { lo, hi } => {
+            SpecValue::PtrToStack { lo, hi, frameno } => {
                 let start = lo.saturating_add(off);
                 let end = hi.saturating_add(off).saturating_add(bytes as i64);
                 self.check_stack_range(pc, start, end, bytes as i64)?;
+                let Some(frame_stack) = state.frame_stack(frameno) else {
+                    return Err(self.failure(pc, "stack access through an inactive frame"));
+                };
                 if lo != hi {
                     // variable-offset stack read: EVERY byte any access
                     // could touch (the full [start, end) interval) must
@@ -1932,7 +2057,7 @@ impl<'a> SpecRunner<'a> {
                     let first = (SPEC_STACK_SIZE as i64 + start).max(0);
                     let last = (SPEC_STACK_SIZE as i64 + end).min(SPEC_STACK_SIZE as i64);
                     for idx in first..last {
-                        if !state.cur.stack.init[idx as usize] {
+                        if !frame_stack.init[idx as usize] {
                             return Err(self.failure(
                                 pc,
                                 "variable-offset stack read over uninitialized bytes",
@@ -1940,9 +2065,7 @@ impl<'a> SpecRunner<'a> {
                         }
                     }
                     for slot in first / 8..(last - 1) / 8 + 1 {
-                        if state
-                            .cur
-                            .stack
+                        if frame_stack
                             .spill
                             .get(slot as usize)
                             .is_some_and(|s| s.is_some())
@@ -1958,17 +2081,17 @@ impl<'a> SpecRunner<'a> {
                 // exact spill fill
                 if bytes == 8
                     && let Some(slot) = slot_of(SPEC_STACK_SIZE as i64 + start)
-                    && let Some(spill) = state.cur.stack.spill[slot]
+                    && let Some(spill) = frame_stack.spill[slot]
                 {
                     return Ok(match spill {
-                        Spill::Scalar { lo, hi } => SpecValue::Scalar { lo, hi },
+                        Spill::Scalar { lo, hi, tnum } => SpecValue::scalar_with_tnum(lo, hi, tnum),
                         Spill::Ptr(p) => p,
                     });
                 }
                 // narrow fill of a spilled pointer — rejected
                 if bytes < 8
                     && let Some(slot) = slot_of(SPEC_STACK_SIZE as i64 + start)
-                    && matches!(state.cur.stack.spill[slot], Some(Spill::Ptr(_)))
+                    && matches!(frame_stack.spill[slot], Some(Spill::Ptr(_)))
                 {
                     return Err(self.failure(
                         pc,
@@ -1979,10 +2102,10 @@ impl<'a> SpecRunner<'a> {
                 let mut v = 0u64;
                 for i in 0..bytes {
                     let idx = SPEC_STACK_SIZE as i64 + start + i as i64;
-                    if !state.cur.stack.init[idx as usize] {
+                    if !frame_stack.init[idx as usize] {
                         return Err(self.failure(pc, "stack read of uninitialized bytes"));
                     }
-                    v |= (state.cur.stack.bytes[idx as usize] as u64) << (8 * i as u32);
+                    v |= (frame_stack.bytes[idx as usize] as u64) << (8 * i as u32);
                 }
                 let v = apply_sign(v, bytes, sign_extend);
                 Ok(SpecValue::const_scalar(v))
@@ -1996,10 +2119,7 @@ impl<'a> SpecRunner<'a> {
                     Ok(crate::ctx::CtxAccess::Scalar) => Ok(if sign_extend {
                         SpecValue::unknown_scalar()
                     } else {
-                        SpecValue::Scalar {
-                            lo: 0,
-                            hi: width_max(bytes),
-                        }
+                        SpecValue::scalar_range(0, width_max(bytes))
                     }),
                     Ok(crate::ctx::CtxAccess::Pointer(field)) => Err(self.failure(
                         pc,
@@ -2179,14 +2299,15 @@ impl<'a> SpecRunner<'a> {
         target: u32,
         fall_pc: u32,
     ) -> SpecVerdict {
+        let base = state.reg(dst);
         for r in taken {
             let mut st = state;
-            st.cur.regs[dst as usize] = SpecValue::Scalar { lo: r.0, hi: r.1 };
+            st.cur.regs[dst as usize] = base.refine_scalar(r.0, r.1);
             self.push(worklist, target, st);
         }
         for r in fall {
             let mut st = state;
-            st.cur.regs[dst as usize] = SpecValue::Scalar { lo: r.0, hi: r.1 };
+            st.cur.regs[dst as usize] = base.refine_scalar(r.0, r.1);
             self.push(worklist, fall_pc, st);
         }
         SpecVerdict::Accept
@@ -2208,7 +2329,7 @@ impl<'a> SpecRunner<'a> {
     ) -> SpecVerdict {
         let d = state.cur.regs[dst as usize];
         match (d, src) {
-            (SpecValue::PtrToMapValueOrNull { size, id }, SpecValue::Scalar { lo, hi })
+            (SpecValue::PtrToMapValueOrNull { size, id }, SpecValue::Scalar { lo, hi, .. })
                 if lo == 0 && hi == 0 =>
             {
                 let mut t = state;
@@ -2255,7 +2376,7 @@ impl<'a> SpecRunner<'a> {
                 self.push(worklist, pc + 1, f);
                 SpecVerdict::Accept
             }
-            (SpecValue::PtrToMemOrNull { size, id }, SpecValue::Scalar { lo, hi })
+            (SpecValue::PtrToMemOrNull { size, id }, SpecValue::Scalar { lo, hi, .. })
                 if lo == 0 && hi == 0 =>
             {
                 let mut t = state;
@@ -2362,10 +2483,7 @@ fn negate_scalar(v: SpecValue) -> SpecValue {
         None => return SpecValue::unknown_scalar(),
     };
     let (nlo, nhi) = (shi.wrapping_neg(), slo.wrapping_neg());
-    SpecValue::Scalar {
-        lo: nlo as u64,
-        hi: nhi as u64,
-    }
+    SpecValue::scalar_range(nlo as u64, nhi as u64)
 }
 
 fn unsigned_cmp_refine(d: Range2, s: Range2, cmp: Cmp) -> (Vec<Range2>, Vec<Range2>) {
@@ -2589,6 +2707,104 @@ fn caller_exists(saved: [Option<SpecFrame>; 7]) -> bool {
     saved.iter().any(|f| f.is_some())
 }
 
+/// The tnum companion of [`alu_range`]: mirrors the kernel's bit-level
+/// transfer functions for the supported operators. The result is
+/// intersected with `Tnum::from_range` of the interval result by the
+/// caller, so an unmodelled operator (or an unrepresentable shift
+/// amount) degrades to the interval bound instead of losing soundness.
+fn spec_alu_tnum(op: Op, d: Tnum, s: Tnum, s_range: Range2, width32: bool) -> Tnum {
+    let (op_d, op_s) = if width32 {
+        (d.subreg(), s.subreg())
+    } else {
+        (d, s)
+    };
+    let raw = match op {
+        Op::Add => op_d.add(op_s),
+        Op::Sub => op_d.sub(op_s),
+        Op::And => op_d.and(op_s),
+        Op::Or => op_d.or(op_s),
+        Op::Xor => op_d.xor(op_s),
+        Op::Lsh if s_range.0 == s_range.1 && s_range.0 < if width32 { 32 } else { 64 } => {
+            op_d.lshift(s_range.0 as u32)
+        }
+        Op::Rsh if s_range.0 == s_range.1 && s_range.0 < if width32 { 32 } else { 64 } => {
+            op_d.rshift(s_range.0 as u32)
+        }
+        Op::Arsh if !width32 && s_range.0 == s_range.1 && s_range.0 < 64 => {
+            op_d.arshift(s_range.0 as u32)
+        }
+        // mul/div/mod/neg and variable shifts have no tnum rule in the
+        // spec; the interval-result intersection below still applies
+        _ => Tnum::unknown(),
+    };
+    if width32 { raw.subreg() } else { raw }
+}
+
+/// Decide `(dst & src) != 0` from the spec scalars' tnum and constant
+/// values (the kernel's `is_branch_taken` JSET case).
+fn jset_verdict_spec(d: SpecValue, s: SpecValue) -> Option<bool> {
+    if let (Some(dc), Some(sc)) = (spec_const(d), spec_const(s)) {
+        return Some((dc & sc) != 0);
+    }
+    let (Some(dt), Some(st)) = (d.scalar_tnum(), s.scalar_tnum()) else {
+        return None;
+    };
+    // a bit known 1 on both sides forces the AND nonzero
+    if (dt.value & !dt.mask) & (st.value & !st.mask) != 0 {
+        return Some(true);
+    }
+    // no bit can be 1 on both sides: the AND is always zero
+    if ((dt.value | dt.mask) & (st.value | st.mask)) == 0 {
+        return Some(false);
+    }
+    None
+}
+
+/// Refine both scalar operands on the taken side of `dst & src != 0`
+/// (kernel `regs_refine_cond_op` `BPF_JSET`): only a single-bit constant
+/// mask lets the verifier learn a definite bit.
+fn refine_jset_taken(d: SpecValue, s: SpecValue) -> (SpecValue, SpecValue) {
+    if let Some(mask) = spec_const(s)
+        && mask.count_ones() == 1
+    {
+        return (set_tnum_bits(d, mask), s);
+    }
+    if let Some(mask) = spec_const(d)
+        && mask.count_ones() == 1
+    {
+        return (d, set_tnum_bits(s, mask));
+    }
+    (d, s)
+}
+
+/// Refine both scalar operands on the false side of `dst & src != 0`:
+/// every bit of the constant mask is zero (kernel `BPF_JSET | BPF_X`).
+fn refine_jset_not_taken(d: SpecValue, s: SpecValue) -> (SpecValue, SpecValue) {
+    if let Some(mask) = spec_const(s) {
+        return (clear_tnum_bits(d, mask), s);
+    }
+    if let Some(mask) = spec_const(d) {
+        return (d, clear_tnum_bits(s, mask));
+    }
+    (d, s)
+}
+
+fn set_tnum_bits(v: SpecValue, bits: u64) -> SpecValue {
+    let SpecValue::Scalar { lo, hi, tnum } = v else {
+        return v;
+    };
+    let tnum = tnum.or(Tnum::constant(bits));
+    SpecValue::scalar_with_tnum(lo, hi, tnum)
+}
+
+fn clear_tnum_bits(v: SpecValue, bits: u64) -> SpecValue {
+    let SpecValue::Scalar { lo, hi, tnum } = v else {
+        return v;
+    };
+    let tnum = tnum.and(Tnum::constant(!bits));
+    SpecValue::scalar_with_tnum(lo, hi, tnum)
+}
+
 /// Sound interval ALU over wrapping u64 (32-bit inputs are already
 /// truncated — the result is zero-extended).
 fn alu_range(op: Op, d: Range2, s: Range2) -> Range2 {
@@ -2770,6 +2986,7 @@ mod tests {
             maps,
             visited: HashMap::new(),
             loop_heads: Vec::new(),
+            aux_ptr_types: vec![None; program.len()],
             next_ref_id: 0x4000_0000,
             limits: SpecLimits::default(),
             prog_type: crate::prog_type::ProgType::SocketFilter,
@@ -2780,6 +2997,7 @@ mod tests {
         SpecValue::Scalar {
             lo: lo as u64,
             hi: hi as u64,
+            tnum: crate::tnum::Tnum::from_range(lo as u64, hi as u64),
         }
     }
 
@@ -2836,7 +3054,14 @@ mod tests {
         for (lo, hi, accept) in cases {
             let addend = signed_range(lo, hi);
             let mut ptr_state = SpecState::initial();
-            ptr_state.set_reg(6, SpecValue::PtrToStack { lo: 0, hi: 0 });
+            ptr_state.set_reg(
+                6,
+                SpecValue::PtrToStack {
+                    lo: 0,
+                    hi: 0,
+                    frameno: 0,
+                },
+            );
             let result = runner.ptr_add(&mut ptr_state, 0, 6, addend);
             assert_eq!(
                 result.is_ok(),
@@ -2846,7 +3071,7 @@ mod tests {
             if accept {
                 assert_eq!(
                     ptr_state.reg(6),
-                    SpecValue::PtrToStack { lo, hi },
+                    SpecValue::PtrToStack { lo, hi, frameno: 0 },
                     "ptr_add range {lo}..{hi}"
                 );
             } else if let Err(SpecVerdict::Reject(f)) = result {
@@ -2862,7 +3087,11 @@ mod tests {
                 &mut scalar_state,
                 0,
                 6,
-                SpecValue::PtrToStack { lo: 0, hi: 0 },
+                SpecValue::PtrToStack {
+                    lo: 0,
+                    hi: 0,
+                    frameno: 0,
+                },
                 addend,
             );
             assert_eq!(
@@ -2873,14 +3102,21 @@ mod tests {
             if accept {
                 assert_eq!(
                     scalar_state.reg(6),
-                    SpecValue::PtrToStack { lo, hi },
+                    SpecValue::PtrToStack { lo, hi, frameno: 0 },
                     "scalar += pointer range {lo}..{hi}"
                 );
             }
         }
         // an unbounded/unsplittable interval stays rejected
         let mut state = SpecState::initial();
-        state.set_reg(6, SpecValue::PtrToStack { lo: 0, hi: 0 });
+        state.set_reg(
+            6,
+            SpecValue::PtrToStack {
+                lo: 0,
+                hi: 0,
+                frameno: 0,
+            },
+        );
         let result = runner.ptr_add(&mut state, 0, 6, SpecValue::unknown_scalar());
         assert!(
             matches!(result, Err(SpecVerdict::Reject(ref f)) if f.message.contains("unbounded min")),
@@ -2904,7 +3140,14 @@ mod tests {
             (-(max - 1), -(max - 2), false),
         ] {
             let mut state = SpecState::initial();
-            state.set_reg(6, SpecValue::PtrToStack { lo: -8, hi: -8 });
+            state.set_reg(
+                6,
+                SpecValue::PtrToStack {
+                    lo: -8,
+                    hi: -8,
+                    frameno: 0,
+                },
+            );
             let result = runner.ptr_add(&mut state, 0, 6, signed_range(lo, hi));
             assert_eq!(result.is_ok(), accept, "range {lo}..{hi}: {result:?}");
             if accept {
@@ -2913,6 +3156,7 @@ mod tests {
                     SpecValue::PtrToStack {
                         lo: lo - 8,
                         hi: hi - 8,
+                        frameno: 0,
                     }
                 );
             } else if let Err(SpecVerdict::Reject(f)) = result {
@@ -2944,7 +3188,11 @@ mod tests {
             &mut state,
             0,
             6,
-            SpecValue::PtrToStack { lo: -8, hi: -8 },
+            SpecValue::PtrToStack {
+                lo: -8,
+                hi: -8,
+                frameno: 0,
+            },
             signed_range(-(max - 1), -(max - 1)),
         );
         assert!(
@@ -3482,5 +3730,32 @@ mod tests {
             insn_bytes(0x95, 0, 1, 0, 0),
         ];
         assert!(reject_contains(&insns, "jump to unwind_goto at insn 2"));
+    }
+
+    #[test]
+    fn spec_jset_constant_false_skips_dead_path() {
+        // r0=0; r1=0; jset r1, 1 -> dead path reads uninit stack; fallthrough exits.
+        // The constant-false JSET must be decided without exploring the dead path (#172).
+        let v = run(&[
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 0),
+            insn_bytes(opcode::MOV_IMM, 1, 0, 0, 0),
+            insn_bytes(opcode::JSET_IMM, 1, 0, 1, 1),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+            insn_bytes(opcode::LD_STACK, 0, 10, -8, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+        ]);
+        assert!(matches!(v, SpecVerdict::Accept), "jset dead path: {v:?}");
+    }
+
+    #[test]
+    fn spec_pointer_difference_accepted() {
+        // r2 = r1; r1 -= r2; r0 = 1; exit — same-base pointer difference (#172)
+        let v = run(&[
+            insn_bytes(opcode::MOV_REG, 2, 1, 0, 0),
+            insn_bytes(opcode::SUB_REG, 1, 2, 0, 0),
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 1),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+        ]);
+        assert!(matches!(v, SpecVerdict::Accept), "ptr diff: {v:?}");
     }
 }

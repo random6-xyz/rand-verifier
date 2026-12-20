@@ -644,6 +644,84 @@ fn is_pointer(state: RegState) -> bool {
     !matches!(state, RegState::Uninit | RegState::Scalar(_))
 }
 
+/// The pointer-type identity the kernel records per memory
+/// instruction (`insn_aux_data[pc].ptr_type`, `save_aux_ptr_type`
+/// in check_load_mem / check_store_reg / check_atomic_rmw):
+/// one instruction may not be used with incompatible pointer types
+/// across branches or loop iterations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuxPtrKind {
+    Stack,
+    Ctx,
+    Map,
+    MapValue,
+    MapValueOrNull,
+    Mem,
+    MemOrNull,
+    BtfId,
+}
+
+impl AuxPtrKind {
+    /// Kernel `reg_type_mismatch_ok`: PTR_TO_CTX and PTR_TO_BTF_ID
+    /// require the exact same pointer type on every path; map/stack/
+    /// mem pointers may share an instruction.
+    fn allows_mismatch(self) -> bool {
+        !matches!(self, AuxPtrKind::Ctx | AuxPtrKind::BtfId)
+    }
+}
+
+fn aux_ptr_kind(reg: RegState) -> Option<AuxPtrKind> {
+    match reg {
+        RegState::PtrToStack { .. } => Some(AuxPtrKind::Stack),
+        RegState::PtrToCtx { .. } => Some(AuxPtrKind::Ctx),
+        RegState::PtrToMap { .. } => Some(AuxPtrKind::Map),
+        RegState::PtrToMapValue { .. } => Some(AuxPtrKind::MapValue),
+        RegState::PtrToMapValueOrNull { .. } => Some(AuxPtrKind::MapValueOrNull),
+        RegState::PtrToMem { .. } => Some(AuxPtrKind::Mem),
+        RegState::PtrToMemOrNull { .. } => Some(AuxPtrKind::MemOrNull),
+        RegState::PtrToBtfId { .. } => Some(AuxPtrKind::BtfId),
+        RegState::Uninit | RegState::Scalar(_) => None,
+    }
+}
+
+/// The base register of a memory instruction that `save_aux_ptr_type`
+/// records (loads, stores, atomic RMW).
+fn mem_access_base(insn: &BpfInsn) -> Option<u8> {
+    match insn {
+        BpfInsn::LdMem { base, .. }
+        | BpfInsn::StMem { base, .. }
+        | BpfInsn::StMemImm { base, .. } => Some(*base),
+        BpfInsn::Atomic { dst, .. } => Some(*dst),
+        _ => None,
+    }
+}
+
+fn note_aux_ptr_type(
+    pc: u32,
+    insn: &BpfInsn,
+    state: &VerifierState,
+    aux: &mut [Option<AuxPtrKind>],
+) -> Result<(), VerificationFailure> {
+    let Some(base) = mem_access_base(insn) else {
+        return Ok(());
+    };
+    let Some(kind) = aux_ptr_kind(state.regs[base as usize]) else {
+        return Ok(());
+    };
+    match aux[pc as usize] {
+        None => aux[pc as usize] = Some(kind),
+        Some(prev) if prev == kind => {}
+        Some(prev) if prev.allows_mismatch() && kind.allows_mismatch() => {}
+        Some(_) => {
+            return Err(VerificationFailure::new(
+                pc,
+                "same insn cannot be used with different pointers",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The shared exploration core: runs the worklist and collects the
 /// analyzed states per pc. Both public entry points are thin wrappers.
 fn verify_mini_core(
@@ -665,6 +743,9 @@ fn verify_mini_core(
     let mut checkpoints: Vec<Checkpoint> = Vec::new();
     // per-pc checkpoint indices (the kernel's per-insn state list)
     let mut visited: HashMap<u32, Vec<usize>> = HashMap::new();
+    // per-pc recorded memory-access pointer type (kernel
+    // insn_aux_data[].ptr_type)
+    let mut aux_ptr_type: Vec<Option<AuxPtrKind>> = vec![None; program.len()];
     // per-pc analyzed states — the input of the abstract↔concrete
     // coverage checker (#52)
     let mut analyzed: HashMap<u32, Vec<VerifierState>> = HashMap::new();
@@ -956,6 +1037,7 @@ fn verify_mini_core(
         }
 
         let nexts = successors(pc, insn, &item.state)?;
+        note_aux_ptr_type(pc, insn, &item.state, &mut aux_ptr_type)?;
         #[cfg(debug_assertions)]
         if std::env::var("RV_DBG_REFS").is_ok() && (matches!(insn, BpfInsn::Exit) || pc == 5) {
             eprintln!(
@@ -2343,5 +2425,51 @@ mod loop_fixed_point_tests {
         let subprogs = crate::cfg::add_subprog(&program).unwrap();
         let loop_heads = crate::cfg::check_cfg(&program, &subprogs).unwrap();
         assert!(verify_mini(&program, &loop_heads).is_ok());
+    }
+
+    #[test]
+    fn aux_ptr_type_rejects_ctx_mismatch_and_allows_map_mismatch() {
+        let mut state = VerifierState::initial();
+        let mut aux = [None];
+        let insn = BpfInsn::LdMem {
+            dst: 0,
+            base: 1,
+            offset: 0,
+            size: crate::insn::MemSize::DW,
+            sign_extend: false,
+        };
+        // r1 is PtrToCtx initially
+        note_aux_ptr_type(0, &insn, &state, &mut aux).unwrap();
+        state.regs[1] = RegState::PtrToStack {
+            min_offset: 0,
+            max_offset: 0,
+            align_off: 0,
+            frameno: 0,
+        };
+        let err = note_aux_ptr_type(0, &insn, &state, &mut aux).unwrap_err();
+        assert!(
+            err.message
+                .contains("same insn cannot be used with different pointers")
+        );
+
+        // map-value pointer changes are allowed (kernel reg_type_mismatch_ok)
+        let mut aux2 = [None];
+        let mut state2 = VerifierState::initial();
+        state2.regs[1] = RegState::PtrToMapValue {
+            min_offset: 0,
+            max_offset: 0,
+            align_off: 0,
+            value_size: 8,
+            id: 1,
+        };
+        note_aux_ptr_type(0, &insn, &state2, &mut aux2).unwrap();
+        state2.regs[1] = RegState::PtrToMapValue {
+            min_offset: 8,
+            max_offset: 8,
+            align_off: 0,
+            value_size: 8,
+            id: 2,
+        };
+        note_aux_ptr_type(0, &insn, &state2, &mut aux2).unwrap();
     }
 }

@@ -154,6 +154,25 @@ impl ScalarBounds {
         self.smin == 0 && self.smax == 0 && self.umin == 0 && self.umax == 0
     }
 
+    /// Narrow the numeric intervals to the tnum's bit bounds and re-sync
+    /// (kernel `__update_reg_bounds`): after a bit-level refinement such
+    /// as JSET clears/sets bits, the tnum's `value..value|mask` range can
+    /// be strictly tighter than the previous interval.
+    pub(crate) fn tighten_bounds_to_tnum(mut self) -> Self {
+        if self.smin > self.smax || self.umin > self.umax {
+            return self;
+        }
+        let tmin = self.tnum.value;
+        let tmax = self.tnum.value | self.tnum.mask;
+        let umin = self.umin.max(tmin);
+        let umax = self.umax.min(tmax);
+        if umin <= umax {
+            self.umin = umin;
+            self.umax = umax;
+        }
+        self.synced()
+    }
+
     /// Kernel `reg_bounds_sync` / `__reg64_deduce_bounds` (simplified):
     /// when the signed interval does not cross zero, both interpretations
     /// are the same bit range and are combined; otherwise the unsigned

@@ -941,6 +941,50 @@ fn concrete_alu_reg(
             });
             Ok(next)
         }
+        // pointer subtraction (#172): same-base pointer pairs yield a
+        // scalar difference (the concrete counterpart of the abstract
+        // arbitrary-scalar result). Map value pointers compare their
+        // offset within the same map element; stack pointers their
+        // stack offset within the same frame; context pointers their
+        // address difference.
+        (
+            ConcreteValue::MapPtr {
+                fd: fd_a,
+                index: index_a,
+                offset: offset_a,
+            },
+            ConcreteValue::MapPtr {
+                fd: fd_b,
+                index: index_b,
+                offset: offset_b,
+            },
+        ) if op == AluOp::Sub && width == AluWidth::W64 && fd_a == fd_b && index_a == index_b => {
+            let mut next = *state;
+            next.regs[dst as usize] =
+                Some(ConcreteValue::Scalar(offset_a.wrapping_sub(offset_b) as u64));
+            Ok(next)
+        }
+        (
+            ConcreteValue::StackPtr {
+                addr: addr_a,
+                frameno: a_frame,
+            },
+            ConcreteValue::StackPtr {
+                addr: addr_b,
+                frameno: b_frame,
+            },
+        ) if op == AluOp::Sub && width == AluWidth::W64 && a_frame == b_frame => {
+            let mut next = *state;
+            next.regs[dst as usize] = Some(ConcreteValue::Scalar(addr_a.wrapping_sub(addr_b)));
+            Ok(next)
+        }
+        (ConcreteValue::CtxPtr(a), ConcreteValue::CtxPtr(b))
+            if op == AluOp::Sub && width == AluWidth::W64 =>
+        {
+            let mut next = *state;
+            next.regs[dst as usize] = Some(ConcreteValue::Scalar(a.wrapping_sub(b)));
+            Ok(next)
+        }
         // map value pointer + scalar / scalar + map value pointer:
         // only ADD moves the value-relative offset (#89)
         (ConcreteValue::MapPtr { fd, index, offset }, ConcreteValue::Scalar(s))
@@ -1065,11 +1109,11 @@ pub(crate) fn concrete_step(
                 }
                 target = Some((frameno, slot, in_slot));
             }
-            let old_bits = match old_value {
-                ConcreteValue::Scalar(v) => v,
-                _ => 0,
-            };
-            let scalar_old = matches!(old_value, ConcreteValue::Scalar(_));
+            // the RMW operates on the raw memory bits; a spilled
+            // pointer's address bits are a valid scalar operand for the
+            // concrete arithmetic, while the abstract memory becomes an
+            // unknown scalar
+            let old_bits = old_value.bits();
             let new_bits = match op {
                 crate::insn::AtomicOp::Add => old_bits.wrapping_add(src_bits),
                 crate::insn::AtomicOp::Or => old_bits | src_bits,
@@ -1090,13 +1134,25 @@ pub(crate) fn concrete_step(
                 }
             };
             let mut next = *state;
-            if let Some((frameno, slot, in_slot)) = target
-                && size.bytes() == 8
-                && in_slot == 0
-                && scalar_old
-            {
-                let stack = concrete_frame_stack_mut(&mut next, frameno);
-                stack[slot] = Some(ConcreteValue::Scalar(new_bits));
+            if let Some((frameno, slot, in_slot)) = target {
+                // the abstract side widens the whole accessed slot to an
+                // unknown scalar (STACK_MISC) regardless of the old
+                // value's pointer kind; mirror that in the concrete
+                // stack so a later load is a scalar rather than keeping
+                // a stale pointer kind (issue #172)
+                if size.bytes() == 8 && in_slot == 0 {
+                    let stack = concrete_frame_stack_mut(&mut next, frameno);
+                    stack[slot] = Some(ConcreteValue::Scalar(new_bits));
+                } else {
+                    concrete_merge(
+                        &mut next,
+                        frameno,
+                        slot,
+                        in_slot,
+                        size.bytes(),
+                        ConcreteValue::Scalar(new_bits),
+                    );
+                }
             }
             if *op == crate::insn::AtomicOp::Cmpxchg {
                 next.regs[0] = Some(old_value);
