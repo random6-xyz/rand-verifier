@@ -10,7 +10,14 @@
 //! interval always contains every concrete wrap-round result, falling
 //! back to the full range where an exact single interval does not
 //! exist.
+//!
+//! The bitwise operators fold tnum-derived bit constraints into their
+//! interval result (issue #174), like the kernel's `reg_bounds_sync`:
+//! the input interval is lifted to the covering tnum, the kernel tnum
+//! operator is applied, and its enclosing interval is intersected with
+//! the interval-only bounds.
 
+use crate::tnum::Tnum;
 /// The dynamic value of one register or spilled slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum SpecValue {
@@ -127,25 +134,46 @@ pub fn rng_sub(a: Range, b: Range) -> Range {
     }
 }
 
-/// Bitwise AND: only the intersection of the possible 1-bits can
-/// survive, so `[0, min(a1, b1)]` is sound (and exact for the upper
-/// part).
+/// The enclosing interval of a tnum: `[value, value | mask]`.
+fn tnum_interval(t: Tnum) -> Range {
+    (t.value, t.value | t.mask)
+}
+
+/// The covering tnum of an interval: every value in `[lo, hi]`
+/// satisfies [`Tnum::from_range`].
+fn range_tnum(r: Range) -> Tnum {
+    Tnum::from_range(r.0, r.1)
+}
+
+/// Bitwise AND with tnum-derived bit constraints (kernel
+/// `tnum_and` + `reg_bounds_sync`): the result keeps every known-one
+/// bit of both operands (`t.value` is a sound lower bound), while the
+/// upper bound is the tighter of the interval bound `min(a1, b1)` and
+/// the tnum's possible-one mask.
 pub fn rng_and(a: Range, b: Range) -> Range {
-    (0, a.1.min(b.1))
+    let t = range_tnum(a).and(range_tnum(b));
+    let (t_lo, t_hi) = tnum_interval(t);
+    (t_lo, a.1.min(b.1).min(t_hi))
 }
 
-/// Bitwise OR: `x|y >= max(x,y)` for every pair (OR never clears
-/// bits), so the sound lower bound is `max(a.0, b.0)`; the upper
-/// bound stays the full range. (`a.0 | b.0` is unsound: a=(3,100),
-/// b=(4,4) yields 4, and 4 < 3|4=7 — caught by the soundness harness,
-/// issue #116.)
+/// Bitwise OR with tnum-derived bit constraints (kernel `tnum_or` +
+/// `reg_bounds_sync`): the lower bound is `max(a0, b0)` (OR never
+/// clears a set bit, so `x|y >= max(x,y)`) lifted by the tnum's known
+/// ones; the upper bound is the tnum's possible-one mask instead of
+/// the full range. (`a.0 | b.0` is unsound: a=(3,100), b=(4,4) yields
+/// 4, and 4 < 3|4=7 — caught by the soundness harness, issue #116.)
 pub fn rng_or(a: Range, b: Range) -> Range {
-    (a.0.max(b.0), u64::MAX)
+    let t = range_tnum(a).or(range_tnum(b));
+    let (t_lo, t_hi) = tnum_interval(t);
+    (a.0.max(b.0).max(t_lo), t_hi)
 }
 
-/// Bitwise XOR on intervals: only the coarse bounds are sound.
-pub fn rng_xor(_a: Range, _b: Range) -> Range {
-    (0, u64::MAX)
+/// Bitwise XOR with tnum-derived bit constraints (kernel `tnum_xor`
+/// and `reg_bounds_sync`): the result's known bits bound both ends of
+/// the interval instead of the full range.
+pub fn rng_xor(a: Range, b: Range) -> Range {
+    let t = range_tnum(a).xor(range_tnum(b));
+    tnum_interval(t)
 }
 
 /// Constant shift left: a range wrapping across a block boundary loses
@@ -230,6 +258,9 @@ pub(crate) fn as_signed(a: Range) -> Option<(i64, i64)> {
 mod tests {
     use super::*;
 
+    type BitwiseOp = fn(u64, u64) -> u64;
+    type BitwiseCheck = (Range, Range, BitwiseOp);
+
     #[test]
     fn range_add_exact() {
         assert_eq!(rng_add((1, 3), (5, 7)), (6, 10));
@@ -255,9 +286,101 @@ mod tests {
     #[test]
     fn range_bitwise() {
         assert_eq!(rng_and((0, 255), (0, 15)), (0, 15));
-        // x|y >= max(x,y): the lower bound is max, not the bitwise OR
-        assert_eq!(rng_or((8, 8), (1, 2)), (8, u64::MAX));
-        assert_eq!(rng_xor((0, 1), (0, 1)), (0, u64::MAX));
+        // x|y >= max(x,y), lifted by the tnum known-one bits, and the
+        // upper bound is the tnum possible-one mask rather than MAX
+        assert_eq!(rng_or((8, 8), (1, 2)), (8, 11));
+        assert_eq!(rng_xor((0, 1), (0, 1)), (0, 1));
+        // tnum known-one/known-zero bits tighten both ends
+        assert_eq!(rng_and((0x10, 0x1f), (0x10, 0x1f)), (0x10, 0x1f));
+        assert_eq!(rng_and((0x10, 0x1f), (0x20, 0x2f)), (0, 0x0f));
+        assert_eq!(rng_or((0x18, 0x18), (4, 7)), (0x1c, 0x1f));
+        assert_eq!(rng_or((0x3d, 0x3e), (0x0c, 0x38)), (0x3d, 0x3f));
+        assert_eq!(rng_xor((0x30, 0x3f), (0x31, 0x34)), (0, 0x0f));
+        // constants stay exact
+        assert_eq!(rng_and((12, 12), (10, 10)), (8, 8));
+        assert_eq!(rng_or((61, 61), (40, 40)), (61, 61));
+        assert_eq!(rng_xor((61, 61), (40, 40)), (21, 21));
+    }
+
+    /// Every concrete `x op y` for all members of all 4-bit interval
+    /// pairs must lie in the computed interval, and the interval must
+    /// be at least as tight as the interval-only legacy bounds.
+    #[test]
+    fn range_bitwise_exhaustive_4bit() {
+        let max = 0xfu64;
+        for a0 in 0..=max {
+            for a1 in a0..=max {
+                for b0 in 0..=max {
+                    for b1 in b0..=max {
+                        let a = (a0, a1);
+                        let b = (b0, b1);
+                        let legacy_and = (0, a1.min(b1));
+                        let legacy_or = (a0.max(b0), u64::MAX);
+                        let legacy_xor = (0, u64::MAX);
+                        let checks: [BitwiseCheck; 3] = [
+                            (rng_and(a, b), legacy_and, |x, y| x & y),
+                            (rng_or(a, b), legacy_or, |x, y| x | y),
+                            (rng_xor(a, b), legacy_xor, |x, y| x ^ y),
+                        ];
+                        for (r, old, op) in checks {
+                            assert!(r.0 <= r.1, "inverted interval {r:?}");
+                            assert!(r.0 >= old.0 && r.1 <= old.1, "wider than legacy {r:?}");
+                            for x in a0..=a1 {
+                                for y in b0..=b1 {
+                                    let v = op(x, y);
+                                    assert!(r.0 <= v && v <= r.1, "x={x} y={y} v={v} r={r:?}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every ranked precision witness from issue #117 now gets a
+    /// strictly tighter interval from the tnum-augmented operators,
+    /// and the concrete member stays contained.
+    #[test]
+    fn range_bitwise_tightens_ranked_witnesses() {
+        let ranked = include_str!("../../tests/data/witnesses/ranked.txt");
+        let parse = |line: &str, marker: &str| -> (u64, u64) {
+            let field = line
+                .split(marker)
+                .nth(1)
+                .unwrap_or_else(|| panic!("{marker} missing: {line}"))
+                .split(')')
+                .next()
+                .expect("pair");
+            let (lo, hi) = field.split_once(',').expect("pair");
+            let hex =
+                |s: &str| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).expect("hex");
+            (hex(lo), hex(hi))
+        };
+        let mut checked = 0usize;
+        for line in ranked.lines() {
+            if line.starts_with("precision-witness") {
+                continue;
+            }
+            let a = parse(line, "a=(");
+            let b = parse(line, "b=(");
+            let concrete = parse(line, "concrete=(");
+            let (r, old, op): BitwiseCheck = if line.contains(" or [") {
+                (rng_or(a, b), (a.0.max(b.0), u64::MAX), |x, y| x | y)
+            } else if line.contains(" xor [") {
+                (rng_xor(a, b), (0, u64::MAX), |x, y| x ^ y)
+            } else if line.contains(" and [") {
+                (rng_and(a, b), (0, a.1.min(b.1)), |x, y| x & y)
+            } else {
+                continue;
+            };
+            assert!(r.0 >= old.0 && r.1 <= old.1, "outside legacy {r:?} {old:?}");
+            assert!(r.1 - r.0 < old.1 - old.0, "not tighter: {line} new={r:?}");
+            let v = op(concrete.0, concrete.1);
+            assert!(r.0 <= v && v <= r.1, "concrete outside {r:?}: {line}");
+            checked += 1;
+        }
+        assert_eq!(checked, 20, "ranked witnesses checked");
     }
 
     #[test]

@@ -467,11 +467,12 @@ pub(crate) type RangeFnAlias = fn((u64, u64), (u64, u64)) -> (u64, u64);
 
 /// A concrete range operation (the src/spec/value.rs interval
 /// functions).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RangeOp {
     Add,
     Sub,
     Mul,
+    And,
     Or,
     Xor,
 }
@@ -514,8 +515,21 @@ fn range_op_w(op: RangeOp, a: (u64, u64), b: (u64, u64), width: u32) -> (u64, u6
                 (0, wmask)
             }
         }
-        RangeOp::Or => (a.0.max(b.0) & wmask, wmask),
-        RangeOp::Xor => (0, wmask),
+        // The bitwise operators (issue #174) only use the width-bit
+        // input range: the covering tnum's fixed bits above the
+        // width are zero, so the 64-bit functions agree after masking.
+        RangeOp::And => {
+            let (lo, hi) = crate::spec::value::rng_and(a, b);
+            (lo & wmask, hi & wmask)
+        }
+        RangeOp::Or => {
+            let (lo, hi) = crate::spec::value::rng_or(a, b);
+            (lo & wmask, hi & wmask)
+        }
+        RangeOp::Xor => {
+            let (lo, hi) = crate::spec::value::rng_xor(a, b);
+            (lo & wmask, hi & wmask)
+        }
     }
 }
 
@@ -527,6 +541,7 @@ pub fn exhaustive_range_binary(op: RangeOp, width: u32) -> Vec<Violation> {
         RangeOp::Add => "range_add",
         RangeOp::Sub => "range_sub",
         RangeOp::Mul => "range_mul",
+        RangeOp::And => "range_and",
         RangeOp::Or => "range_or",
         RangeOp::Xor => "range_xor",
     };
@@ -550,6 +565,7 @@ pub fn exhaustive_range_binary(op: RangeOp, width: u32) -> Vec<Violation> {
                                 RangeOp::Add => x.wrapping_add(y) & max,
                                 RangeOp::Sub => x.wrapping_sub(y) & max,
                                 RangeOp::Mul => x.wrapping_mul(y) & max,
+                                RangeOp::And => (x & y) & max,
                                 RangeOp::Or => (x | y) & max,
                                 RangeOp::Xor => (x ^ y) & max,
                             };
@@ -583,12 +599,15 @@ pub fn exhaustive_range_binary(op: RangeOp, width: u32) -> Vec<Violation> {
 /// Symbolic 64-bit soundness check of the range operators: the SMT
 /// encodings (src/smt/range.rs) must contain the concrete result.
 pub fn symbolic_range_binary(op: RangeOp, limit: usize) -> Vec<Violation> {
-    use super::range::{SymRange, encode_uadd, encode_umul, encode_uor, encode_usub, encode_uxor};
+    use super::range::{
+        SymRange, encode_uadd, encode_uand, encode_umul, encode_uor, encode_usub, encode_uxor,
+    };
     type Encoder = fn(&SymRange, &SymRange) -> (BV, BV);
     let (name, encode): (&str, Encoder) = match op {
         RangeOp::Add => ("range_add", encode_uadd),
         RangeOp::Sub => ("range_sub", encode_usub),
         RangeOp::Mul => ("range_mul", encode_umul),
+        RangeOp::And => ("range_and", encode_uand),
         RangeOp::Or => ("range_or", encode_uor),
         RangeOp::Xor => ("range_xor", encode_uxor),
     };
@@ -616,6 +635,7 @@ pub fn symbolic_range_binary(op: RangeOp, limit: usize) -> Vec<Violation> {
                 RangeOp::Add => x.bvadd(&y),
                 RangeOp::Sub => x.bvsub(&y),
                 RangeOp::Mul => x.bvmul(&y),
+                RangeOp::And => x.bvand(&y),
                 RangeOp::Or => x.bvor(&y),
                 RangeOp::Xor => x.bvxor(&y),
             };
@@ -660,6 +680,7 @@ pub fn random_range_binary(op: RangeOp, pairs: usize, members_per_pair: usize) -
         RangeOp::Add => crate::spec::value::rng_add,
         RangeOp::Sub => crate::spec::value::rng_sub,
         RangeOp::Mul => crate::spec::value::rng_mul,
+        RangeOp::And => crate::spec::value::rng_and,
         RangeOp::Or => crate::spec::value::rng_or,
         RangeOp::Xor => crate::spec::value::rng_xor,
     };
@@ -667,6 +688,7 @@ pub fn random_range_binary(op: RangeOp, pairs: usize, members_per_pair: usize) -
         RangeOp::Add => "range_add",
         RangeOp::Sub => "range_sub",
         RangeOp::Mul => "range_mul",
+        RangeOp::And => "range_and",
         RangeOp::Or => "range_or",
         RangeOp::Xor => "range_xor",
     };
@@ -685,6 +707,7 @@ pub fn random_range_binary(op: RangeOp, pairs: usize, members_per_pair: usize) -
                 RangeOp::Add => x.wrapping_add(y),
                 RangeOp::Sub => x.wrapping_sub(y),
                 RangeOp::Mul => x.wrapping_mul(y),
+                RangeOp::And => x & y,
                 RangeOp::Or => x | y,
                 RangeOp::Xor => x ^ y,
             };
@@ -770,9 +793,18 @@ mod tests {
         assert!(v.is_empty(), "{}", render_catalog(&v));
     }
 
+    const RANGE_OPS: [RangeOp; 6] = [
+        RangeOp::Add,
+        RangeOp::Sub,
+        RangeOp::Mul,
+        RangeOp::And,
+        RangeOp::Or,
+        RangeOp::Xor,
+    ];
+
     #[test]
     fn dbg_range_exhaustive_only() {
-        for op in [RangeOp::Add, RangeOp::Sub, RangeOp::Mul] {
+        for op in RANGE_OPS {
             let t = std::time::Instant::now();
             let v = exhaustive_range_binary(op, 4);
             println!("{op:?}: {} violations in {:?}", v.len(), t.elapsed());
@@ -781,21 +813,23 @@ mod tests {
     }
 
     /// The range operators are sound: exhaustive on 4-bit ranges,
-    /// one symbolic smoke round per add/sub, and randomized 64-bit
-    /// checks for all three (the 64-bit bitvector-mul UNSAT queries
-    /// are too slow for the solver, so mul relies on the exhaustive
-    /// and random runs).
+    /// one symbolic smoke round per operator, and randomized 64-bit
+    /// checks for all six (the 64-bit bitvector-mul UNSAT queries are
+    /// too slow for the solver, so mul relies on the exhaustive and
+    /// random runs).
     #[test]
     fn range_operators_are_sound() {
-        for op in [RangeOp::Add, RangeOp::Sub, RangeOp::Mul] {
+        for op in RANGE_OPS {
             let v = exhaustive_range_binary(op, 4);
             assert!(v.is_empty(), "{}", render_catalog(&v));
         }
-        for op in [RangeOp::Add, RangeOp::Sub] {
-            let v = symbolic_range_binary(op, 1);
-            assert!(v.is_empty(), "{}", render_catalog(&v));
+        for op in RANGE_OPS {
+            if op != RangeOp::Mul {
+                let v = symbolic_range_binary(op, 1);
+                assert!(v.is_empty(), "{}", render_catalog(&v));
+            }
         }
-        for op in [RangeOp::Add, RangeOp::Sub, RangeOp::Mul] {
+        for op in RANGE_OPS {
             let v = random_range_binary(op, 2000, 16);
             assert!(v.is_empty(), "{}", render_catalog(&v));
         }

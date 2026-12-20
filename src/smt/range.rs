@@ -11,6 +11,7 @@
 use z3::ast::{BV, Bool};
 
 pub(crate) use super::SymRange;
+use super::tnum::{encode_and, encode_from_range, encode_or, encode_xor};
 
 /// 64-bit width of scalar ranges.
 pub const RANGE_WIDTH: u32 = 64;
@@ -77,24 +78,38 @@ pub(crate) fn encode_umul(a: &SymRange, b: &SymRange) -> (BV, BV) {
     )
 }
 
-/// Encodes `rng_or` (src/spec/value.rs): `[max(a0, b0), MAX]`.
+/// Encodes `rng_or` (src/spec/value.rs, issue #174): the covering
+/// tnum of each input, the tnum OR, and the enclosing interval lifted
+/// by the interval lower bound `max(a0, b0)`.
 pub(crate) fn encode_uor(a: &SymRange, b: &SymRange) -> (BV, BV) {
-    let lo = Bool::ite(&a.lo.bvugt(&b.lo), &a.lo, &b.lo);
-    (lo, BV::from_u64(u64::MAX, 64))
+    let ta = encode_from_range(&a.lo, &a.hi);
+    let tb = encode_from_range(&b.lo, &b.hi);
+    let t = encode_or(&ta, &tb);
+    let old_lo = Bool::ite(&a.lo.bvugt(&b.lo), &a.lo, &b.lo);
+    let lo = Bool::ite(&old_lo.bvugt(&t.value), &old_lo, &t.value);
+    (lo, t.value.bvor(&t.mask))
 }
 
-/// Encodes `rng_xor` (src/spec/value.rs): `[0, MAX]`.
-pub(crate) fn encode_uxor(_a: &SymRange, _b: &SymRange) -> (BV, BV) {
-    (BV::from_u64(0, 64), BV::from_u64(u64::MAX, 64))
+/// Encodes `rng_xor` (src/spec/value.rs, issue #174): the enclosing
+/// interval of the tnum XOR of the covering input tnums.
+pub(crate) fn encode_uxor(a: &SymRange, b: &SymRange) -> (BV, BV) {
+    let ta = encode_from_range(&a.lo, &a.hi);
+    let tb = encode_from_range(&b.lo, &b.hi);
+    let t = encode_xor(&ta, &tb);
+    (t.value.clone(), t.value.bvor(&t.mask))
 }
 
-#[cfg(test)]
-/// Encodes `rng_and` (src/spec/value.rs): `[0, min(a1, b1)]`.
+/// Encodes `rng_and` (src/spec/value.rs, issue #174): the tnum AND of
+/// the covering input tnums, its known-one lower bound, and the upper
+/// bound tightened by both `min(a1, b1)` and the tnum possible-one mask.
 pub(crate) fn encode_uand(a: &SymRange, b: &SymRange) -> (BV, BV) {
-    (
-        BV::from_u64(0, 64),
-        Bool::ite(&a.hi.bvult(&b.hi), &a.hi, &b.hi),
-    )
+    let ta = encode_from_range(&a.lo, &a.hi);
+    let tb = encode_from_range(&b.lo, &b.hi);
+    let t = encode_and(&ta, &tb);
+    let tnum_hi = t.value.bvor(&t.mask);
+    let old_hi = Bool::ite(&a.hi.bvult(&b.hi), &a.hi, &b.hi);
+    let hi = Bool::ite(&old_hi.bvult(&tnum_hi), &old_hi, &tnum_hi);
+    (t.value, hi)
 }
 
 #[cfg(test)]
@@ -188,7 +203,7 @@ pub(crate) fn rust_cmp(cmp: RangeCmp, dst: u64, src: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spec::value::{rng_add, rng_and, rng_mul, rng_sub};
+    use crate::spec::value::{rng_add, rng_and, rng_mul, rng_or, rng_sub, rng_xor};
     use z3::{Config, SatResult, Solver, with_z3_config};
 
     fn sym(lo: u64, hi: u64) -> SymRange {
@@ -218,13 +233,17 @@ mod tests {
 
     #[test]
     fn range_encodings_match_rust() {
-        let cases: [(u64, u64); 6] = [
+        let cases: [(u64, u64); 10] = [
             (0, 0),
             (5, 5),
             (0, 100),
             (u64::MAX - 2, u64::MAX),
             (0x8000_0000_0000_0000, 0xFFFF_FFFF_FFFF_FFFF),
             (0x0000_0000_0000_0001, 0x0000_0001_0000_0000),
+            (0x04, 0x07),
+            (0x06, 0x0d),
+            (0x3d, 0x3e),
+            (0x0c, 0x38),
         ];
         for a in cases {
             for b in cases {
@@ -232,6 +251,8 @@ mod tests {
                 assert!(check_binop(rng_sub, encode_usub, a, b), "sub {a:?} {b:?}");
                 assert!(check_binop(rng_mul, encode_umul, a, b), "mul {a:?} {b:?}");
                 assert!(check_binop(rng_and, encode_uand, a, b), "and {a:?} {b:?}");
+                assert!(check_binop(rng_or, encode_uor, a, b), "or {a:?} {b:?}");
+                assert!(check_binop(rng_xor, encode_uxor, a, b), "xor {a:?} {b:?}");
             }
         }
     }

@@ -124,37 +124,20 @@ pub(crate) fn encode_subreg(a: &SymTnum) -> SymTnum {
     }
 }
 
-#[cfg(test)]
 /// Encodes `Tnum::from_range`: the smallest tnum covering `[lo, hi]`
 /// — bits above the highest differing bit are fixed, the rest
 /// unknown.
 pub(crate) fn encode_from_range(lo: &BV, hi: &BV) -> SymTnum {
     // chi = lo ^ hi; the highest set bit of chi separates the fixed
-    // prefix. The mask covers the low (bit_width - leading_zeros)
-    // bits of chi.
+    // prefix. The mask covers every bit at or below that bit: bit i
+    // of the mask is the OR of chi's bits i..63, computed with a
+    // logarithmic prefix-OR shift chain.
     let chi = lo.bvxor(hi);
-    // width = 64 - clz(chi) — compute via a loop over bit positions:
-    // mask = sum over i of (chi >> i == 0 ? 0 : 1<<i - 1) ... simpler:
-    // the mask is (1 << n) - 1 where n = position of the highest set
-    // bit + 1. Encode by iterating candidate n with ite chains.
-    let one = BV::from_u64(1, TNUM_WIDTH);
-    let zero = BV::from_u64(0, TNUM_WIDTH);
-    // mask_n = (1 << n) - 1 for n in 1..=64, chosen by whether
-    // chi < (1 << n) (i.e. the highest set bit is below n); chi == 0
-    // (a constant interval) yields mask 0.
-    let mut mask = BV::from_u64(u64::MAX, TNUM_WIDTH);
-    for n in (1..=64u32).rev() {
-        let shift = BV::from_u64(n as u64, TNUM_WIDTH);
-        let below = if n == 64 {
-            Bool::from_bool(true)
-        } else {
-            chi.bvult(one.bvshl(&shift))
-        };
-        let m_n = one.bvshl(&shift).bvsub(&one); // (1<<64)-1 = MAX in 64 bits
-        mask = Bool::ite(&below, &m_n, &mask);
+    let mut mask = chi;
+    for shift in [1u64, 2, 4, 8, 16, 32] {
+        let shifted = mask.bvlshr(BV::from_u64(shift, TNUM_WIDTH));
+        mask = mask.bvor(&shifted);
     }
-    let is_const = chi.eq(&zero);
-    mask = Bool::ite(&is_const, &zero, &mask);
     SymTnum {
         value: lo.bvand(mask.bvnot()),
         mask,
@@ -267,23 +250,28 @@ mod tests {
         // from_range: the known prefix above the highest differing bit
         let cfg = Config::new();
         with_z3_config(&cfg, || {
-            let lo = BV::from_u64(0x100, TNUM_WIDTH);
-            let hi = BV::from_u64(0x1FF, TNUM_WIDTH);
-            let out = encode_from_range(&lo, &hi);
-            let s = Solver::new();
-            s.assert(out.value.eq(BV::from_u64(0x100, TNUM_WIDTH)));
-            s.assert(out.mask.eq(BV::from_u64(0xFF, TNUM_WIDTH)));
-            assert_eq!(s.check(), SatResult::Sat);
-        });
-        // from_range constant
-        let cfg = Config::new();
-        with_z3_config(&cfg, || {
-            let lo = BV::from_u64(42, TNUM_WIDTH);
-            let hi = BV::from_u64(42, TNUM_WIDTH);
-            let out = encode_from_range(&lo, &hi);
-            let s = Solver::new();
-            s.assert(out.mask.eq(BV::from_u64(0, TNUM_WIDTH)));
-            assert_eq!(s.check(), SatResult::Sat);
+            let cases = [
+                (0u64, 0u64),
+                (0, 1),
+                (1, 1),
+                (0, 0xFF),
+                (0x100, 0x1FF),
+                (42, 42),
+                (0x1234, 0x5678),
+                (0x7FFF_FFFF_FFFF_FFFF, 0x8000_0000_0000_0000),
+                (u64::MAX - 5, u64::MAX),
+                (0, u64::MAX),
+            ];
+            for (lo, hi) in cases {
+                let blo = BV::from_u64(lo, TNUM_WIDTH);
+                let bhi = BV::from_u64(hi, TNUM_WIDTH);
+                let out = encode_from_range(&blo, &bhi);
+                let expected = Tnum::from_range(lo, hi);
+                let s = Solver::new();
+                s.assert(out.value.eq(BV::from_u64(expected.value, TNUM_WIDTH)));
+                s.assert(out.mask.eq(BV::from_u64(expected.mask, TNUM_WIDTH)));
+                assert_eq!(s.check(), SatResult::Sat, "from_range {lo:#x} {hi:#x}");
+            }
         });
     }
 }
