@@ -47,18 +47,49 @@ Constant folding is exact on both sides: `(-1) uhmul (-1) = 2^64 - 2`,
 
 ## Reproducing the kernel column
 
+Build a small manifest for the six committed fixtures in `tests/programs`
+(they need no map sidecars or selftest fixups):
+
 ```sh
+mkdir -p /tmp/hmul-corpus/programs
+cp tests/programs/accept/hmul_*.bin \
+   tests/programs/accept/mul_div_mod_neg.bin \
+   tests/programs/reject/hmul_alu32_reserved.bin \
+   /tmp/hmul-corpus/programs/
+python3 - <<'PY'
+import json
+cases = {
+    "hmul_uhigh_const": "ACCEPT",
+    "hmul_shigh_const": "ACCEPT",
+    "hmul_reg_const": "ACCEPT",
+    "hmul_var_operand": "ACCEPT",
+    "mul_div_mod_neg": "ACCEPT",
+    "hmul_alu32_reserved": "REJECT",
+}
+with open("/tmp/hmul-corpus/manifest.jsonl", "w") as out:
+    for stem, expected in cases.items():
+        out.write(json.dumps({
+            "id": stem, "name": stem, "file": "hmul",
+            "expected": expected, "fixups": [],
+        }) + "\n")
+PY
+
+export QEMU_ASSETS=$PWD/fuzz-out/kernel-a30c772627b2
+tools/qemu-share.sh --fresh
+tools/qemu-boot.sh
 python3 tools/guest_replay.py \
-  --share fuzz-out/kernel-<sha>/share \
+  --share "$QEMU_ASSETS/share" \
   --manifest /tmp/hmul-corpus/manifest.jsonl \
   --programs /tmp/hmul-corpus/programs \
   --out /tmp/hmul-priv.jsonl --skip-fixups --only-prog-type none
+tools/qemu-boot.sh --stop
 
 cargo run --release --bin replay -- \
-  --manifest /tmp/hmul-corpus/manifest2.jsonl \
+  --manifest /tmp/hmul-corpus/manifest.jsonl \
   --programs /tmp/hmul-corpus/programs \
-  --kernel-column /tmp/hmul-column.jsonl
+  --kernel-column /tmp/hmul-priv.jsonl
 ```
 
-(`guest_replay.py` writes `kernel`; `replay` expects `verdict`/`message`
-rows, so map the column as shown above.)
+`guest_replay.py` emits `id`/`verdict`/`message`/`insn_idx` rows (plus
+kernel provenance fields) directly consumable by `replay --kernel-column`;
+the same column path is used for both commands.
