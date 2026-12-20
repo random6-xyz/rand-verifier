@@ -64,6 +64,8 @@ QEMU_BOOT_TIMEOUT="${QEMU_BOOT_TIMEOUT:-90}"
 export QEMU_KERNEL_IMG QEMU_ROOTFS QEMU_MEM QEMU_SMP QEMU_BOOT_TIMEOUT
 
 # ---- drift baseline --------------------------------------------------------
+# Historical drift baseline (measured on bpf-next 7.2.0-rc6); its
+# provenance is kept separate from the current pin in tools/kernel-baseline.env.
 DRIFT_BASELINE="${DRIFT_BASELINE:-$PROJECT_ROOT/tools/drift-baseline/v0.9-bpfnext-7.2.0-rc6.json}"
 export DRIFT_BASELINE
 

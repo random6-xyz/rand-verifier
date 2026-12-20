@@ -1,7 +1,7 @@
 # Selftest corpus replay (#139)
 
 `replay` compares the kernel's own verifier selftests against the three
-rand-verifier axes. It is the cheapest source of signal we have: the 478
+rand-verifier axes. It is the cheapest source of signal we have: the 479
 labelled programs extracted by `tools/selftest_corpus.py` expose model gaps
 in about a minute, where a kernel-backed fuzz campaign needs hours to find
 its first new program shape.
@@ -13,8 +13,10 @@ python3 tools/selftest_corpus.py --tree <bpf-next> --out /tmp/selftest-corpus --
 ```
 
 The extractor is pinned by `tools/selftest-corpus.lock` (kernel commit,
-fragment/program counts, catalog hash). CI refreshes the lock only when the
-kernel selftests are intentionally re-pinned.
+fragment/program counts, catalog hash). The current kernel pin lives in
+`tools/kernel-baseline.env`; `tools/check-kernel-baseline.sh` verifies that
+the lock, CI fetch commit and documentation agree with it. CI refreshes the
+lock only when the kernel selftests are intentionally re-pinned.
 
 ## Running a replay
 
@@ -49,6 +51,7 @@ image (the assets dir holds the guest `bzImage` and `rootfs.cpio.gz`):
 
 ```sh
 # one-time: populate the assets dir with the pinned bzImage and rootfs
+# Historical asset path from the bpf-next a30c772627b2 measurement.
 export QEMU_ASSETS=$PWD/fuzz-out/kernel-a30c772627b2
 tools/qemu-share.sh --fresh
 tools/qemu-boot.sh
@@ -100,21 +103,27 @@ cargo run --release --bin replay -- \
 and commit the smaller list. Never add an id without a triage note in the
 issue that owns the gap.
 
-## Current baseline (bpf-next `a30c772627b2`)
+## Current baseline (bpf-next `7.4.0-rc7`, `6eb627effe3d`)
 
-**Baseline: 9 documented deviations, 315 surface gaps (#135).**
-The context model (`ProgType` + `src/ctx.rs`) moved 84 cases out of the
-`unmodeled-prog-type` bucket (238 → 80): sched_cls/sched_act/cgroup_skb
-and socket_filter `__sk_buff` fields, `xdp_md` scalars and the
-tracepoint window are modelled; `data`/`data_end`/`data_meta`/`sk` stay
-gaps (no packet-pointer register type yet).
+The current pinned baseline is `tools/kernel-baseline.env`: bpf-next
+commit `6eb627effe3d01088c29ad34b9d9434141efd8a3`, Linux `7.4.0-rc7`
+(label `bpf-next-7.4.0-rc7`). The corpus lock, CI fetch commit, replay
+baseline and these references were refreshed from that tree.
 
-The 9 allowed findings are known model gaps this exposed, not new
-kernel behaviour:
+**Baseline: 14 allowed findings, 227 surface gaps (479 corpus cases).**
+Classification counts in the regenerated `tools/replay-baseline.json`:
+`agree` 165, `whitelisted` 43, `inconclusive` 30,
+`kernel-overstrict-candidate` 1, `kernel-unsound-candidate` 8,
+`soundness-candidate` 3, `rv-precision-gap` 1, `rv-soundness-bug` 1,
+`surface-gap` 227.
+
+The 14 allowed findings are known model gaps, not new kernel behaviour:
 
 | cases | disagreement | follow-up |
 |---|---|---|
-| `calls__057/058/061/062/068/070` | spec rejects (stack read / R0 at exit) on programs the kernel accepts after BPF-to-BPF calls | spec call-frame model |
+| `calls__058/059/062/063/069/071` | spec rejects (stack read / R0 at exit) on programs the kernel accepts after BPF-to-BPF calls | spec call-frame model |
+| `calls__031` | mini reports an infinite loop on a bounded BPF-to-BPF call program the kernel accepts | call/loop exploration |
+| `calls__067` | mini rejects a 16-frame call chain as too deep; kernel accepts | call-depth budget |
 | `precise__000/001` | `ptr -= ptr` on map values: kernel accepts, mini/spec reject | pointer-difference arithmetic |
 | `ctx_skb__004` | the same insn sees two pointer types across loop iterations; the kernel rejects ("same insn cannot be used with different pointers"), mini accepts | state-pruning pointer identity |
 | `jset__006/007` | the spec has no tnum/bit refinement for JSET, so it explores a branch the kernel prunes | spec bit-level refinement |
@@ -140,7 +149,55 @@ Recent closures:
   unprivileged half of the rule (`"R%d pointer comparison prohibited"`)
   is the second axis in `tools/MODES.md`.
 
-240 of 478 cases have a modelled prog type; the other 238 are
-`unmodeled-prog-type` surface gaps until #135 lands SCHED_CLS/XDP support.
-Surface gaps (398 total after #131: 238 prog types + 160 decode/load
-surfaces) are counted separately and never gate the replay.
+399 of 479 cases have a modelled prog type; the other 80 are
+`unmodeled-prog-type` surface gaps. Surface gaps (227 total: 80 prog
+types + 147 decode/load surfaces) are counted separately and never gate
+the replay.
+
+The drift baseline `tools/drift-baseline/v0.9-bpfnext-7.2.0-rc6.json` is
+kept as a **historical** measurement on bpf-next `7.2.0-rc6`; it is not
+relabelled when the pinned baseline moves.
+
+## Refreshing the pinned baseline
+
+1. Put the new commit, Linux version and label in
+   `tools/kernel-baseline.env` (`KERNEL_COMMIT`, `KERNEL_VERSION`,
+   `KERNEL_LABEL`).
+2. Sparse-checkout the pinned tree (`tools/include`, `tools/lib`,
+   `tools/testing/selftests/bpf/verifier`), then rewrite the corpus
+   lock from the extraction and verify it:
+
+   ```sh
+   python3 tools/selftest_corpus.py --tree <bpf-next> --out /tmp/selftest-corpus \
+       --write-lock tools/selftest-corpus.lock --commit <new-sha>
+   python3 tools/selftest_corpus.py --tree <bpf-next> --out /tmp/selftest-corpus \
+       --check-lock
+   ```
+
+3. Rebuild and regenerate the replay baseline for the new corpus in the
+   same expectation mode (`kernel_source: expected`), then run the gate:
+
+   ```sh
+   cargo build --release --bin replay
+   ./target/release/replay \
+       --manifest /tmp/selftest-corpus/manifest.jsonl \
+       --programs /tmp/selftest-corpus/programs \
+       --baseline tools/replay-baseline.json --write-baseline
+   ./target/release/replay \
+       --manifest /tmp/selftest-corpus/manifest.jsonl \
+       --programs /tmp/selftest-corpus/programs \
+       --baseline tools/replay-baseline.json --gate
+   ```
+
+4. Update the corpus job's `git fetch ... origin <sha>` in
+   `.github/workflows/ci.yml` to the new `KERNEL_COMMIT`.
+5. Update the current-baseline counts and short-commit references in
+   `tools/SELFTEST_REPLAY.md` and the tooling docs; label older
+   measurement/evidence references **historical** instead of relabelling
+   them (the historical drift baseline keeps its `7.2.0-rc6` provenance).
+6. Verify everything and optionally warn about upstream drift:
+
+   ```sh
+   ./tools/check-kernel-baseline.sh
+   ./tools/check-kernel-baseline.sh --remote
+   ```

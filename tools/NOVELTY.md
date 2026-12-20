@@ -45,7 +45,9 @@ tools/novelty-ab.sh --seed 7 --iters 2000
 | baseline (uniform) | 606 | 3.30 | 512 | 0 |
 | novelty | 606 | 3.30 | 512 | 0 |
 
-Measurement, bpf-next `a30c772627b2`, mutation mode, 2 000 programs:
+Historical measurement, bpf-next `a30c772627b2`, mutation mode, 2 000 programs
+(the current pinned baseline is `7.4.0-rc7` / `6eb627effe3d` in
+`tools/kernel-baseline.env`):
 
 - **No measurable difference at this size.** The feature space is large
   relative to the pool (~600 features over 2 000 programs), so the energy

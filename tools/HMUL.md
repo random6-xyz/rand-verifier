@@ -1,7 +1,8 @@
 # HMUL / SHMUL differential matrix (#146)
 
-bpf-next commit `c9ec5e4256c1` ("bpf: Add verifier support for UHMUL and
-SHMUL") added two ALU64 multiply forms selected by the instruction's `off`
+The historical bpf-next feature commit `c9ec5e4256c1` ("bpf: Add verifier
+support for UHMUL and SHMUL") added two ALU64 multiply forms selected by
+the instruction's `off`
 field:
 
 | `off` | form | result |
@@ -16,11 +17,13 @@ op, constant operands fold exactly, variable operands become an unknown
 scalar (no HMUL range analysis yet), and a `PTR_TO_ARENA` operand is
 rejected.
 
-## Recorded matrix (bpf-next `a30c772627b2`, privileged guest)
+## Recorded matrix (historical: bpf-next `a30c772627b2`, privileged guest)
 
-Fixtures live in `tests/programs/{accept,reject}/hmul_*.bin` and
-`mul_div_mod_neg.bin`; the kernel column was recorded with
-`tools/guest_replay.py` against the pinned image.
+This matrix was measured before the current pinned baseline (`7.4.0-rc7`
+/ `6eb627effe3d` in `tools/kernel-baseline.env`). Fixtures live in
+`tests/programs/{accept,reject}/hmul_*.bin` and `mul_div_mod_neg.bin`;
+the kernel column was recorded with `tools/guest_replay.py` against the
+image built from that historical commit.
 
 | fixture | encoding | kernel | mini | classification |
 |---|---|---|---|---|
@@ -74,6 +77,7 @@ with open("/tmp/hmul-corpus/manifest.jsonl", "w") as out:
         }) + "\n")
 PY
 
+# Historical asset path from the bpf-next a30c772627b2 measurement.
 export QEMU_ASSETS=$PWD/fuzz-out/kernel-a30c772627b2
 tools/qemu-share.sh --fresh
 tools/qemu-boot.sh

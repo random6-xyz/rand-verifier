@@ -56,6 +56,7 @@ side of the 9p share protocol and forwards `--use-unpriv` as
 corpus extracted under `/tmp/selftest-corpus`:
 
 ```sh
+# Historical asset path from the bpf-next a30c772627b2 measurement.
 export QEMU_ASSETS=$PWD/fuzz-out/kernel-a30c772627b2-unpriv
 tools/qemu-share.sh --fresh
 tools/qemu-boot.sh
@@ -83,7 +84,11 @@ The model already follows the privileged rules (pointer comparisons,
 uninit stack reads); the unpriv kernel column is the remaining evidence
 for the second axis.
 
-## Measured evidence (2026-11-02, bpf-next `a30c772627b2`)
+## Measured evidence (historical: 2026-11-02, bpf-next `a30c772627b2`)
+
+This measurement was recorded before the current pinned baseline
+(`7.4.0-rc7` / `6eb627effe3d` in `tools/kernel-baseline.env`); the
+observed unprivileged rules keep their original kernel provenance.
 
 A guest kernel built with `tools/kernel/unpriv.config`
 (`CONFIG_BPF_UNPRIV_DEFAULT_OFF` unset, `CONFIG_BPF_SYSCALL=y`) and the
@@ -107,13 +112,16 @@ Reproduce:
 ```sh
 # one-time: build the guest kernel with the fragment merged, copy it
 # into the assets dir, and build the sample initramfs
+#   # Historical asset path (a30c772627b2 measurement).
 #   QEMU_ASSETS=$PWD/fuzz-out/kernel-a30c772627b2-unpriv \
 #     tools/qemu-assets.sh -k <bpf-next>/arch/x86/boot/bzImage
+#   # Historical asset path (a30c772627b2 measurement).
 #   QEMU_ASSETS=$PWD/fuzz-out/kernel-a30c772627b2-unpriv \
 #     tools/qemu-assets.sh --sample-initramfs
 # (the agent must be rebuilt first: cargo build --release
 #  --no-default-features --features agent-musl \
 #  --target x86_64-unknown-linux-musl --bin agent)
+# Historical measurement on bpf-next a30c772627b2.
 export QEMU_ASSETS=$PWD/fuzz-out/kernel-a30c772627b2-unpriv
 tools/qemu-share.sh --fresh
 tools/qemu-boot.sh
