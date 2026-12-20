@@ -84,7 +84,8 @@ fn spec_const(v: SpecValue) -> Option<u64> {
     }
 }
 
-/// The kernel's arithmetic-time sanity bound (check_reg_sane_offset_*).
+/// The kernel's arithmetic-time sanity bound (include/linux/bpf_verifier.h,
+/// check_reg_sane_offset_*).
 const BPF_MAX_VAR_OFF: i64 = 1 << 29;
 
 /// Verify one program with the safety spec (socket_filter context).
@@ -1361,6 +1362,24 @@ impl<'a> SpecRunner<'a> {
         Ok(())
     }
 
+    /// The kernel's arithmetic-time sanity check on the resulting pointer
+    /// offset (check_reg_sane_offset_ptr): mirror the same scalar-minimum
+    /// bound used by mini's check_sane_result_offset.
+    fn check_sane_result_offset(
+        &self,
+        pc: u32,
+        ptr_kind: &str,
+        min_offset: i64,
+    ) -> Result<(), SpecVerdict> {
+        if min_offset >= BPF_MAX_VAR_OFF || min_offset <= -BPF_MAX_VAR_OFF {
+            return Err(self.failure(
+                pc,
+                format!("{ptr_kind} pointer offset {min_offset} is not allowed"),
+            ));
+        }
+        Ok(())
+    }
+
     /// The kernel's arithmetic-time pointer sanity checks
     /// (check_reg_sane_offset_scalar, BPF_MAX_VAR_OFF): a huge or
     /// unbounded addend makes the pointer escape the safe range.
@@ -1389,8 +1408,10 @@ impl<'a> SpecRunner<'a> {
                 ));
             }
         };
-        // sane addend range (mirrors ptr_add's own check)
-        if slo <= -BPF_MAX_VAR_OFF || slo == i64::MIN || shi >= BPF_MAX_VAR_OFF {
+        // sane addend range (mirrors ptr_add's own check, kernel
+        // check_reg_sane_offset_scalar: the signed minimum bounds the
+        // offset and constants carry the same minimum at both ends)
+        if slo <= -BPF_MAX_VAR_OFF || slo == i64::MIN || slo >= BPF_MAX_VAR_OFF {
             return Err(self.failure(
                 pc,
                 format!("value {slo}..{shi} makes pointer be out of bounds"),
@@ -1400,10 +1421,12 @@ impl<'a> SpecRunner<'a> {
         let result = match ptr {
             SpecValue::PtrToStack { lo, hi } => {
                 let (lo, hi) = shifted(lo, hi);
+                self.check_sane_result_offset(pc, "stack", lo)?;
                 SpecValue::PtrToStack { lo, hi }
             }
             SpecValue::PtrToMapValue { lo, hi, size } => {
                 let (lo, hi) = shifted(lo, hi);
+                self.check_sane_result_offset(pc, "map_value", lo)?;
                 SpecValue::PtrToMapValue { lo, hi, size }
             }
             // bases the spec models without an offset interval: the
@@ -1430,9 +1453,10 @@ impl<'a> SpecRunner<'a> {
         addend: SpecValue,
     ) -> Result<(), SpecVerdict> {
         let a = addend.as_scalar().unwrap();
-        // sane addend check (kernel check_reg_sane_offset_scalar,
-        // generalized to both interval ends): the addend must fit the
-        // safe pointer-offset range [-BPF_MAX_VAR_OFF, BPF_MAX_VAR_OFF]
+        // sane addend check (kernel check_reg_sane_offset_scalar): the
+        // scalar's signed minimum must fit the safe pointer-offset range
+        // [-BPF_MAX_VAR_OFF, BPF_MAX_VAR_OFF] (a constant is its own
+        // minimum, so both ends are still checked for constants)
         let (slo, shi) = match as_signed(a) {
             Some(s) => s,
             None => {
@@ -1442,7 +1466,7 @@ impl<'a> SpecRunner<'a> {
                 ));
             }
         };
-        if slo <= -BPF_MAX_VAR_OFF || slo == i64::MIN || shi >= BPF_MAX_VAR_OFF {
+        if slo <= -BPF_MAX_VAR_OFF || slo == i64::MIN || slo >= BPF_MAX_VAR_OFF {
             return Err(self.failure(
                 pc,
                 format!("value {slo}..{shi} makes pointer be out of bounds"),
@@ -1450,22 +1474,24 @@ impl<'a> SpecRunner<'a> {
         }
         match state.reg(dst) {
             SpecValue::PtrToStack { lo, hi } => {
-                let (slo, shi) = as_signed(a).unwrap_or((0, 0));
+                let new_lo = lo.saturating_add(slo);
+                self.check_sane_result_offset(pc, "stack", new_lo)?;
                 state.set_reg(
                     dst,
                     SpecValue::PtrToStack {
-                        lo: lo.saturating_add(slo),
+                        lo: new_lo,
                         hi: hi.saturating_add(shi),
                     },
                 );
                 Ok(())
             }
             SpecValue::PtrToMapValue { lo, hi, size } => {
-                let (slo, shi) = as_signed(a).unwrap_or((0, 0));
+                let new_lo = lo.saturating_add(slo);
+                self.check_sane_result_offset(pc, "map_value", new_lo)?;
                 state.set_reg(
                     dst,
                     SpecValue::PtrToMapValue {
-                        lo: lo.saturating_add(slo),
+                        lo: new_lo,
                         hi: hi.saturating_add(shi),
                         size,
                     },
@@ -2684,6 +2710,215 @@ mod tests {
         match run(insns) {
             SpecVerdict::Reject(f) => f.message.contains(needle),
             _ => false,
+        }
+    }
+
+    fn spec_runner<'a>(program: &'a [BpfInsn], maps: &'a HashMap<u32, MapInfo>) -> SpecRunner<'a> {
+        SpecRunner {
+            program,
+            maps,
+            visited: HashMap::new(),
+            loop_heads: Vec::new(),
+            next_ref_id: 0x4000_0000,
+            limits: SpecLimits::default(),
+            prog_type: crate::prog_type::ProgType::SocketFilter,
+        }
+    }
+
+    fn signed_range(lo: i64, hi: i64) -> SpecValue {
+        SpecValue::Scalar {
+            lo: lo as u64,
+            hi: hi as u64,
+        }
+    }
+
+    // ── BPF_MAX_VAR_OFF boundary regressions (#173) ─────────────────────
+
+    #[test]
+    fn spec_max_var_off_constant_boundary() {
+        // kernel BPF_MAX_VAR_OFF = 1 << 29: |const addend| >= the bound
+        // rejects at arithmetic time, just below accepts
+        assert_eq!(BPF_MAX_VAR_OFF, 1 << 29);
+        let max = BPF_MAX_VAR_OFF as i32;
+        for (imm, accept) in [
+            (max - 1, true),
+            (-(max - 1), true),
+            (max, false),
+            (max + 1, false),
+            (-max, false),
+            (-(max + 1), false),
+        ] {
+            let insns = [
+                insn_bytes(opcode::MOV_REG, 6, 10, 0, 0),
+                insn_bytes(opcode::ADD_IMM, 6, 0, 0, imm),
+                insn_bytes(opcode::MOV_IMM, 0, 0, 0, 1),
+                insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+            ];
+            let verdict = run(&insns);
+            assert_eq!(
+                matches!(verdict, SpecVerdict::Accept),
+                accept,
+                "imm {imm}: {verdict:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn spec_max_var_off_range_boundary() {
+        // range addends: the signed minimum bounds the arithmetic-time
+        // check (kernel check_reg_sane_offset_scalar); the addend path
+        // and scalar += pointer share the same check (#173)
+        let max = BPF_MAX_VAR_OFF;
+        let program: [BpfInsn; 0] = [];
+        let maps = HashMap::new();
+        let runner = spec_runner(&program, &maps);
+        let cases = [
+            (max - 2, max - 1, true),
+            (max - 1, max, true),
+            (0, max, true),
+            (-(max - 1), -(max - 2), true),
+            (max, max + 1, false),
+            (max + 1, max + 2, false),
+            (-max, -(max - 1), false),
+            (-(max + 1), -max, false),
+        ];
+        for (lo, hi, accept) in cases {
+            let addend = signed_range(lo, hi);
+            let mut ptr_state = SpecState::initial();
+            ptr_state.set_reg(6, SpecValue::PtrToStack { lo: 0, hi: 0 });
+            let result = runner.ptr_add(&mut ptr_state, 0, 6, addend);
+            assert_eq!(
+                result.is_ok(),
+                accept,
+                "ptr_add range {lo}..{hi}: {result:?}"
+            );
+            if accept {
+                assert_eq!(
+                    ptr_state.reg(6),
+                    SpecValue::PtrToStack { lo, hi },
+                    "ptr_add range {lo}..{hi}"
+                );
+            } else if let Err(SpecVerdict::Reject(f)) = result {
+                assert!(
+                    f.message.contains("out of bounds"),
+                    "ptr_add range {lo}..{hi}: {}",
+                    f.message
+                );
+            }
+
+            let mut scalar_state = SpecState::initial();
+            let result = runner.scalar_plus_pointer(
+                &mut scalar_state,
+                0,
+                6,
+                SpecValue::PtrToStack { lo: 0, hi: 0 },
+                addend,
+            );
+            assert_eq!(
+                result.is_ok(),
+                accept,
+                "scalar += pointer range {lo}..{hi}: {result:?}"
+            );
+            if accept {
+                assert_eq!(
+                    scalar_state.reg(6),
+                    SpecValue::PtrToStack { lo, hi },
+                    "scalar += pointer range {lo}..{hi}"
+                );
+            }
+        }
+        // an unbounded/unsplittable interval stays rejected
+        let mut state = SpecState::initial();
+        state.set_reg(6, SpecValue::PtrToStack { lo: 0, hi: 0 });
+        let result = runner.ptr_add(&mut state, 0, 6, SpecValue::unknown_scalar());
+        assert!(
+            matches!(result, Err(SpecVerdict::Reject(ref f)) if f.message.contains("unbounded min")),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn spec_max_var_off_result_offset_boundary() {
+        // check_reg_sane_offset_ptr: the minimum resulting pointer
+        // offset must stay inside ±BPF_MAX_VAR_OFF even when the addend
+        // alone is sane (#173)
+        let max = BPF_MAX_VAR_OFF;
+        let program: [BpfInsn; 0] = [];
+        let maps = HashMap::new();
+        let runner = spec_runner(&program, &maps);
+        for (lo, hi, accept) in [
+            (max - 2, max - 1, true),
+            (max - 1, max - 1, true),
+            (-(max - 1), -(max - 1), false),
+            (-(max - 1), -(max - 2), false),
+        ] {
+            let mut state = SpecState::initial();
+            state.set_reg(6, SpecValue::PtrToStack { lo: -8, hi: -8 });
+            let result = runner.ptr_add(&mut state, 0, 6, signed_range(lo, hi));
+            assert_eq!(result.is_ok(), accept, "range {lo}..{hi}: {result:?}");
+            if accept {
+                assert_eq!(
+                    state.reg(6),
+                    SpecValue::PtrToStack {
+                        lo: lo - 8,
+                        hi: hi - 8,
+                    }
+                );
+            } else if let Err(SpecVerdict::Reject(f)) = result {
+                assert!(
+                    f.message.contains("pointer offset"),
+                    "range {lo}..{hi}: {}",
+                    f.message
+                );
+            }
+
+            let mut map_state = SpecState::initial();
+            map_state.set_reg(
+                6,
+                SpecValue::PtrToMapValue {
+                    lo: -8,
+                    hi: -8,
+                    size: 64,
+                },
+            );
+            let result = runner.ptr_add(&mut map_state, 0, 6, signed_range(lo, hi));
+            assert_eq!(result.is_ok(), accept, "map range {lo}..{hi}: {result:?}");
+            if !accept && let Err(SpecVerdict::Reject(f)) = result {
+                assert!(f.message.contains("map_value pointer offset"));
+            }
+        }
+        // scalar += pointer applies the same result-offset bound
+        let mut state = SpecState::initial();
+        let result = runner.scalar_plus_pointer(
+            &mut state,
+            0,
+            6,
+            SpecValue::PtrToStack { lo: -8, hi: -8 },
+            signed_range(-(max - 1), -(max - 1)),
+        );
+        assert!(
+            matches!(result, Err(SpecVerdict::Reject(ref f)) if f.message.contains("pointer offset")),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn spec_and_mini_agree_at_max_var_off_constant_boundary() {
+        // focused consistency fixture: both oracles give the same
+        // verdict for constants just below/at/above ±BPF_MAX_VAR_OFF
+        let max = BPF_MAX_VAR_OFF as i32;
+        for imm in [max - 1, -(max - 1), max, max + 1, -max, -(max + 1)] {
+            let insns = [
+                insn_bytes(opcode::MOV_REG, 6, 10, 0, 0),
+                insn_bytes(opcode::ADD_IMM, 6, 0, 0, imm),
+                insn_bytes(opcode::MOV_IMM, 0, 0, 0, 1),
+                insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+            ];
+            let spec_accept = matches!(run(&insns), SpecVerdict::Accept);
+            let bytes: Vec<u8> = insns.iter().flatten().copied().collect();
+            let program = crate::insn::decode_program(&bytes).expect("decode");
+            let mini_accept = crate::mini::verify_mini(&program, &[]).is_ok();
+            assert_eq!(spec_accept, mini_accept, "imm {imm}");
         }
     }
 
