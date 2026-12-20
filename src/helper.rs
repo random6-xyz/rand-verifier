@@ -148,6 +148,13 @@ pub(crate) fn helper_prototype(id: i32) -> Option<&'static HelperPrototype> {
                 delta: 0,
             }),
         }),
+        // BPF_FUNC_map_delete_elem: map_delete(map, key) → scalar
+        // (kernel RET_INTEGER; the dynamic key-buffer contract is
+        // checked in exec::check_map_helper_args, #171)
+        3 => Some(&HelperPrototype {
+            args: &[ArgType::PtrToMap, ArgType::PtrToStack],
+            return_type: UNKNOWN_SCALAR,
+        }),
         // BPF_FUNC_ktime_get_ns: no arguments, unknown u64 scalar
         // (kernel RET_INTEGER, bpf_base_func_proto)
         5 => Some(&HelperPrototype {
@@ -166,10 +173,25 @@ pub(crate) fn helper_prototype(id: i32) -> Option<&'static HelperPrototype> {
             args: &[],
             return_type: UNKNOWN_SCALAR,
         }),
-        // BPF_FUNC_get_numa_node_id: no arguments, unknown scalar
-        // (kernel RET_INTEGER, bpf_base_func_proto)
-        10 => Some(&HelperPrototype {
+        // bpf_base_func_proto scalar helpers with no arguments
+        // (kernel RET_INTEGER): get_current_pid_tgid (14),
+        // get_current_uid_gid (15), get_numa_node_id (42),
+        // get_current_cgroup_id (80), jiffies64 (118). The ids follow
+        // include/uapi/linux/bpf.h (#171); note
+        // BPF_FUNC_l3_csum_replace is 10 and stays unmodelled.
+        // get_cgroup_classid (17) is deliberately not here: its
+        // prototype depends on the program type (SCHED_CLS requires
+        // R1 = ctx in tc_cls_act_func_proto, the CAP_BPF base proto
+        // takes no argument).
+        14 | 15 | 42 | 80 | 118 => Some(&HelperPrototype {
             args: &[],
+            return_type: UNKNOWN_SCALAR,
+        }),
+        // BPF_FUNC_get_current_ancestor_cgroup_id (123):
+        // ancestor_cgroup_id(ancestor_level) → scalar (ARG_ANYTHING,
+        // RET_INTEGER; bpf_base_func_proto, #171)
+        123 => Some(&HelperPrototype {
+            args: &[ArgType::Scalar],
             return_type: UNKNOWN_SCALAR,
         }),
         // BPF_FUNC_ringbuf_reserve: reserve(ringbuf_map, size, flags)
@@ -302,4 +324,37 @@ pub(crate) fn check_call_args(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helper_table_ids_match_uapi_bpf_h() {
+        // include/uapi/linux/bpf.h: map_delete_elem (3), the
+        // no-argument bpf_base_func_proto scalar helpers, and
+        // get_current_ancestor_cgroup_id (123).
+        let delete = helper_prototype(3).expect("map_delete_elem");
+        assert_eq!(delete.args, &[ArgType::PtrToMap, ArgType::PtrToStack]);
+        assert_eq!(delete.return_type, UNKNOWN_SCALAR);
+
+        for id in [14, 15, 42, 80, 118] {
+            let proto = helper_prototype(id).unwrap_or_else(|| panic!("helper {id}"));
+            assert!(proto.args.is_empty(), "helper {id}");
+            assert_eq!(proto.return_type, UNKNOWN_SCALAR, "helper {id}");
+        }
+
+        let ancestor = helper_prototype(123).expect("get_current_ancestor_cgroup_id");
+        assert_eq!(ancestor.args, &[ArgType::Scalar]);
+        assert_eq!(ancestor.return_type, UNKNOWN_SCALAR);
+
+        // l3_csum_replace is 10 and remains unmodelled; get_numa_node_id
+        // is 42 (not 10); get_cgroup_classid (17) has a program-type-
+        // dependent prototype and stays unmodelled as well.
+        assert!(helper_prototype(10).is_none());
+        assert!(helper_prototype(17).is_none());
+        assert!(helper_prototype(42).is_some());
+        assert!(helper_prototype(99).is_none());
+    }
 }

@@ -441,8 +441,9 @@ pub(crate) fn step(
             let helper = helper_prototype(*imm)
                 .ok_or_else(|| VerificationFailure::new(pc, format!("unknown helper {}", imm)))?;
             // map helpers have a dynamic contract (key/value sizes from
-            // the map metadata, #89); the generic table covers the rest
-            if matches!(*imm, 1 | 2) {
+            // the map metadata, #89; map_delete_elem's key contract #171);
+            // the generic table covers the rest
+            if matches!(*imm, 1..=3) {
                 check_map_helper_args(pc, *imm, state)?;
             } else {
                 check_helper_args(pc, helper, state)?;
@@ -1574,7 +1575,8 @@ fn map_value_access_check(
 /// The map-helper argument contract (#89): R1 = CONST_PTR_TO_MAP (a
 /// map fd loaded with ldimm64), R2 = key buffer, and for
 /// `map_update_elem` R3 = value buffer, R4 = flags scalar (kernel:
-/// ARG_PTR_TO_MAP_KEY / ARG_PTR_TO_MAP_VALUE).
+/// ARG_PTR_TO_MAP_KEY / ARG_PTR_TO_MAP_VALUE). `map_delete_elem` (3)
+/// takes the same map + key contract as lookup (#171).
 fn check_map_helper_args(
     pc: u32,
     imm: i32,

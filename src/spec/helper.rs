@@ -4,8 +4,9 @@
 //! [`crate::helper`]'s `ArgType`/`RegState` matching: it validates
 //! arguments against the spec's dynamic [`SpecValue`] types and
 //! declares the R0 result. The helper set mirrors the socket-filter
-//! surface the corpus exercises (map family, prandom, ringbuf, dynptr;
-//! the rest of the kernel's set rejects with "unknown helper").
+//! surface the corpus exercises (map family, base scalar helpers,
+//! prandom, ringbuf, dynptr; the rest of the kernel's set rejects with
+//! "unknown helper").
 
 /// Expected dynamic type of one helper argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,11 +73,30 @@ pub(crate) fn spec_helper(id: i32) -> Option<&'static SpecHelper> {
             ],
             ret: SpecRet::Zero,
         }),
-        // ktime_get_ns / get_smp_processor_id / get_numa_node_id /
-        // ktime_get_boot_ns / ktime_get_coarse_ns / ktime_get_tai_ns:
-        // unknown scalar returns
-        5 | 8 | 10 | 125 | 160 | 208 => Some(&SpecHelper {
+        // BPF_FUNC_map_delete_elem (3): map_delete(map, key) → scalar
+        // (kernel RET_INTEGER; the key buffer's key_size bytes must be
+        // initialized, #171)
+        3 => Some(&SpecHelper {
+            args: &[SpecArg::PtrToMap, SpecArg::PtrToStackInit { size: 0 }],
+            ret: SpecRet::UnknownScalar,
+        }),
+        // bpf_base_func_proto scalar helpers with no arguments
+        // (kernel RET_INTEGER): get_current_pid_tgid (14),
+        // get_current_uid_gid (15), get_numa_node_id (42),
+        // get_current_cgroup_id (80), jiffies64 (118), plus the
+        // ktime/processor-id family (5, 8, 125, 160, 208). Ids follow
+        // include/uapi/linux/bpf.h (#171). get_cgroup_classid (17) is
+        // omitted: its prototype varies by program type (SCHED_CLS
+        // requires R1 = ctx).
+        5 | 8 | 14 | 15 | 42 | 80 | 118 | 125 | 160 | 208 => Some(&SpecHelper {
             args: &[],
+            ret: SpecRet::UnknownScalar,
+        }),
+        // BPF_FUNC_get_current_ancestor_cgroup_id (123):
+        // ancestor_cgroup_id(ancestor_level) → scalar (ARG_ANYTHING,
+        // RET_INTEGER; #171)
+        123 => Some(&SpecHelper {
+            args: &[SpecArg::Scalar],
             ret: SpecRet::UnknownScalar,
         }),
         // get_prandom_u32: an unknown u32 (zero-extended) — the kernel
@@ -180,10 +200,20 @@ mod tests {
     #[test]
     fn helper_set() {
         assert!(spec_known_helper(1));
+        assert!(spec_known_helper(3));
         assert!(spec_known_helper(7));
         assert!(spec_known_helper(131));
         assert!(spec_known_helper(197));
         assert!(spec_known_helper(201));
+        for id in [14, 15, 42, 80, 118, 123] {
+            assert!(spec_known_helper(id), "helper {id}");
+        }
+        // BPF_FUNC_l3_csum_replace (10) stays unmodelled; the kernel
+        // assigns get_numa_node_id to 42 (include/uapi/linux/bpf.h);
+        // get_cgroup_classid (17) has a program-type-dependent
+        // prototype in the kernel and stays unknown.
+        assert!(!spec_known_helper(10));
+        assert!(!spec_known_helper(17));
         assert!(!spec_known_helper(0));
         assert!(!spec_known_helper(99));
     }

@@ -801,6 +801,69 @@ mod tests {
     }
 
     #[test]
+    fn helper_contracts_agree_across_mini_concrete_spec() {
+        use crate::spec::{SpecVerdict, verify_spec_with};
+
+        let check = |env: &mut BpfVerifierEnv, insns: &[[u8; 8]], label: &str| {
+            env.setup_prog_bytes(&prog_bytes(insns)).unwrap();
+            let verdict = env.verify().unwrap();
+            assert!(
+                matches!(verdict, Verdict::Safe),
+                "{label}: mini rejected: {verdict:?}"
+            );
+            let report = env.concrete_report.as_ref().expect("concrete report");
+            assert!(
+                report.violations.is_empty(),
+                "{label}: concrete violations {:?}",
+                report.violations
+            );
+            assert!(!report.inconclusive, "{label}: concrete inconclusive");
+            assert!(
+                report.unexpected_failure.is_none(),
+                "{label}: concrete failure {:?}",
+                report.unexpected_failure
+            );
+            let spec = verify_spec_with(env.program_insns(), env.maps(), env.prog_type());
+            assert_eq!(spec, SpecVerdict::Accept, "{label}: spec {spec:?}");
+        };
+
+        // No-argument scalar base helpers added in #171.
+        for imm in [14, 15, 42, 80, 118] {
+            let insns = [
+                insn_bytes(opcode::CALL, 0, 0, 0, imm),
+                insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+            ];
+            let mut env = BpfVerifierEnv::new();
+            check(&mut env, &insns, &format!("helper {imm}"));
+        }
+
+        // get_current_ancestor_cgroup_id (123) takes a scalar argument.
+        let ancestor = [
+            insn_bytes(opcode::MOV_IMM, 1, 0, 0, 0),
+            insn_bytes(opcode::CALL, 0, 0, 0, 123),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let mut env = BpfVerifierEnv::new();
+        check(&mut env, &ancestor, "helper 123");
+
+        // map_delete_elem (3): map_add(map_fd,1); r2 = r10 - 8;
+        // [r10-8] = 0; call 3; exit.
+        let map_delete = [
+            insn_bytes(opcode::LD_IMM64, 1, opcode::PSEUDO_MAP_FD, 0, 1),
+            insn_bytes(0, 0, 0, 0, 0),
+            insn_bytes(opcode::MOV_REG, 2, 10, 0, 0),
+            insn_bytes(opcode::ADD_IMM, 2, 0, 0, -8),
+            insn_bytes(opcode::MOV_IMM, 3, 0, 0, 0),
+            insn_bytes(opcode::ST_STACK, 10, 3, -8, 0),
+            insn_bytes(opcode::CALL, 0, 0, 0, 3),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let mut env = BpfVerifierEnv::new();
+        env.register_map(1, MapInfo::array_default());
+        check(&mut env, &map_delete, "helper 3");
+    }
+
+    #[test]
     fn verify_reject_uninit_cross_check() {
         // r0 = 1; r0 += r2 (uninitialized); exit
         let insns = [
