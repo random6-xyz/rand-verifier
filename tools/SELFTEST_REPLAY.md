@@ -45,21 +45,35 @@ counting as `agree-reject` on the raw axis.
 
 CI has no bpf-next image, so the hosted gate uses the selftest expectations
 and a committed baseline. To record the real kernel column on the pinned
-image:
+image (the assets dir holds the guest `bzImage` and `rootfs.cpio.gz`):
 
 ```sh
-QEMU_ASSETS=$PWD/fuzz-out/kernel-<sha> tools/qemu-share.sh --fresh
+# one-time: populate the assets dir with the pinned bzImage and rootfs
+export QEMU_ASSETS=$PWD/fuzz-out/kernel-a30c772627b2
+tools/qemu-share.sh --fresh
 tools/qemu-boot.sh
-python3 tools/guest_replay.py --share <share> \
+python3 tools/guest_replay.py \
+    --share "$QEMU_ASSETS/share" \
     --manifest /tmp/selftest-corpus/manifest.jsonl \
     --programs /tmp/selftest-corpus/programs \
     --out /tmp/kernel-column.jsonl
 tools/qemu-boot.sh --stop
-cargo run --release --bin replay -- ... --kernel-column /tmp/kernel-column.jsonl
+cargo run --release --bin replay -- \
+    --manifest /tmp/selftest-corpus/manifest.jsonl \
+    --programs /tmp/selftest-corpus/programs \
+    --kernel-column /tmp/kernel-column.jsonl \
+    --json /tmp/replay.json
 ```
 
-Commit the column with the image hash in the report (`--json`) so a later
-review can tell which kernel produced it.
+`guest_replay.py` writes one JSONL row per kernel verdict with `id`,
+`verdict`, `message` and `insn_idx` (the fields `replay --kernel-column`
+consumes), plus kernel provenance fields `kernel_commit`, `kernel_version`
+and `kernel_release`. The guest records `/proc/version` during the batch;
+pass `--kernel-commit <sha>` to pin an explicit commit. Non-verdict
+infrastructure failures (timeout, cannot-read, unprivileged denial) are
+counted and skipped, never written as fake verdicts. The rows carry that
+provenance, so commit the column together with the report (`--json`) and
+a later review can tell which kernel produced it.
 
 ## Baseline gate
 
@@ -67,14 +81,20 @@ review can tell which kernel produced it.
 triaged. CI runs:
 
 ```sh
-cargo run --release --bin replay -- ... --baseline tools/replay-baseline.json --gate
+cargo run --release --bin replay -- \
+    --manifest /tmp/selftest-corpus/manifest.jsonl \
+    --programs /tmp/selftest-corpus/programs \
+    --baseline tools/replay-baseline.json --gate
 ```
 
 The gate fails when a finding id is **not** in the baseline. Shrinking the
 list (a model learns a surface) is always allowed: regenerate the baseline
 
 ```sh
-cargo run --release --bin replay -- ... --baseline tools/replay-baseline.json --write-baseline
+cargo run --release --bin replay -- \
+    --manifest /tmp/selftest-corpus/manifest.jsonl \
+    --programs /tmp/selftest-corpus/programs \
+    --baseline tools/replay-baseline.json --write-baseline
 ```
 
 and commit the smaller list. Never add an id without a triage note in the

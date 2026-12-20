@@ -46,19 +46,38 @@ make -j"$(nproc)" bzImage
 The config fragment sets `CONFIG_BPF_UNPRIV_DEFAULT_OFF=n`, so the guest boots
 with unprivileged loads enabled.
 
-## Replay mapping (next step)
+## Replay mapping
 
 The corpus manifest already carries `.result_unpriv` and `errstr_unpriv`
 (e.g. `verifier/jump.c`: `.result = ACCEPT`, `.result_unpriv = REJECT`,
-`"R1 pointer comparison"`). Once the unpriv image exists:
+`"R1 pointer comparison"`). `tools/guest_replay.py` implements the host
+side of the 9p share protocol and forwards `--use-unpriv` as
+`/sbin/agent --caps unpriv`. With the unpriv image booted and the selftest
+corpus extracted under `/tmp/selftest-corpus`:
 
 ```sh
-python3 tools/guest_replay.py --share <share> --manifest <corpus>/manifest.jsonl \
-    --programs <corpus>/programs --out /tmp/unpriv.jsonl --skip-fixups \
+export QEMU_ASSETS=$PWD/fuzz-out/kernel-a30c772627b2-unpriv
+tools/qemu-share.sh --fresh
+tools/qemu-boot.sh
+python3 tools/guest_replay.py \
+    --share "$QEMU_ASSETS/share" \
+    --manifest /tmp/selftest-corpus/manifest.jsonl \
+    --programs /tmp/selftest-corpus/programs \
+    --out /tmp/unpriv.jsonl --skip-fixups \
     --only-prog-type none --use-unpriv
-cargo run --release --bin replay -- --manifest <corpus>/manifest.jsonl \
-    --programs <corpus>/programs --kernel-column /tmp/unpriv-column.jsonl --gate
+tools/qemu-boot.sh --stop
+cargo run --release --bin replay -- \
+    --manifest /tmp/selftest-corpus/manifest.jsonl \
+    --programs /tmp/selftest-corpus/programs \
+    --kernel-column /tmp/unpriv.jsonl \
+    --baseline tools/replay-baseline.json --gate
 ```
+
+`--skip-fixups` drops rows whose selftest loader needs map/BTF fixups,
+`--only-prog-type none` keeps rows without an explicit prog type (the
+default socket-filter tests), and `--use-unpriv` selects the `unpriv`
+capability mode. The emitted JSONL is consumed directly by
+`replay --kernel-column`.
 
 The model already follows the privileged rules (pointer comparisons,
 uninit stack reads); the unpriv kernel column is the remaining evidence
@@ -86,16 +105,25 @@ socket-filter programs still load.
 Reproduce:
 
 ```sh
-# one-time: build the guest kernel with the fragment merged, then
-#   tools/qemu-assets.sh --sample-initramfs
+# one-time: build the guest kernel with the fragment merged, copy it
+# into the assets dir, and build the sample initramfs
+#   QEMU_ASSETS=$PWD/fuzz-out/kernel-a30c772627b2-unpriv \
+#     tools/qemu-assets.sh -k <bpf-next>/arch/x86/boot/bzImage
+#   QEMU_ASSETS=$PWD/fuzz-out/kernel-a30c772627b2-unpriv \
+#     tools/qemu-assets.sh --sample-initramfs
 # (the agent must be rebuilt first: cargo build --release
 #  --no-default-features --features agent-musl \
 #  --target x86_64-unknown-linux-musl --bin agent)
-QEMU_ASSETS=$PWD/fuzz-out/kernel-a30c772627b2-unpriv \
-  tools/qemu-share.sh --fresh && QEMU_ASSETS=$PWD/fuzz-out/kernel-a30c772627b2-unpriv \
-  tools/qemu-boot.sh
-# submit job/<case>.bin with a run.sh that calls
-#   /sbin/agent --caps unpriv job/<case>.bin
+export QEMU_ASSETS=$PWD/fuzz-out/kernel-a30c772627b2-unpriv
+tools/qemu-share.sh --fresh
+tools/qemu-boot.sh
+python3 tools/guest_replay.py \
+    --share "$QEMU_ASSETS/share" \
+    --manifest /tmp/selftest-corpus/manifest.jsonl \
+    --programs /tmp/selftest-corpus/programs \
+    --out /tmp/unpriv.jsonl --skip-fixups \
+    --only-prog-type none --use-unpriv
+tools/qemu-boot.sh --stop
 ```
 
 The unprivileged half of the pointer-comparison rule is therefore
