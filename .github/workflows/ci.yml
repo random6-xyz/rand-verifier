@@ -16,6 +16,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check pinned kernel baseline metadata
+        run: ./tools/check-kernel-baseline.sh
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -53,7 +56,7 @@ jobs:
           git init -q /tmp/bpf-next
           cd /tmp/bpf-next
           git remote add origin https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf-next.git
-          git fetch -q --depth 1 --filter=blob:none origin a30c772627b2ef4bc715332b1b04938a914556cd
+          git fetch -q --depth 1 --filter=blob:none origin 6eb627effe3d01088c29ad34b9d9434141efd8a3
           git sparse-checkout init --cone
           git sparse-checkout set tools/include tools/lib tools/testing/selftests/bpf/verifier
           git checkout -q FETCH_HEAD
@@ -188,6 +191,7 @@ jobs:
           if-no-files-found: error
 
   drift:
+    # Historical drift baseline name kept stable for the required check context.
     name: Drift check (bpf-next 7.2.0-rc6 baseline)
     runs-on: ubuntu-24.04
     steps:
@@ -198,13 +202,17 @@ jobs:
       - name: Build the drift tool
         run: cargo build --bin drift
 
-      - name: Compare mini verdicts and state counts against the baseline
+      - name: Compare mini verdicts and state counts against the historical baseline
         # The kernel side of the baseline is recorded in the bpf-next
         # qemu guest (tools/drift-baseline/); the CI re-verifies the
         # deterministic mini side on every push and exits 1 on a
         # verdict flip or a checkpoint-count change (#102).
+        # This is the historical pre-sync drift baseline measured on
+        # bpf-next 7.2.0-rc6; keep its provenance (current pin lives in
+        # tools/kernel-baseline.env).
         run: |
           ./target/debug/drift --record --mini-only /tmp/drift-ci.json
+          # Historical drift baseline measured on bpf-next 7.2.0-rc6.
           ./target/debug/drift --compare tools/drift-baseline/v0.9-bpfnext-7.2.0-rc6.json --new /tmp/drift-ci.json
 
       - name: Upload the drift report

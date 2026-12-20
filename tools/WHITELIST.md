@@ -12,7 +12,7 @@ suppression is counted in `summary.json`:
 A fingerprint must name the exact mechanism. Broad rules ("any loop", "any
 `!root` message") are not allowed: they hide live false rejects like K-1b
 (`r0=0; r0+=1; if r0!=4 goto -2; exit` is accepted with full capabilities
-and rejected under CAP_BPF on bpf-next `a30c772627b2`).
+and rejected under CAP_BPF on bpf-next `a30c772627b2` (historical evidence; the current pinned baseline is `7.4.0-rc7` / `6eb627effe3d` in `tools/kernel-baseline.env`).
 
 ## Entries
 

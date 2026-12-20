@@ -1,12 +1,14 @@
 {
   "allowed_findings": [
     "atomic_fetch__000",
-    "calls__057",
+    "calls__031",
     "calls__058",
-    "calls__061",
+    "calls__059",
     "calls__062",
-    "calls__068",
-    "calls__070",
+    "calls__063",
+    "calls__067",
+    "calls__069",
+    "calls__071",
     "ctx_skb__004",
     "jset__006",
     "jset__007",
@@ -14,14 +16,15 @@
     "precise__001"
   ],
   "counts": {
-    "agree": 166,
+    "agree": 165,
     "inconclusive": 30,
     "kernel-overstrict-candidate": 1,
     "kernel-unsound-candidate": 8,
+    "rv-precision-gap": 1,
     "rv-soundness-bug": 1,
-    "soundness-candidate": 2,
-    "surface-gap": 226,
-    "whitelisted": 44
+    "soundness-candidate": 3,
+    "surface-gap": 227,
+    "whitelisted": 43
   },
   "kernel_source": "expected",
   "strict": false
