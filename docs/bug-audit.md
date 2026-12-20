@@ -2,7 +2,7 @@
 
 ## Scope and method
 
-This was one bounded, repository-wide audit of `rand-verifier`, targeting `main` at `eb7637a` plus the existing working-tree change in `src/insn.rs`. Exactly ten read-only reviewer subagents ran in parallel on non-overlapping scopes. The parent merged duplicates, checked source evidence, and added regression tests for confirmed findings. The audit is broad but does not prove the repository bug-free.
+This was one bounded, repository-wide audit of `rand-verifier`, targeting `main` at `eb7637a` (2026-08-30) plus the existing working-tree change in `src/insn.rs`. Exactly ten read-only reviewer subagents ran in parallel on non-overlapping scopes. The parent merged duplicates, checked source evidence, and added regression tests for confirmed findings. The audit is broad but does not prove the repository bug-free.
 
 The ten scopes were:
 
@@ -52,7 +52,11 @@ A spec-oracle review raised a concern that a narrow store might cross an 8-byte 
 
 The scalar/tnum review found no concrete issue in its assigned scope. The decoder review found no remaining issue in the current decoder change.
 
-## Final verification
+## Verification at audit time (historical)
+
+The counts below were measured for the audit snapshot at `eb7637a`; they are
+historical and change as tests and features grow. Run `cargo test` (or see
+README for the current snapshot count) for the authoritative result.
 
 - `cargo test --all-targets -- --quiet`: passed; the library suite reported 623 passed, with all other test targets also passing.
 - `cargo test --no-default-features --lib -- --quiet`: 603 passed.
