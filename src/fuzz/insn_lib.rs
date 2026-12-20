@@ -245,6 +245,8 @@ pub fn encode(insn: &BpfInsn) -> [u8; 8] {
         BpfInsn::CallSub { offset } => (opcode::CALL, 0, 1, 0, *offset),
         BpfInsn::CallKfunc { btf_id } => (opcode::CALL, 0, 2, 0, *btf_id),
         BpfInsn::Exit => (opcode::EXIT, 0, 0, 0, 0),
+        BpfInsn::UnwindGoto { offset } => (opcode::JCOND, 0, opcode::UNWIND_GOTO, *offset, 0),
+        BpfInsn::UnwindExit => (opcode::EXIT, 0, opcode::UNWIND_EXIT, 0, 0),
     };
     let mut b = [0u8; 8];
     b[0] = code;
@@ -443,6 +445,18 @@ pub fn exit() -> BpfInsn {
     BpfInsn::Exit
 }
 
+/// `unwind_goto` (#169): the landing-pad jump after a subprog call
+/// (`BPF_JMP|BPF_JCOND` with `BPF_UNWIND_GOTO`).
+pub fn unwind_goto(offset: i16) -> BpfInsn {
+    BpfInsn::UnwindGoto { offset }
+}
+
+/// `unwind_exit` (#169): a subprog return that marks the call as unwound
+/// (`BPF_JMP|BPF_EXIT` with `BPF_UNWIND_EXIT`).
+pub fn unwind_exit() -> BpfInsn {
+    BpfInsn::UnwindExit
+}
+
 // ── Value pools ─────────────────────────────────────────────────────────────
 
 /// Interesting 16-bit offsets: syzkaller's `bpf_insn_offsets` pool
@@ -565,8 +579,8 @@ pub fn opcode_family(insn: &BpfInsn) -> &'static str {
         BpfInsn::CallSub { .. } | BpfInsn::CallKfunc { .. } => "subcall",
         BpfInsn::Atomic { .. } => "atomic",
         BpfInsn::LdAbs { .. } | BpfInsn::LdInd { .. } => "ldabs",
-        BpfInsn::Jmp { .. } => "jmp",
-        BpfInsn::Exit => "exit",
+        BpfInsn::Jmp { .. } | BpfInsn::UnwindGoto { .. } => "jmp",
+        BpfInsn::Exit | BpfInsn::UnwindExit => "exit",
     }
 }
 
@@ -646,6 +660,8 @@ mod tests {
             jmp(1),
             call(7),
             exit(),
+            unwind_goto(1),
+            unwind_exit(),
         ]
     }
 
@@ -689,6 +705,14 @@ mod tests {
         );
         assert_eq!(encode(&call(7)), insn_bytes(opcode::CALL, 0, 0, 0, 7));
         assert_eq!(encode(&exit()), insn_bytes(opcode::EXIT, 0, 0, 0, 0));
+        assert_eq!(
+            encode(&unwind_goto(4)),
+            insn_bytes(opcode::JCOND, 0, opcode::UNWIND_GOTO, 4, 0)
+        );
+        assert_eq!(
+            encode(&unwind_exit()),
+            insn_bytes(opcode::EXIT, 0, opcode::UNWIND_EXIT, 0, 0)
+        );
     }
 
     /// The builder inventory covers exactly the supported opcode table:
@@ -756,18 +780,22 @@ mod tests {
             opcode::JMP,
             opcode::CALL,
             opcode::EXIT,
+            opcode::JCOND,
         ];
 
         let mut builder_codes: Vec<u8> = all_builders().iter().map(|i| encode(i)[0]).collect();
         builder_codes.sort_unstable();
+        // selectors share an opcode (unwind_exit uses BPF_EXIT), so the
+        // coverage comparison is over the distinct opcode set.
+        builder_codes.dedup();
         let mut supported_codes = supported.to_vec();
         supported_codes.sort_unstable();
+        supported_codes.dedup();
 
         assert_eq!(
             builder_codes, supported_codes,
             "builder inventory and the opcode table drifted apart"
         );
-        assert_eq!(all_builders().len(), supported.len());
     }
 
     /// The value pools stay within their field widths and carry the

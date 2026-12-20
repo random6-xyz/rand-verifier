@@ -104,6 +104,16 @@ pub(crate) mod opcode {
     pub const JSET_IMM: u8 = 0x45; // BPF_JMP | BPF_JSET | BPF_K
     pub const CALL: u8 = 0x85; // BPF_JMP | BPF_CALL — imm is the helper id
     pub const EXIT: u8 = 0x95; // BPF_JMP | BPF_EXIT
+    /// `BPF_JMP | BPF_JCOND` (#169): conditional pseudo jumps whose target
+    /// is in `off`; `src_reg` selects the kind.
+    pub const JCOND: u8 = 0xe5;
+    /// `BPF_JCOND` selector for `unwind_goto` (#169, kernel `BPF_UNWIND_GOTO`).
+    pub const UNWIND_GOTO: u8 = 1;
+    /// `BPF_EXIT` selector for `unwind_exit` (#169, kernel `BPF_UNWIND_EXIT`).
+    pub const UNWIND_EXIT: u8 = 1;
+    /// `BPF_JCOND` selector for `may_goto` (kernel `BPF_MAY_GOTO`; not
+    /// modeled yet).
+    pub const MAY_GOTO: u8 = 0;
 
     // jumps (class 0x06, BPF_JMP32): compare the low 32 bits (#136)
     pub const JMP32_JEQ_IMM: u8 = 0x16;
@@ -700,6 +710,17 @@ pub enum BpfInsn {
         btf_id: i32,
     },
     Exit,
+    /// `BPF_JMP | BPF_JCOND` with `src_reg = BPF_UNWIND_GOTO` (#169):
+    /// taken to `offset` when the preceding subprog call left through
+    /// `unwind_exit`; otherwise control falls through to the next
+    /// instruction.
+    UnwindGoto {
+        offset: i16,
+    },
+    /// `BPF_JMP | BPF_EXIT` with `src_reg = BPF_UNWIND_EXIT` (#169):
+    /// returns from the current subprogram with the unwind flag set so
+    /// the caller's `unwind_goto` (or its caller) receives the path.
+    UnwindExit,
 }
 
 impl BpfInsn {
@@ -738,7 +759,10 @@ impl BpfInsn {
     /// Whether this instruction is expanded by `successors()` instead of
     /// `step()`: terminal (exit), unconditional jumps and comparisons.
     pub(crate) fn is_control_flow(&self) -> bool {
-        matches!(self, BpfInsn::Exit | BpfInsn::Jmp { .. }) || self.is_conditional_branch()
+        matches!(
+            self,
+            BpfInsn::Exit | BpfInsn::UnwindExit | BpfInsn::Jmp { .. } | BpfInsn::UnwindGoto { .. }
+        ) || self.is_conditional_branch()
     }
 }
 
@@ -1163,14 +1187,39 @@ pub fn parse_insn(bytes: &[u8]) -> Result<BpfInsn, DecodeError> {
                 }),
             }
         }
-        // BPF_EXIT: src_reg, dst_reg and imm are reserved (check_jmp_fields)
-        opcode::EXIT => {
-            if src != 0 || dst != 0 || imm != 0 {
+        // BPF_EXIT and its unwind form (#169): dst_reg, imm and the
+        // source form are reserved; src_reg selects exit/unwind_exit
+        // (cancel_exit is verifier-internal and rejected here).
+        op if (op & 0x07 == 0x05 || op & 0x07 == 0x06) && op & 0xf0 == 0x90 => {
+            if op != opcode::EXIT || src > opcode::UNWIND_EXIT || dst != 0 || imm != 0 {
                 return Err(DecodeError::ReservedFields {
                     message: "BPF_EXIT uses reserved fields",
                 });
             }
-            Ok(BpfInsn::Exit)
+            Ok(if src == opcode::UNWIND_EXIT {
+                BpfInsn::UnwindExit
+            } else {
+                BpfInsn::Exit
+            })
+        }
+        // BPF_JMP | BPF_JCOND (#169): dst_reg and imm are reserved; the
+        // offset is the branch target and src_reg selects the kind.
+        // BPF_JMP32 | BPF_JCOND is verifier-internal (cancel_goto / the
+        // 32-bit verifier-added unwind_goto), never a user instruction.
+        op if (op & 0x07 == 0x05 || op & 0x07 == 0x06) && op & 0xf0 == 0xe0 => {
+            if op != opcode::JCOND || src > opcode::UNWIND_GOTO || dst != 0 || imm != 0 {
+                return Err(DecodeError::ReservedFields {
+                    message: "BPF_JCOND uses reserved fields",
+                });
+            }
+            match src {
+                opcode::MAY_GOTO => Err(DecodeError::Unsupported {
+                    op,
+                    reason: "BPF_MAY_GOTO is not implemented",
+                }),
+                opcode::UNWIND_GOTO => Ok(BpfInsn::UnwindGoto { offset }),
+                _ => unreachable!("the selector range was checked above"),
+            }
         }
         // ldimm64 is two slots: the first slot alone is truncated. The
         // full two-slot decode happens in `parse_ldimm64` (driven by the
@@ -1605,6 +1654,8 @@ pub fn disassemble(insn: &BpfInsn) -> String {
         BpfInsn::CallSub { offset } => format!("call subprog +{}", offset),
         BpfInsn::CallKfunc { btf_id } => format!("call kfunc#{}", btf_id),
         BpfInsn::Exit => "exit".to_string(),
+        BpfInsn::UnwindGoto { offset } => format!("unwind_goto {offset:+}"),
+        BpfInsn::UnwindExit => "unwind_exit".to_string(),
     }
 }
 
@@ -1822,6 +1873,88 @@ mod tests {
     fn parse_insn_exit() {
         let insn = parse(opcode::EXIT, 0, 0, 0, 0);
         assert!(matches!(insn, BpfInsn::Exit));
+    }
+
+    // ── unwind instructions (#169) ──────────────────────────────────────────
+
+    #[test]
+    fn parse_insn_unwind_goto() {
+        let insn = parse(opcode::JCOND, 0, opcode::UNWIND_GOTO, 4, 0);
+        assert_eq!(insn, BpfInsn::UnwindGoto { offset: 4 });
+        let insn = parse(opcode::JCOND, 0, opcode::UNWIND_GOTO, -3, 0);
+        assert_eq!(insn, BpfInsn::UnwindGoto { offset: -3 });
+        assert_eq!(
+            disassemble(&BpfInsn::UnwindGoto { offset: 4 }),
+            "unwind_goto +4"
+        );
+    }
+
+    #[test]
+    fn parse_insn_unwind_exit() {
+        let insn = parse(opcode::EXIT, 0, opcode::UNWIND_EXIT, 0, 0);
+        assert_eq!(insn, BpfInsn::UnwindExit);
+        assert_eq!(disassemble(&BpfInsn::UnwindExit), "unwind_exit");
+    }
+
+    #[test]
+    fn parse_insn_unwind_reserved_fields() {
+        // JCOND: dst_reg, imm, selector > BPF_UNWIND_GOTO and the
+        // JMP32/source-bit forms are reserved.
+        for bytes in [
+            insn_bytes(opcode::JCOND, 0, opcode::UNWIND_GOTO, 0, 1),
+            insn_bytes(opcode::JCOND, 1, opcode::UNWIND_GOTO, 0, 0),
+            insn_bytes(opcode::JCOND, 0, opcode::UNWIND_GOTO + 1, 0, 0),
+            insn_bytes(0xe6, 0, opcode::UNWIND_GOTO, 0, 0),
+            insn_bytes(0xed, 0, opcode::UNWIND_GOTO, 0, 0),
+        ] {
+            let err = parse_insn(&bytes).unwrap_err();
+            assert_eq!(
+                err,
+                DecodeError::ReservedFields {
+                    message: "BPF_JCOND uses reserved fields"
+                },
+                "{bytes:02x?}"
+            );
+        }
+        // EXIT: selector > BPF_UNWIND_EXIT and the JMP32/source-bit
+        // forms are reserved (check_jmp_fields BPF_EXIT).
+        for bytes in [
+            insn_bytes(opcode::EXIT, 0, opcode::UNWIND_EXIT + 1, 0, 0),
+            insn_bytes(opcode::EXIT, 1, 0, 0, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 1),
+            insn_bytes(0x96, 0, 0, 0, 0),
+            insn_bytes(0x9d, 0, 0, 0, 0),
+        ] {
+            let err = parse_insn(&bytes).unwrap_err();
+            assert_eq!(
+                err,
+                DecodeError::ReservedFields {
+                    message: "BPF_EXIT uses reserved fields"
+                },
+                "{bytes:02x?}"
+            );
+        }
+        // may_goto is a valid selector but stays an unsupported surface.
+        let err = parse_insn(&insn_bytes(opcode::JCOND, 0, opcode::MAY_GOTO, 2, 0)).unwrap_err();
+        assert!(matches!(err, DecodeError::Unsupported { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn decode_program_unwind_roundtrip() {
+        let bytes = prog_bytes(&[
+            insn_bytes(opcode::CALL, 0, 1, 0, 2),
+            insn_bytes(opcode::JCOND, 0, opcode::UNWIND_GOTO, 1, 0),
+            insn_bytes(opcode::EXIT, 0, opcode::UNWIND_EXIT, 0, 0),
+        ]);
+        let decoded = decode_program(&bytes).unwrap();
+        assert_eq!(
+            decoded,
+            vec![
+                BpfInsn::CallSub { offset: 2 },
+                BpfInsn::UnwindGoto { offset: 1 },
+                BpfInsn::UnwindExit,
+            ]
+        );
     }
 
     // ── ALU extension (Meso #39) ─────────────────────────────────────────────
@@ -2242,7 +2375,15 @@ mod tests {
         // may keep an unsupported reason, and every Unsupported error must
         // come from `unsupported_reason`.
         for op in 0u8..=255 {
-            let parsed = parse_insn(&insn_bytes(op, 0, 0, 0, 0));
+            // BPF_JCOND is selector-sensitive: src_reg=0 is may_goto
+            // (unsupported), src_reg=1 is unwind_goto (supported). The
+            // generic loop uses a representative valid selector.
+            let bytes = if op == opcode::JCOND {
+                insn_bytes(op, 0, opcode::UNWIND_GOTO, 0, 0)
+            } else {
+                insn_bytes(op, 0, 0, 0, 0)
+            };
+            let parsed = parse_insn(&bytes);
             let reason = unsupported_reason(op);
             match parsed {
                 Ok(_) => assert!(
@@ -2281,7 +2422,12 @@ mod tests {
                 }
                 let op = u8::from_str_radix(hex, 16)
                     .unwrap_or_else(|_| panic!("invalid documented opcode {token}"));
-                let parsed = parse_insn(&insn_bytes(op, 0, 0, 0, 0));
+                let bytes = if op == opcode::JCOND {
+                    insn_bytes(op, 0, opcode::UNWIND_GOTO, 0, 0)
+                } else {
+                    insn_bytes(op, 0, 0, 0, 0)
+                };
+                let parsed = parse_insn(&bytes);
                 assert!(
                     parsed.is_ok(),
                     "tests/programs/README.md documents op {op:#04x} but decoder returned {parsed:?}"

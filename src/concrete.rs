@@ -115,6 +115,9 @@ pub(crate) struct ConcreteState {
     pub(crate) ret_pc: u32,
     /// The program type of the run (#135): selects the context model.
     pub(crate) prog_type: crate::prog_type::ProgType,
+    /// The preceding call's callee left through unwind_exit (#169);
+    /// mirrors `VerifierState::unwound`.
+    pub(crate) unwound: bool,
 }
 
 /// Clean a concrete state with its pc's liveness masks, mirroring the
@@ -163,6 +166,7 @@ impl ConcreteState {
             curframe: 0,
             ret_pc: 0,
             prog_type,
+            unwound: false,
         }
     }
 
@@ -239,6 +243,9 @@ pub(crate) enum ConcreteFailure {
     UnknownHelper { pc: u32, imm: i32 },
     /// A kfunc call (no BTF support, #101).
     UnsupportedKfunc { pc: u32 },
+    /// An unwind pseudo-instruction violates the kernel's placement
+    /// rules (#169): mirrors the abstract cfg rejection.
+    InvalidUnwind { pc: u32, message: String },
     /// A helper argument that does not match the prototype (mirrors
     /// `check_helper_args`, #28).
     HelperArgMismatch { pc: u32, arg: u8 },
@@ -303,6 +310,9 @@ impl std::fmt::Display for ConcreteFailure {
             Self::UnknownHelper { pc, imm } => write!(f, "at insn {}: unknown helper {}", pc, imm),
             Self::UnsupportedKfunc { pc } => {
                 write!(f, "at insn {}: unknown kfunc (no BTF support, #101)", pc)
+            }
+            Self::InvalidUnwind { pc, message } => {
+                write!(f, "at insn {}: {}", pc, message)
             }
             Self::HelperArgMismatch { pc, arg } => {
                 write!(
@@ -477,14 +487,15 @@ pub(crate) fn abstract_covers(reg: RegState, value: ConcreteValue) -> bool {
 /// an uninitialized slot pairs with `None`, a spilled register with
 /// `Some(value)` plus `abstract_covers` on the spilled state.
 pub(crate) fn state_covers(abstract_state: &VerifierState, concrete: &ConcreteState) -> bool {
-    abstract_state
-        .regs
-        .iter()
-        .zip(&concrete.regs)
-        .all(|(abstract_reg, value)| match value {
-            None => matches!(abstract_reg, RegState::Uninit),
-            Some(value) => abstract_covers(*abstract_reg, *value),
-        })
+    abstract_state.unwound == concrete.unwound
+        && abstract_state
+            .regs
+            .iter()
+            .zip(&concrete.regs)
+            .all(|(abstract_reg, value)| match value {
+                None => matches!(abstract_reg, RegState::Uninit),
+                Some(value) => abstract_covers(*abstract_reg, *value),
+            })
         && concrete
             .stack
             .iter()
@@ -1124,6 +1135,8 @@ pub(crate) fn concrete_step(
         // terminal, control flow and helper calls are expanded by the
         // path explorer (#51); reaching them here is a driver bug
         BpfInsn::Exit
+        | BpfInsn::UnwindExit
+        | BpfInsn::UnwindGoto { .. }
         | BpfInsn::Jmp { .. }
         | BpfInsn::Jeq { .. }
         | BpfInsn::Jne { .. }
@@ -1514,6 +1527,12 @@ pub(crate) fn run_concrete_with_maps(
     limits: &ConcreteLimits,
     maps: &HashMap<u32, MapInfo>,
 ) -> Result<ConcreteRun, ConcreteFailure> {
+    if let Some(violation) = crate::cfg::unwind_placement_violation(program) {
+        return Err(ConcreteFailure::InvalidUnwind {
+            pc: violation.pc(),
+            message: violation.message(),
+        });
+    }
     let liveness = analyze(program);
     let mut mem = MapMem::default();
     let mut worklist = vec![(0u32, ConcreteState::initial_with(limits.prog_type))];
@@ -1582,7 +1601,28 @@ pub(crate) fn run_concrete_with_maps(
             .get(pc as usize)
             .ok_or(ConcreteFailure::InternalError { pc })?;
 
-        // a subprogram's exit returns to the caller (#100); the
+        // An unwinding state may only run an unwind_goto; elsewhere
+        // the frame unwinds in turn (#169). In the main program the
+        // implicit landing pad ends the path like an exit.
+        if state.unwound && !matches!(insn, BpfInsn::UnwindGoto { .. }) {
+            if state.curframe > 0 {
+                let return_pc = state.ret_pc;
+                let mut returned = state;
+                returned.return_from_subprog();
+                returned.unwound = true;
+                worklist.push((return_pc, returned));
+                continue;
+            }
+            read_concrete_reg(pc, &state, 0)
+                .map_err(|_| ConcreteFailure::UninitializedRead { pc, reg: 0 })?;
+            if !outcomes.iter().any(|o| o.state == state) {
+                outcomes.push(ConcreteOutcome { pc, state });
+            }
+            continue;
+        }
+
+        // A subprogram's exit returns to the caller (#100); an
+        // unwind_exit marks the caller state as unwound (#169). The
         // outermost exit ends the path (R0 must hold a valid value
         // there — mirror of the abstract "r0 is uninitialized at
         // exit"). Like the kernel (process_bpf_exit_full), a NESTED
@@ -1591,7 +1631,8 @@ pub(crate) fn run_concrete_with_maps(
         // kernel accepts). prepare_func_exit still rejects returning
         // the callee's own stack pointer ("cannot return stack pointer
         // to the caller").
-        if matches!(insn, BpfInsn::Exit) {
+        let is_exit = matches!(insn, BpfInsn::Exit | BpfInsn::UnwindExit);
+        if is_exit {
             if state.curframe > 0 {
                 if matches!(state.regs[0], Some(ConcreteValue::StackPtr { .. })) {
                     return Err(ConcreteFailure::PointerArithmetic { pc, reg: 0 });
@@ -1599,6 +1640,9 @@ pub(crate) fn run_concrete_with_maps(
                 let return_pc = state.ret_pc;
                 let mut returned = state;
                 returned.return_from_subprog();
+                if matches!(insn, BpfInsn::UnwindExit) {
+                    returned.unwound = true;
+                }
                 worklist.push((return_pc, returned));
                 continue;
             }
@@ -1648,6 +1692,18 @@ fn concrete_successors(
                 let mut returned = *state;
                 returned.return_from_subprog();
                 Ok(vec![(pc + 1, returned)])
+            }
+        }
+        // an unwind_exit is expanded by the explorer like Exit (the
+        // frame return and unwind bit live there)
+        BpfInsn::UnwindExit => Ok(vec![]),
+        BpfInsn::UnwindGoto { offset } => {
+            if state.unwound {
+                let mut cleared = *state;
+                cleared.unwound = false;
+                Ok(vec![(branch_target(pc, *offset), cleared)])
+            } else {
+                Ok(vec![(pc + 1, *state)])
             }
         }
         BpfInsn::CallSub { offset } => {
@@ -4220,5 +4276,87 @@ mod no_exit_tests {
         let run = run_concrete(&program, &loop_heads).unwrap();
         assert!(!run.no_exit, "bounded loop must reach exit");
         assert!(!run.outcomes.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod unwind_tests {
+    use super::*;
+
+    fn unwind_program(callee_exit: BpfInsn) -> Vec<BpfInsn> {
+        vec![
+            BpfInsn::CallSub { offset: 5 },
+            BpfInsn::UnwindGoto { offset: 2 },
+            BpfInsn::MovImm { dst: 0, imm: 7 },
+            BpfInsn::Exit,
+            BpfInsn::MovImm { dst: 0, imm: 42 },
+            BpfInsn::Exit,
+            BpfInsn::MovImm { dst: 0, imm: 5 },
+            callee_exit,
+        ]
+    }
+
+    #[test]
+    fn concrete_unwind_goto_takes_landing_pad() {
+        let program = unwind_program(BpfInsn::UnwindExit);
+        let subprogs = crate::cfg::add_subprog(&program).unwrap();
+        let heads = crate::cfg::check_cfg(&program, &subprogs).unwrap();
+        let run = run_concrete(&program, &heads).unwrap();
+        assert_eq!(run.outcomes.len(), 1);
+        assert_eq!(run.outcomes[0].pc, 5);
+        assert_eq!(
+            run.outcomes[0].state.regs[0],
+            Some(ConcreteValue::Scalar(42))
+        );
+        assert!(!run.inconclusive);
+    }
+
+    #[test]
+    fn concrete_unwind_goto_falls_through_on_ordinary_exit() {
+        let program = unwind_program(BpfInsn::Exit);
+        let subprogs = crate::cfg::add_subprog(&program).unwrap();
+        let heads = crate::cfg::check_cfg(&program, &subprogs).unwrap();
+        let run = run_concrete(&program, &heads).unwrap();
+        assert_eq!(run.outcomes.len(), 1);
+        assert_eq!(run.outcomes[0].pc, 3);
+        assert_eq!(
+            run.outcomes[0].state.regs[0],
+            Some(ConcreteValue::Scalar(7))
+        );
+    }
+
+    #[test]
+    fn concrete_unwind_propagates_without_unwind_goto() {
+        let program = vec![
+            BpfInsn::CallSub { offset: 1 },
+            BpfInsn::Exit,
+            BpfInsn::MovImm { dst: 0, imm: 5 },
+            BpfInsn::UnwindExit,
+        ];
+        let subprogs = crate::cfg::add_subprog(&program).unwrap();
+        let heads = crate::cfg::check_cfg(&program, &subprogs).unwrap();
+        let run = run_concrete(&program, &heads).unwrap();
+        assert_eq!(run.outcomes.len(), 1);
+        assert_eq!(run.outcomes[0].pc, 1);
+        assert_eq!(
+            run.outcomes[0].state.regs[0],
+            Some(ConcreteValue::Scalar(5))
+        );
+        assert!(run.outcomes[0].state.unwound);
+    }
+
+    #[test]
+    fn concrete_unwind_goto_placement_rejected() {
+        let program = vec![
+            BpfInsn::MovImm { dst: 0, imm: 0 },
+            BpfInsn::UnwindGoto { offset: 0 },
+            BpfInsn::Exit,
+        ];
+        let err = run_concrete(&program, &[]).unwrap_err();
+        assert!(
+            matches!(err, ConcreteFailure::InvalidUnwind { pc: 1, .. }),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("unwind_goto"));
     }
 }

@@ -44,7 +44,8 @@ BPF-to-BPF calls (`BPF_PSEUDO_CALL`) are supported by the model and covered by
 | `0xdd` | `if rX s<= rY goto +off` | jump less-or-equal (signed) |
 | `0x05` | `goto +off` | unconditional jump (`BPF_JA`) |
 | `0x85` | `call imm` | helper call (imm = helper id) |
-| `0x95` | `exit` | exit |
+| `0x95` | `exit` | exit (`src_reg=1`: `unwind_exit`, #169) |
+| `0xe5` | `unwind_goto +off` | conditional pseudo jump (`src_reg=1`, #169) |
 
 ALU32 is the separate `BPF_ALU` class: `0x04`/`0x0c` = `wX += imm` / `wX += rY`,
 `0x14`/`0x1c` = `wX -= imm` / `wX -= rY`, … `0xcc` = `wX s>>= rY` (ARSH32).
@@ -134,6 +135,10 @@ surfaces. Concrete execution model:
 | unsigned_compare         | `r1 = -1; r2 = 0; jgt r1, r2, +2; r0 = 0; exit; r0 = 1; exit` | unsigned comparison (u64 view)  |
 | signed_compare           | `r1 = -1; r2 = 0; jsgt r1, r2, +2; r0 = 0; exit; r0 = 1; exit` | signed comparison (i64 view)   |
 | immediate_compare        | `r0 = 1; r1 = 42; jeq r1, 42, +1; exit; exit`                  | immediate compare always-taken prune (#57) |
+| unwind_call_goto_exit    | `call sub; unwind_goto pad; ... pad: r0 = 42; exit; sub: r0 = 5; unwind_exit` | callee unwinds into the landing pad (#169) |
+| unwind_goto_fallthrough  | `call sub; unwind_goto pad; ... sub: r0 = 5; exit`            | ordinary exit falls through `unwind_goto` (#169) |
+| unwind_exit_main         | `r0 = 3; unwind_exit`                                         | `unwind_exit` of the main program is an exit (#169) |
+| unwind_callee_may_return_or_unwind | `call prandom; call sub; unwind_goto pad; ... sub: if r1 == 0 goto ret; unwind_exit; ret: r0 = 9; exit` | both callee return modes reach their paths (#169) |
 
 ## reject/ — must fail verification (concrete cross-check)
 
@@ -173,6 +178,10 @@ surfaces. Concrete execution model:
 | kfunc_unknown_id         | `call kfunc 12345` (not a vmlinux function)                      | unknown kfunc (#101) |
 | ringbuf_leak              | `call 131; jeq r0, 0, +1; r0 = 0; exit`                      | unreleased reference at exit (#101) |
 | ringbuf_submit_nullable   | `call 131; r1 = r0; r2 = 0; call 132; exit`                     | release of the unrefined nullable pointer (#101) |
+| unwind_goto_after_mov     | `r0 = 0; unwind_goto +0; exit`                                | `unwind_goto` must follow a call (#169) |
+| unwind_goto_jump_target   | `jeq r1,r1 -> unwind_goto; call sub; unwind_goto +2; ...`     | nothing may jump to an `unwind_goto` (#169) |
+| unwind_goto_after_helper  | `call prandom; unwind_goto +0; exit`                          | a plain helper call is not an unwind call site (#169) |
+| unwind_exit_main_uninit   | `unwind_exit` (R0 uninitialized)                              | main `unwind_exit` still needs R0 (#169) |
 
 | computed_ptr_out_of_frame_access | `r6 = r10; r6 += -8; call 7; r2 = r0; r3 = 255; jslt r2, r3, +1; exit; r4 = 0; jsge r2, r4, +1; exit; r2 &= 248; r6 += r2; r0 = [r6]; exit` | computed pointer out-of-frame *access* rejected (#87) |
 | computed_ptr_misaligned_access | `r6 = r10; r6 += -8; call 7; r2 = r0; r3 = 255; jslt r2, r3, +1; exit; r4 = 0; jsge r2, r4, +1; exit; r2 &= 254; r6 += r2; r0 = [r6]; exit` | computed pointer access alignment not provable (#87) |

@@ -323,6 +323,7 @@ fn replace_off(insn: &BpfInsn, offset: i16) -> BpfInsn {
             offset,
         },
         BpfInsn::Jmp { .. } => BpfInsn::Jmp { offset },
+        BpfInsn::UnwindGoto { .. } => BpfInsn::UnwindGoto { offset },
         other => other.clone(),
     }
 }

@@ -511,8 +511,9 @@ pub(crate) fn states_equal(
     exact: ExactLevel,
     live_regs: u16,
 ) -> bool {
-    // the kernel's `states_equal` requires the same number of frames
-    if old.curframe != new.curframe {
+    // the kernel's states_equal requires the same number of frames and
+    // the same unwind mode (a returning and an unwinding path differ)
+    if old.curframe != new.curframe || old.unwound != new.unwound {
         return false;
     }
     // the kernel's `refsafe`: the same number of acquired references,
@@ -595,6 +596,7 @@ pub(crate) fn states_maybe_looping(old: &VerifierState, new: &VerifierState) -> 
     // NOT_EXACT scalar shortcut); the reference count is part of the
     // state (kernel refsafe)
     old.refs_cnt == new.refs_cnt
+        && old.unwound == new.unwound
         && old
             .regs
             .iter()

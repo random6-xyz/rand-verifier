@@ -293,6 +293,10 @@ impl BpfVerifierEnv {
             Ok(loop_heads) => loop_heads,
             Err(failure) => return self.reject_with_cross_check(failure, &[]),
         };
+        // the kernel's check_unwind_insns placement rules (#169)
+        if let Err(failure) = crate::cfg::check_unwind_placement(&self.prog.insns) {
+            return self.reject_with_cross_check(failure, &loop_heads);
+        }
         // path exploration (mini), collecting the per-pc abstract states
         let limits = VerifierLimits {
             prog_type: self.prog_type,
@@ -961,6 +965,106 @@ mod tests {
             }
         }
         assert!(env.concrete_report.is_none());
+    }
+
+    // ── unwind_goto / unwind_exit cross-axis consistency (#169) ──────────────
+
+    #[test]
+    fn unwind_accept_fixtures_agree_across_axes() {
+        for name in [
+            "unwind_call_goto_exit",
+            "unwind_goto_fallthrough",
+            "unwind_exit_main",
+            "unwind_callee_may_return_or_unwind",
+        ] {
+            let path = format!("tests/programs/accept/{name}");
+            let mut env = BpfVerifierEnv::new();
+            env.setup_prog(path).unwrap();
+            let verdict = env.verify().unwrap();
+            assert!(matches!(verdict, Verdict::Safe), "{name}: {verdict:?}");
+            let report = env.concrete_report.as_ref().expect("concrete report");
+            assert!(
+                report.violations.is_empty(),
+                "{name}: {:?}",
+                report.violations
+            );
+            assert!(!report.inconclusive, "{name}");
+            assert!(report.unexpected_failure.is_none(), "{name}");
+            let spec =
+                crate::spec::verify_spec_with(env.program_insns(), env.maps(), env.prog_type());
+            assert!(
+                matches!(spec, crate::spec::SpecVerdict::Accept),
+                "{name}: spec {spec:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unwind_reject_fixtures_agree_across_axes() {
+        for name in [
+            "unwind_goto_after_mov",
+            "unwind_goto_jump_target",
+            "unwind_goto_after_helper",
+            "unwind_exit_main_uninit",
+        ] {
+            let path = format!("tests/programs/reject/{name}");
+            let mut env = BpfVerifierEnv::new();
+            env.setup_prog(path).unwrap();
+            let verdict = env.verify().unwrap();
+            assert!(matches!(verdict, Verdict::Unsafe(_)), "{name}: {verdict:?}");
+            let report = env.concrete_report.as_ref().expect("concrete report");
+            let note = report.reject_note.as_deref().expect("reject note");
+            assert!(note.contains("also fails"), "{name}: {note}");
+            let spec =
+                crate::spec::verify_spec_with(env.program_insns(), env.maps(), env.prog_type());
+            match spec {
+                crate::spec::SpecVerdict::Reject(failure) => {
+                    if name.contains("unwind_goto") {
+                        assert!(
+                            failure.message.contains("unwind_goto"),
+                            "{name}: {}",
+                            failure.message
+                        );
+                    } else {
+                        assert!(
+                            failure.message.contains("uninitialized"),
+                            "{name}: {}",
+                            failure.message
+                        );
+                    }
+                }
+                other => panic!("{name}: spec {other:?}"),
+            }
+        }
+    }
+
+    /// Cross-axis check for the direct helper API as well: both the
+    /// placement path and the basic unwind flow reach every engine.
+    #[test]
+    fn unwind_insns_are_not_decode_unsupported_gaps() {
+        // call sub @6; unwind_goto @4; r0=7; exit; r0=42; exit;
+        // sub: r0=5; unwind_exit
+        let insns = [
+            insn_bytes(opcode::CALL, 0, 1, 0, 5),
+            insn_bytes(opcode::JCOND, 0, opcode::UNWIND_GOTO, 2, 0),
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 7),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 42),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 5),
+            insn_bytes(opcode::EXIT, 0, opcode::UNWIND_EXIT, 0, 0),
+        ];
+        let (verdict, env) = verify_temp_program(&insns);
+        assert!(matches!(verdict, Verdict::Safe));
+        let report = env.concrete_report.as_ref().unwrap();
+        assert!(report.violations.is_empty());
+        let spec = crate::spec::verify_spec_with(env.program_insns(), env.maps(), env.prog_type());
+        assert_eq!(spec, crate::spec::SpecVerdict::Accept);
+        assert!(
+            !env.concrete_report_text()
+                .unwrap_or_default()
+                .contains("unsupported instruction")
+        );
     }
 
     // ── Worklist (v0.3) ──────────────────────────────────────────────────────

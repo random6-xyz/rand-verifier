@@ -111,6 +111,10 @@ pub(crate) struct SpecState {
     /// Active acquired reference ids (ringbuf reserve, dynptr slices).
     pub(crate) refs: [u32; 8],
     pub(crate) refs_cnt: u8,
+    /// The preceding call's callee left through unwind_exit (#169);
+    /// part of the visited key so the normal and unwinding paths are
+    /// never pruned together.
+    pub(crate) unwound: bool,
 }
 
 impl SpecState {
@@ -120,6 +124,7 @@ impl SpecState {
             saved: [None; 7],
             refs: [0; 8],
             refs_cnt: 0,
+            unwound: false,
         }
     }
 
