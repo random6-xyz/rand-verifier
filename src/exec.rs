@@ -2384,18 +2384,20 @@ pub(crate) fn stack_access_range(
 /// the scalar's signed range (saturated to i32) and the alignment is
 /// tracked when the scalar's tnum determines the low three bits. Frame
 /// bounds and alignment are validated at access time, mirroring the
-/// kernel's adjust_ptr_min_max_vals (no arithmetic-time checks for
-/// privileged loads).
+/// kernel's adjust_ptr_min_max_vals, while the arithmetic-time pointer
+/// sanity bound below still applies (#90).
+///
 /// The kernel's arithmetic-time pointer sanity bound
-/// (kernel/bpf/verifier.c: BPF_MAX_VAR_OFF = 1 << 28): scalar addends
-/// and pointer offsets beyond it are rejected at arithmetic time by
-/// check_reg_sane_offset_scalar / check_reg_sane_offset_ptr — distinct
-/// from the 512-byte frame checks that happen at access time (#87).
-pub(crate) const BPF_MAX_VAR_OFF: i64 = 1 << 28;
+/// (include/linux/bpf_verifier.h: BPF_MAX_VAR_OFF = 1 << 29): scalar
+/// addends and pointer offsets at or beyond it are rejected at
+/// arithmetic time by check_reg_sane_offset_scalar /
+/// check_reg_sane_offset_ptr — distinct from the 512-byte frame checks
+/// that happen at access time (#87).
+pub(crate) const BPF_MAX_VAR_OFF: i64 = 1 << 29;
 
 /// The kernel's arithmetic-time sanity checks on a scalar addend
 /// (check_reg_sane_offset_scalar): an unbounded minimum or an offset
-/// beyond BPF_MAX_VAR_OFF is rejected at arithmetic time.
+/// at or beyond BPF_MAX_VAR_OFF is rejected at arithmetic time.
 fn check_sane_addend(pc: u32, ptr_kind: &str, s: ScalarBounds) -> Result<(), VerificationFailure> {
     if s.is_constant() {
         let v = s.smin;
@@ -4253,6 +4255,18 @@ fn cond_branch_impl(
 #[cfg(test)]
 mod tests {
 
+    /// Test helper: the `(min_offset, max_offset)` of a stack pointer.
+    fn ptr_offsets(reg: &RegState) -> (i32, i32) {
+        match *reg {
+            RegState::PtrToStack {
+                min_offset,
+                max_offset,
+                ..
+            } => (min_offset, max_offset),
+            _ => panic!("expected stack pointer, got {reg}"),
+        }
+    }
+
     /// Test helper: mark a full 8-byte slot as a spill of `reg`.
     fn spill_full(state: &mut VerifierState, slot: usize, reg: RegState) {
         for b in state.stack.bytes[slot * 8..slot * 8 + 8].iter_mut() {
@@ -6029,6 +6043,97 @@ mod tests {
         let state = VerifierState::initial();
         let next = step(0, &state, &BpfInsn::AddImm { dst: 10, imm: 0 }).unwrap();
         assert_eq!(next.regs[10], ptr_stack(0));
+    }
+
+    #[test]
+    fn step_add_imm_ptr_stack_max_var_off_boundary() {
+        // kernel BPF_MAX_VAR_OFF = 1 << 29; |imm| >= the bound rejects
+        // (check_reg_sane_offset_scalar / _ptr, issue #173)
+        assert_eq!(BPF_MAX_VAR_OFF, 1 << 29);
+        let max = BPF_MAX_VAR_OFF as i32;
+        let state = VerifierState::initial();
+        for imm in [max - 1, -(max - 1)] {
+            let next = step(0, &state, &BpfInsn::AddImm { dst: 10, imm }).unwrap();
+            assert_eq!(next.regs[10], ptr_stack(imm));
+        }
+        for imm in [max, max + 1, -max, -(max + 1)] {
+            let err = step(0, &state, &BpfInsn::AddImm { dst: 10, imm }).unwrap_err();
+            assert!(
+                err.message.contains("not allowed"),
+                "imm {imm}: {}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn step_add_reg_stack_ptr_max_var_off_range_boundary() {
+        // range addend: the signed minimum is the arithmetic-time bound
+        // (kernel check_reg_sane_offset_scalar); values just inside
+        // ±BPF_MAX_VAR_OFF pass, values at/outside reject (#173)
+        let max = BPF_MAX_VAR_OFF;
+        let mut state = VerifierState::initial();
+        for (lo, hi) in [
+            (-(max - 1), max - 1),
+            (max - 2, max - 1),
+            (max - 1, max),
+            (0, max),
+            (-(max - 1), -(max - 2)),
+        ] {
+            state.regs[2] = RegState::Scalar(ScalarBounds::from_signed(lo, hi));
+            let next = step(0, &state, &BpfInsn::AddReg { dst: 10, src: 2 }).unwrap();
+            assert_eq!(ptr_offsets(&next.regs[10]), (lo as i32, hi as i32));
+        }
+        for (lo, hi) in [
+            (max, max + 1),
+            (max + 1, max + 2),
+            (-max, -(max - 1)),
+            (-(max + 1), -max),
+        ] {
+            state.regs[2] = RegState::Scalar(ScalarBounds::from_signed(lo, hi));
+            let err = step(0, &state, &BpfInsn::AddReg { dst: 10, src: 2 }).unwrap_err();
+            assert!(
+                err.message.contains("out of bounds"),
+                "range {lo}..{hi}: {}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn step_add_reg_stack_ptr_max_var_off_result_offset() {
+        // result-offset sanity (check_reg_sane_offset_ptr): the minimum
+        // resulting offset must stay inside ±BPF_MAX_VAR_OFF even when
+        // the addend alone is sane (#173)
+        let max = BPF_MAX_VAR_OFF;
+        let mut state = VerifierState::initial();
+        state.regs[1] = RegState::PtrToStack {
+            min_offset: -8,
+            max_offset: -8,
+            align_off: 0,
+            frameno: 0,
+        };
+        state.regs[2] = RegState::Scalar(ScalarBounds::constant(max - 1));
+        let next = step(0, &state, &BpfInsn::AddReg { dst: 1, src: 2 }).unwrap();
+        assert_eq!(
+            ptr_offsets(&next.regs[1]),
+            ((-8 + max - 1) as i32, (-8 + max - 1) as i32)
+        );
+        // -8 + (-(max - 1)) = -max - 7 is outside the result bound
+        state.regs[2] = RegState::Scalar(ScalarBounds::constant(-(max - 1)));
+        let err = step(0, &state, &BpfInsn::AddReg { dst: 1, src: 2 }).unwrap_err();
+        assert!(err.message.contains("pointer offset"), "{}", err.message);
+        // the same negative result bound applies to range addends
+        state.regs[2] = RegState::Scalar(ScalarBounds::from_signed(-(max - 1), -(max - 2)));
+        let err = step(0, &state, &BpfInsn::AddReg { dst: 1, src: 2 }).unwrap_err();
+        assert!(err.message.contains("pointer offset"), "{}", err.message);
+        // a positive addend just below the bound keeps the result sane
+        state.regs[2] = RegState::Scalar(ScalarBounds::from_signed(max - 2, max - 1));
+        let next = step(0, &state, &BpfInsn::AddReg { dst: 1, src: 2 }).unwrap();
+        assert_eq!(
+            ptr_offsets(&next.regs[1]),
+            ((max - 10) as i32, (max - 9) as i32)
+        );
     }
 
     // ── Access-time stack validation (#87) ──────────────────────────────────

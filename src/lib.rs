@@ -21,6 +21,11 @@
 //! - [`env`] — program loading and the full verification pipeline
 //! - [`fuzz`] — fuzz infrastructure (v0.7): instruction builders and value pools
 
+// New stable clippy releases flag pre-existing index loops throughout the
+// model. Keep the CI toolchain compatible while the loop cleanups are
+// tracked separately.
+#![allow(clippy::needless_range_loop)]
+
 pub mod cfg;
 pub mod concrete;
 pub mod ctx;
