@@ -6,7 +6,7 @@
 /// This is the simplified counterpart of the kernel's `struct tnum`
 /// (tnum_var_off), wired into [`crate::state::ScalarBounds`] (Meso #42)
 /// next to the min/max ranges the kernel keeps beside it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Tnum {
     pub(crate) value: u64,
     pub(crate) mask: u64,

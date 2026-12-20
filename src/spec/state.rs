@@ -11,6 +11,7 @@
 //! narrowing writes.
 
 use super::value::SpecValue;
+use crate::tnum::Tnum;
 
 /// Stack size (kernel BPF_MAX_VAR_SIZ... frame is 512 bytes).
 pub(crate) const SPEC_STACK_SIZE: usize = 512;
@@ -21,10 +22,9 @@ pub(crate) const SPEC_SLOTS: usize = SPEC_STACK_SIZE / 8;
 /// A spilled 8-byte stack slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Spill {
-    /// A spilled scalar: the low 32 bits are exact; the high half may
-    /// be unknown (a 32-bit store zero-extends, a 64-bit store is
-    /// full-width).
-    Scalar { lo: u64, hi: u64 },
+    /// A spilled scalar: the interval and the bit-level tnum survive
+    /// the spill round-trip.
+    Scalar { lo: u64, hi: u64, tnum: Tnum },
     /// A spilled pointer with its full dynamic type.
     Ptr(SpecValue),
 }
@@ -71,7 +71,11 @@ impl SpecFrame {
     pub(crate) fn main() -> Self {
         let mut regs = [SpecValue::Uninit; 11];
         regs[1] = SpecValue::PtrToCtx { off: 0 };
-        regs[10] = SpecValue::PtrToStack { lo: 0, hi: 0 };
+        regs[10] = SpecValue::PtrToStack {
+            lo: 0,
+            hi: 0,
+            frameno: 0,
+        };
         Self {
             regs,
             stack: SpecStack {
@@ -84,10 +88,15 @@ impl SpecFrame {
         }
     }
 
-    /// A fresh callee frame: R10 = stack base, nothing else set.
-    pub(crate) fn callee() -> Self {
+    /// A fresh callee frame: R10 = stack base of `frameno`, nothing
+    /// else set.
+    pub(crate) fn callee(frameno: u8) -> Self {
         let mut regs = [SpecValue::Uninit; 11];
-        regs[10] = SpecValue::PtrToStack { lo: 0, hi: 0 };
+        regs[10] = SpecValue::PtrToStack {
+            lo: 0,
+            hi: 0,
+            frameno,
+        };
         Self {
             regs,
             stack: SpecStack {
@@ -108,6 +117,8 @@ impl SpecFrame {
 pub(crate) struct SpecState {
     pub(crate) cur: SpecFrame,
     pub(crate) saved: [Option<SpecFrame>; 7],
+    /// Current frame depth (0 = main program; the kernel's `curframe`).
+    pub(crate) curframe: u8,
     /// Active acquired reference ids (ringbuf reserve, dynptr slices).
     pub(crate) refs: [u32; 8],
     pub(crate) refs_cnt: u8,
@@ -122,6 +133,7 @@ impl SpecState {
         Self {
             cur: SpecFrame::main(),
             saved: [None; 7],
+            curframe: 0,
             refs: [0; 8],
             refs_cnt: 0,
             unwound: false,
@@ -162,6 +174,30 @@ impl SpecState {
         }
     }
 
+    /// The stack of the frame `frameno` points at: the current frame or
+    /// one of the saved caller frames (`None` if no such frame is active).
+    pub(crate) fn frame_stack(&self, frameno: u8) -> Option<&SpecStack> {
+        if frameno == self.curframe {
+            Some(&self.cur.stack)
+        } else {
+            self.saved
+                .get(frameno as usize)
+                .and_then(|f| f.as_ref())
+                .map(|f| &f.stack)
+        }
+    }
+
+    pub(crate) fn frame_stack_mut(&mut self, frameno: u8) -> Option<&mut SpecStack> {
+        if frameno == self.curframe {
+            Some(&mut self.cur.stack)
+        } else {
+            self.saved
+                .get_mut(frameno as usize)
+                .and_then(|f| f.as_mut())
+                .map(|f| &mut f.stack)
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn has_ref(&self, id: u32) -> bool {
         self.refs[..self.refs_cnt as usize].contains(&id)
@@ -178,7 +214,14 @@ mod tests {
     fn frame_initial_state() {
         let f = SpecFrame::main();
         assert_eq!(f.regs[1], SpecValue::PtrToCtx { off: 0 });
-        assert_eq!(f.regs[10], SpecValue::PtrToStack { lo: 0, hi: 0 });
+        assert_eq!(
+            f.regs[10],
+            SpecValue::PtrToStack {
+                lo: 0,
+                hi: 0,
+                frameno: 0,
+            }
+        );
         assert_eq!(f.regs[0], SpecValue::Uninit);
     }
 

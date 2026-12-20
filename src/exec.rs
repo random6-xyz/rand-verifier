@@ -823,7 +823,51 @@ fn alu_reg(
     width: AluWidth,
 ) -> Result<VerifierState, VerificationFailure> {
     check_reg(pc, dst)?;
-    let dst_state = read_reg(pc, state, dst)?;
+    let mut dst_state = read_reg(pc, state, dst)?;
+    // Pointer subtraction (#172, kernel adjust_reg_min_max_vals):
+    // privileged loaders may subtract two pointers, yielding an arbitrary
+    // scalar. A sound model accepts it only when the provenance metadata
+    // shows both operands come from the same base/object family; otherwise
+    // it keeps rejecting. Keep the result in small locals so the debug
+    // binary's stack usage does not grow a VerifierState copy here.
+    let mut pointer_sub_bounds: Option<ScalarBounds> = None;
+    if op == AluOp::Sub && width == AluWidth::W64 && !matches!(dst_state, RegState::Scalar(_)) {
+        let src_state = read_reg(pc, state, src)?;
+        if !matches!(src_state, RegState::Scalar(_)) {
+            let same_base = match (dst_state, src_state) {
+                (
+                    RegState::PtrToMapValue {
+                        value_size: dst_size,
+                        ..
+                    },
+                    RegState::PtrToMapValue {
+                        value_size: src_size,
+                        ..
+                    },
+                ) => dst_size == src_size,
+                (
+                    RegState::PtrToStack {
+                        frameno: dst_frame, ..
+                    },
+                    RegState::PtrToStack {
+                        frameno: src_frame, ..
+                    },
+                ) => dst_frame == src_frame,
+                (RegState::PtrToCtx { .. }, RegState::PtrToCtx { .. }) => true,
+                _ => false,
+            };
+            if same_base {
+                let unknown = ScalarBounds::unknown();
+                dst_state = RegState::Scalar(unknown);
+                pointer_sub_bounds = Some(unknown);
+            } else {
+                return Err(VerificationFailure::new(
+                    pc,
+                    "math between two pointers is not allowed (SUB)".to_string(),
+                ));
+            }
+        }
+    }
     // computed stack pointer arithmetic: PtrToStack + ScalarRange is
     // accepted when the result provably stays in the frame and the
     // alignment of the computed offset is provable (#45)
@@ -960,8 +1004,12 @@ fn alu_reg(
             return Ok(next);
         }
     }
-    let s = read_scalar(pc, state, src)?;
-    let next_bounds = apply_alu(op, width, d, s);
+    let next_bounds = if let Some(bounds) = pointer_sub_bounds {
+        bounds
+    } else {
+        let s = read_scalar(pc, state, src)?;
+        apply_alu(op, width, d, s)
+    };
     let mut next = *state;
     next.regs[dst as usize] = RegState::Scalar(next_bounds);
     Ok(next)
@@ -3645,9 +3693,12 @@ pub(crate) fn successors(
                 Some(true) => Ok(vec![(branch_target(pc, *offset), *state)]),
                 Some(false) => Ok(vec![(pc + 1, *state)]),
                 None => {
-                    // the not-taken side clears the tested bits
+                    // the kernel refines both sides: a single-bit true
+                    // test sets the bit, and the not-taken side clears
+                    // the tested bits (regs_refine_cond_op)
+                    let taken = jset_taken(*dst, *imm, state);
                     let fall = jset_not_taken(*dst, *imm, state);
-                    Ok(vec![(branch_target(pc, *offset), *state), (pc + 1, fall)])
+                    Ok(vec![(branch_target(pc, *offset), taken), (pc + 1, fall)])
                 }
             }
         }
@@ -3742,10 +3793,33 @@ fn jset_not_taken(dst: u8, imm: i32, state: &VerifierState) -> VerifierState {
             AluWidth::W64,
             bounds,
             ScalarBounds::constant(!imm as i64),
-        );
+        )
+        .tighten_bounds_to_tnum();
         fall.regs[dst as usize] = RegState::Scalar(cleared);
     }
     fall
+}
+
+/// The taken-side refinement of `jset dst, IMM`: a single-bit mask
+/// proves the bit is set (kernel regs_refine_cond_op: `BPF_JSET` with
+/// `hweight64(val) == 1` ORs the constant into the tnum).
+fn jset_taken(dst: u8, imm: i32, state: &VerifierState) -> VerifierState {
+    let mask = imm as i64 as u64;
+    if mask.count_ones() != 1 {
+        return *state;
+    }
+    let mut taken = *state;
+    if let RegState::Scalar(bounds) = taken.regs[dst as usize] {
+        let refined = apply_alu(
+            AluOp::Or,
+            AluWidth::W64,
+            bounds,
+            ScalarBounds::constant(mask as i64),
+        )
+        .tighten_bounds_to_tnum();
+        taken.regs[dst as usize] = RegState::Scalar(refined);
+    }
+    taken
 }
 
 /// The `BPF_JMP32` comparison over the low 32 bits when both sides are
@@ -8727,5 +8801,47 @@ mod review_fix_tests {
             Some(DynptrState { id: 2, .. })
         ));
         assert_ne!(after.stack.dynptr[3].unwrap().id, ref_id);
+    }
+
+    #[test]
+    fn step_pointer_subtraction_same_map_value_base_is_scalar() {
+        let mut state = VerifierState::initial();
+        state.regs[2] = RegState::PtrToMapValue {
+            min_offset: 0,
+            max_offset: 0,
+            align_off: 0,
+            value_size: 8,
+            id: 1,
+        };
+        state.regs[3] = RegState::PtrToMapValue {
+            min_offset: 8,
+            max_offset: 8,
+            align_off: 0,
+            value_size: 8,
+            id: 1,
+        };
+        let next = step(0, &state, &BpfInsn::SubReg { dst: 2, src: 3 }).unwrap();
+        assert!(matches!(next.regs[2], RegState::Scalar(_)));
+    }
+
+    #[test]
+    fn step_pointer_subtraction_different_map_values_rejected() {
+        let mut state = VerifierState::initial();
+        state.regs[2] = RegState::PtrToMapValue {
+            min_offset: 0,
+            max_offset: 0,
+            align_off: 0,
+            value_size: 8,
+            id: 1,
+        };
+        state.regs[3] = RegState::PtrToMapValue {
+            min_offset: 0,
+            max_offset: 0,
+            align_off: 0,
+            value_size: 16,
+            id: 2,
+        };
+        let err = step(0, &state, &BpfInsn::SubReg { dst: 2, src: 3 }).unwrap_err();
+        assert!(err.message.contains("two pointers"));
     }
 }

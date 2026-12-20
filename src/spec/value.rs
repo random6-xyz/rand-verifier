@@ -15,7 +15,9 @@
 //! interval result (issue #174), like the kernel's `reg_bounds_sync`:
 //! the input interval is lifted to the covering tnum, the kernel tnum
 //! operator is applied, and its enclosing interval is intersected with
-//! the interval-only bounds.
+//! the interval-only bounds. A tnum also rides next to the interval so
+//! bit-level operations (OR/AND, JSET refinement) stay precise like the
+//! kernel's `var_off`.
 
 use crate::tnum::Tnum;
 /// The dynamic value of one register or spilled slot.
@@ -23,11 +25,14 @@ use crate::tnum::Tnum;
 pub(crate) enum SpecValue {
     /// Never written (kernel's NOT_INIT).
     Uninit,
-    /// A u64 interval `[lo, hi]` (invariant: `lo <= hi`).
-    Scalar { lo: u64, hi: u64 },
+    /// A u64 interval `[lo, hi]` plus the bit-level tnum (invariant:
+    /// `lo <= hi`, and both abstractions contain the same concrete values).
+    Scalar { lo: u64, hi: u64, tnum: Tnum },
     /// Stack pointer, offset interval relative to R10 (valid access
-    /// range `[-512, 0)`).
-    PtrToStack { lo: i64, hi: i64 },
+    /// range `[-512, 0)`). `frameno` identifies the frame the pointer
+    /// belongs to (0 = main; caller stack pointers passed into a callee
+    /// keep their caller's frameno, like the kernel's `reg->frameno`).
+    PtrToStack { lo: i64, hi: i64, frameno: u8 },
     /// Context pointer, with the fixed offset accumulated by
     /// `ctx += k` (kernel `reg->off`, #135).
     PtrToCtx { off: i64 },
@@ -64,12 +69,48 @@ impl SpecValue {
         SpecValue::Scalar {
             lo: 0,
             hi: u64::MAX,
+            tnum: Tnum::unknown(),
         }
     }
 
     /// A constant scalar.
     pub(crate) fn const_scalar(v: u64) -> Self {
-        SpecValue::Scalar { lo: v, hi: v }
+        SpecValue::Scalar {
+            lo: v,
+            hi: v,
+            tnum: Tnum::constant(v),
+        }
+    }
+
+    /// A scalar interval with the tightest tnum covering `[lo, hi]`.
+    pub(crate) fn scalar_range(lo: u64, hi: u64) -> Self {
+        SpecValue::Scalar {
+            lo,
+            hi,
+            tnum: Tnum::from_range(lo, hi),
+        }
+    }
+
+    /// A scalar with an explicit tnum. The interval is tightened by the
+    /// tnum's known-bit bounds (`value`..`value|mask`), so the two
+    /// abstractions stay consistent.
+    pub(crate) fn scalar_with_tnum(lo: u64, hi: u64, tnum: Tnum) -> Self {
+        SpecValue::Scalar {
+            lo: lo.max(tnum.value),
+            hi: hi.min(tnum.value | tnum.mask),
+            tnum,
+        }
+    }
+
+    /// Intersect an existing scalar's tnum with the new interval (a
+    /// sound refinement: every old value in the interval is still
+    /// covered by both).
+    pub(crate) fn refine_scalar(&self, lo: u64, hi: u64) -> Self {
+        let tnum = match self {
+            SpecValue::Scalar { tnum, .. } => tnum.intersect(Tnum::from_range(lo, hi)),
+            _ => Tnum::from_range(lo, hi),
+        };
+        SpecValue::scalar_with_tnum(lo, hi, tnum)
     }
 
     pub(crate) fn is_scalar(&self) -> bool {
@@ -78,7 +119,14 @@ impl SpecValue {
 
     pub(crate) fn as_scalar(&self) -> Option<Range> {
         match self {
-            SpecValue::Scalar { lo, hi } => Some((*lo, *hi)),
+            SpecValue::Scalar { lo, hi, .. } => Some((*lo, *hi)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn scalar_tnum(&self) -> Option<Tnum> {
+        match self {
+            SpecValue::Scalar { tnum, .. } => Some(*tnum),
             _ => None,
         }
     }
