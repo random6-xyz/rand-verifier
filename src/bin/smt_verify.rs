@@ -61,14 +61,25 @@ fn main() {
     violations.extend(exhaustive_tnum_mul(4));
     violations.extend(random_tnum_mul(2000, 8));
 
-    // range operators: exhaustive 4-bit, symbolic add/sub rounds,
-    // randomized 64-bit
-    for op in [RangeOp::Add, RangeOp::Sub, RangeOp::Mul] {
+    // range operators: exhaustive 4-bit, symbolic rounds, randomized
+    // 64-bit
+    let range_ops = [
+        RangeOp::Add,
+        RangeOp::Sub,
+        RangeOp::Mul,
+        RangeOp::And,
+        RangeOp::Or,
+        RangeOp::Xor,
+    ];
+    for op in range_ops {
         violations.extend(exhaustive_range_binary(op, 4));
     }
     violations.extend(symbolic_range_binary(RangeOp::Add, 5));
     violations.extend(symbolic_range_binary(RangeOp::Sub, 5));
-    for op in [RangeOp::Add, RangeOp::Sub, RangeOp::Mul] {
+    for op in [RangeOp::And, RangeOp::Or, RangeOp::Xor] {
+        violations.extend(symbolic_range_binary(op, 5));
+    }
+    for op in range_ops {
         violations.extend(random_range_binary(op, 2000, 16));
     }
 

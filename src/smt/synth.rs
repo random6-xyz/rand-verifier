@@ -245,22 +245,57 @@ mod tests {
     use super::*;
     use crate::spec::value::{rng_and, rng_or, rng_xor};
 
+    /// The interval-only baseline operators of issue #117 (kept here so
+    /// the gap search still has a positive control after #174).
+    fn legacy_and(a: Range, b: Range) -> Range {
+        (0, a.1.min(b.1))
+    }
+    fn legacy_or(a: Range, b: Range) -> Range {
+        (a.0.max(b.0), u64::MAX)
+    }
+    fn legacy_xor(_a: Range, _b: Range) -> Range {
+        (0, u64::MAX)
+    }
+
     #[test]
-    fn xor_gap_is_found() {
-        // the spec's xor is [0, MAX]; the tnum candidate is tighter
-        let gaps = find_gaps("xor", rng_xor, candidates::xor_tnum, 8, 20);
-        assert!(!gaps.is_empty(), "no xor gap found");
-        for g in &gaps {
-            assert!(g.new_width < g.old_width);
+    fn bitwise_tnum_gaps_are_closed() {
+        // Issue #174: the spec operators now include the tnum-derived
+        // bit constraints, so no gap remains against the tnum
+        // candidates on the exhaustive 6-bit search or 64-bit sampling.
+        for (name, current, candidate) in [
+            (
+                "xor",
+                rng_xor as fn(Range, Range) -> Range,
+                candidates::xor_tnum as fn(Range, Range) -> Range,
+            ),
+            ("or", rng_or, candidates::or_tnum),
+            ("and", rng_and, candidates::and_tnum),
+        ] {
+            for width in [6, 64] {
+                let gaps = find_gaps(name, current, candidate, width, 50);
+                assert!(gaps.is_empty(), "{name} width-{width}: {gaps:?}");
+            }
         }
     }
 
     #[test]
-    fn or_and_gaps_are_found() {
-        let gaps = find_gaps("or", rng_or, candidates::or_tnum, 8, 20);
-        assert!(!gaps.is_empty(), "no or gap found");
-        let gaps = find_gaps("and", rng_and, candidates::and_tnum, 8, 20);
-        assert!(!gaps.is_empty(), "no and gap found");
+    fn legacy_interval_gaps_are_closed_by_spec() {
+        for (name, legacy, current) in [
+            (
+                "xor",
+                legacy_xor as fn(Range, Range) -> Range,
+                rng_xor as fn(Range, Range) -> Range,
+            ),
+            ("or", legacy_or, rng_or),
+            ("and", legacy_and, rng_and),
+        ] {
+            let gaps = find_gaps(name, legacy, current, 8, 20);
+            assert!(!gaps.is_empty(), "no {name} improvement over legacy");
+            for g in &gaps {
+                assert!(g.new_width < g.old_width);
+                assert!(g.new_result.0 >= g.old_result.0 && g.new_result.1 <= g.old_result.1);
+            }
+        }
     }
 
     #[test]
