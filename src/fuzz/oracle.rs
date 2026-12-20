@@ -353,24 +353,6 @@ pub fn classify(input: &OracleInput) -> Finding {
                 {
                     return Finding::Whitelisted;
                 }
-                // strict mode: without CAP_PERFMON the kernel sanitizes
-                // speculative paths (bypass_spec_v1 = false) and explores
-                // statically-decided-dead branches with sanitized
-                // registers. When such a dead branch targets a back edge,
-                // the speculative exploration re-reaches the branch insn
-                // with an EXACT-equal state, and is_state_visited()
-                // rejects the whole program with "infinite loop detected"
-                // (kernel/bpf/states.c — the check exists "to avoid
-                // unnecessary doomed work", i.e. exploration cost, not as
-                // a semantic rule). The intended hardening is the
-                // sanitized exploration of the dead branch itself;
-                // rejecting a program whose real paths all terminate
-                // (the concrete run found no unsafe witness and the
-                // privileged load accepts it) is a kernel-side false
-                // reject, so a mini ACCEPT here stays a precision
-                // candidate. A real infinite loop never reaches this
-                // branch: mini rejects it and the concrete run is
-                // inconclusive.
                 // strict mode: the unprivileged stack-write rule
                 // (check_stack_write_fixed_off without bpf_capable) does
                 // NOT initialize the unwritten bytes of a partially
@@ -389,6 +371,22 @@ pub fn classify(input: &OracleInput) -> Finding {
                 {
                     return Finding::Whitelisted;
                 }
+                // strict mode without CAP_PERFMON (bypass_spec_v1 =
+                // false): the kernel sanitizes speculative paths and
+                // explores statically-decided-dead branches with
+                // unknown registers. On a bounded loop the dead back
+                // edge makes the speculative path either re-reach the
+                // branch with an EXACT-equal state ("infinite loop
+                // detected", Loop) or walk ascending scalar bounds
+                // until BPF_COMPLEXITY_LIMIT_INSNS ("BPF program is
+                // too large. Processed ... insn", Complexity). Both
+                // reject a program whose real paths terminate (mini
+                // and concrete are clean; the privileged load accepts
+                // it), so they are kernel-side false rejects and stay
+                // precision/kernel-overstrict candidates. They are
+                // deliberately NOT whitelisted: the same mechanism
+                // also rejects the K-1b live false reject
+                // (tools/WHITELIST.md, docs/loop-complexity-audit.md).
                 // spec ACCEPT + kernel REJECT: the independent spec
                 // judged the program safe — a kernel over-strictness
                 // candidate (it outranks the classic precision
@@ -1002,6 +1000,48 @@ mod tests {
                 false,
             ),
             Finding::PrecisionCandidate
+        );
+    }
+
+    /// Issue #170: the strict speculative-path false reject also shows
+    /// up as a Complexity budget reject (register-compared bounded
+    /// loop: `seed-20261013-2`, `BPF program is too large. Processed
+    /// 1000001 insn`) instead of the exact-repeat Loop reject. The
+    /// kernel-side false reject stays unwhitelisted for both categories;
+    /// with spec ACCEPT it is a kernel-overstrict candidate, explained
+    /// by docs/loop-complexity-audit.md.
+    #[test]
+    fn strict_speculative_loop_budget_is_kernel_false_reject() {
+        let kernel_reason = "BPF program is too large. Processed 1000001 insn";
+        let kernel_budget = rej(ReasonCategory::Complexity);
+        assert_eq!(
+            classify_with_kernel_reason(
+                acc(),
+                ConcreteSide::Safe,
+                kernel_budget.clone(),
+                Some(kernel_reason),
+                true,
+            ),
+            Finding::PrecisionCandidate
+        );
+        let mini = acc();
+        let input = OracleInput {
+            name: "seed-20261013-2",
+            mini: &mini,
+            mini_reason: None,
+            concrete: ConcreteSide::Safe,
+            kernel: &kernel_budget,
+            kernel_reason: Some(kernel_reason),
+            strict: true,
+            spec: SpecSide::Accept,
+            surface_gap: None,
+        };
+        assert_eq!(classify(&input), Finding::KernelOverstrictCandidate);
+        // no fingerprint may suppress it: K-1b has the same mechanism
+        assert!(crate::diff::whitelisted("seed-20261013-2", &mini, &kernel_budget, None).is_none());
+        assert!(
+            crate::diff::whitelisted("loop4", &mini, &kernel_budget, None).is_none(),
+            "K-1b shaped bounded loop must stay a finding"
         );
     }
 

@@ -18,10 +18,23 @@ and rejected under CAP_BPF on bpf-next `a30c772627b2`).
 
 | id | condition | evidence | review |
 |---|---|---|---|
-| `mini-complexity-budget` | mini rejects with `Complexity`, kernel accepts | mini's exploration budget (`max_states 1024` / `max_steps`) vs the kernel's much larger limits — an intentional, documented limit (`docs/DIFFERENTIAL_PLAN.md` §6) | re-check when the mini budget grows |
+| `mini-complexity-budget` | mini rejects with `Complexity`, kernel accepts | mini's exploration budget (`max_states 1024` / `max_steps`) vs the kernel's much larger limits — an intentional, documented limit (`docs/DIFFERENTIAL_PLAN.md` §6); this covers mini's `max_loop_iterations 256` vs SCEV/widening kernels (`docs/loop-complexity-audit.md`) | re-check when the mini budget/SCEV support grows |
 | `privileged-uninit-stack` | mini `UninitRead` with a stack message, kernel accepts | uninit stack reads (`allow_uninit_stack`) and indirect reads over spilled pointers (`allow_ptr_leaks`) are gated on `bpf_token_capable`/CAP_SYS_ADMIN superset (`kernel/bpf/token.c`) | strict/unpriv mode must reject these — the axis split is #143 |
 | `privileged-r0-pointer-exit` | mini `ExitR0` with an "at exit" message, kernel accepts | `allow_ptr_leaks` gates the exit-time "R0 leaks addr" check for privileged loaders | same as above |
 | `corpus-uninit-stack-fixture` | corpus fixtures `stack_write_before_read` / `narrow_read_uninit`, kernel accepts | same privileged leniency, kept name-stable for the accept/reject corpus | drop when the corpus fixtures move to the unpriv axis |
+
+## Explicitly not whitelisted
+
+Strict-mode speculative-path loop rejections with mini ACCEPT stay
+findings. When `bypass_spec_v1` is false (CAP_BPF without CAP_PERFMON),
+the kernel's sanitized exploration of statically-decided-dead branches
+rejects bounded loops either with `infinite loop detected` (`Loop`) or
+with `BPF program is too large. Processed 1000001 insn` (`Complexity`,
+register-bound counter loops). This is a kernel-side false reject — the
+real paths terminate and the privileged load accepts — and the same
+mechanism also rejects K-1b. A fingerprint matching that mechanism would
+hide K-1b, so none is added; see `docs/loop-complexity-audit.md` (#170)
+and `tests/loop_complexity.rs`.
 
 ## Adding an entry
 
