@@ -29,8 +29,19 @@ fn successors(insns: &[BpfInsn], pc: u32) -> Vec<u32> {
     let len = insns.len() as i64;
     let mut out = Vec::with_capacity(2);
     match insn {
-        BpfInsn::Exit => {}
+        BpfInsn::Exit | BpfInsn::UnwindExit => {}
         BpfInsn::Jmp { offset } => {
+            let target = pc as i64 + 1 + *offset as i64;
+            if (0..len).contains(&target) {
+                out.push(target as u32);
+            }
+        }
+        // unwind_goto can take either its landing pad or fall through
+        // depending on the caller state (#169)
+        BpfInsn::UnwindGoto { offset } => {
+            if (pc + 1) < insns.len() as u32 {
+                out.push(pc + 1);
+            }
             let target = pc as i64 + 1 + *offset as i64;
             if (0..len).contains(&target) {
                 out.push(target as u32);
@@ -148,7 +159,7 @@ pub fn slice_to_anchor(bytes: &[u8], anchor: Option<u32>) -> Option<Vec<u8>> {
     }
     let mut keep = backward_reachable(&insns, anchor);
     for (i, insn) in insns.iter().enumerate() {
-        if matches!(insn, BpfInsn::Exit) {
+        if matches!(insn, BpfInsn::Exit | BpfInsn::UnwindExit) {
             keep[i] = true;
         }
     }

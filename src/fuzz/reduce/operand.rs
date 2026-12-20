@@ -189,7 +189,12 @@ fn apply_def(known: &mut [Option<i32>; 11], insn: &BpfInsn) {
 fn has_alu_dst(insn: &BpfInsn) -> bool {
     !matches!(
         insn,
-        BpfInsn::Call { .. } | BpfInsn::Exit | BpfInsn::Jmp { .. } | BpfInsn::StMem { .. }
+        BpfInsn::Call { .. }
+            | BpfInsn::Exit
+            | BpfInsn::UnwindExit
+            | BpfInsn::UnwindGoto { .. }
+            | BpfInsn::Jmp { .. }
+            | BpfInsn::StMem { .. }
     ) && !insn.is_conditional_branch()
 }
 
@@ -360,10 +365,11 @@ fn mark_regs(used: &mut [bool; 11], insn: &BpfInsn) {
         | BpfInsn::JsetImm { dst, .. }
         | BpfInsn::Jmp32 { dst, .. } => used[*dst as usize] = true,
         BpfInsn::Jmp { .. }
+        | BpfInsn::UnwindGoto { .. }
         | BpfInsn::Call { .. }
         | BpfInsn::CallSub { .. }
-        | BpfInsn::CallKfunc { .. }
-        | BpfInsn::Exit => {}
+        | BpfInsn::CallKfunc { .. } => {}
+        BpfInsn::Exit | BpfInsn::UnwindExit => used[0] = true,
     }
 }
 

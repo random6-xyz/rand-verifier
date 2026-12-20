@@ -555,6 +555,13 @@ pub(crate) struct VerifierState {
     pub(crate) refs_cnt: u8,
     /// The program type (#135): selects the context-access model.
     pub(crate) prog_type: crate::prog_type::ProgType,
+    /// The callee of the preceding call left through `unwind_exit`
+    /// (#169, kernel state->unwound): the next instruction may be an
+    /// `unwind_goto` that catches the unwind; anywhere else the frame
+    /// keeps unwinding to its caller (or exits, in the main program).
+    /// Part of the kernel state equality so a returning and an
+    /// unwinding path are never pruned into one another.
+    pub(crate) unwound: bool,
 }
 
 impl VerifierState {
@@ -577,6 +584,7 @@ impl VerifierState {
             refs: [0; MAX_REFS],
             refs_cnt: 0,
             prog_type,
+            unwound: false,
         }
     }
 

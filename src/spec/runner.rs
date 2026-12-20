@@ -150,6 +150,9 @@ impl<'a> SpecRunner<'a> {
     }
 
     fn run(&mut self) -> SpecVerdict {
+        if let Some(violation) = crate::cfg::unwind_placement_violation(self.program) {
+            return self.failure(violation.pc(), violation.message());
+        }
         let mut worklist: Vec<WorkItem> = vec![WorkItem {
             pc: 0,
             state: SpecState::initial(),
@@ -185,6 +188,42 @@ impl<'a> SpecRunner<'a> {
 
             let pc = item.pc;
             let mut state = item.state;
+
+            // An unwinding state may only run an unwind_goto; at any
+            // other instruction the current frame unwinds in turn to
+            // its caller (#169). In the main program the implicit
+            // landing pad ends the path like an exit.
+            if state.unwound && !matches!(*insn, BpfInsn::UnwindGoto { .. }) {
+                match state.reg(0) {
+                    SpecValue::Uninit => {
+                        return self.failure(pc, "R0 is uninitialized at exit");
+                    }
+                    v if v.is_pointer() => {
+                        return self.failure(pc, "R0 is not a scalar value at exit");
+                    }
+                    _ => {}
+                }
+                if state.refs_cnt > 0 {
+                    return self.failure(
+                        pc,
+                        format!("unreleased reference id={} at exit", state.refs[0]),
+                    );
+                }
+                if caller_exists(state.saved) {
+                    let return_pc = state.cur.ret_pc;
+                    let return_value = state.cur.regs[0];
+                    let mut state_has_caller = state;
+                    let mut caller = pop_frame(&mut state_has_caller.saved).unwrap();
+                    caller.regs[0] = return_value;
+                    for r in 1..=5 {
+                        caller.regs[r] = SpecValue::Uninit;
+                    }
+                    state_has_caller.cur = caller;
+                    state_has_caller.unwound = true;
+                    self.push(&mut worklist, return_pc, state_has_caller);
+                }
+                continue;
+            }
 
             match *insn {
                 // ── mov ──────────────────────────────────────────────
@@ -1140,7 +1179,16 @@ impl<'a> SpecRunner<'a> {
                         format!("calling kernel function (btf id {btf_id}) is not allowed"),
                     );
                 }
-                BpfInsn::Exit => {
+                BpfInsn::UnwindGoto { offset } => {
+                    if state.unwound {
+                        state.unwound = false;
+                        self.push(&mut worklist, branch_target(pc, offset), state);
+                    } else {
+                        self.push(&mut worklist, pc + 1, state);
+                    }
+                }
+                BpfInsn::Exit | BpfInsn::UnwindExit => {
+                    let unwinds = matches!(*insn, BpfInsn::UnwindExit);
                     // R0 must be a scalar (kernel check_return_code)
                     match state.reg(0) {
                         SpecValue::Uninit => {
@@ -1174,9 +1222,11 @@ impl<'a> SpecRunner<'a> {
                         }
                         let mut state = state_has_caller;
                         state.cur = caller;
+                        state.unwound |= unwinds;
                         self.push(&mut worklist, return_pc, state);
                     } else {
-                        // main exit — this path is safe
+                        // main exit (or unwind_exit, which is an exit
+                        // in the main program) — this path is safe
                         continue;
                     }
                 }
@@ -2657,7 +2707,8 @@ fn compute_loop_heads(program: &[BpfInsn]) -> Vec<u32> {
             | BpfInsn::JsgtImm { offset, .. }
             | BpfInsn::JsgeImm { offset, .. }
             | BpfInsn::JsltImm { offset, .. }
-            | BpfInsn::JsleImm { offset, .. } => branch_target(pc, *offset),
+            | BpfInsn::JsleImm { offset, .. }
+            | BpfInsn::UnwindGoto { offset } => branch_target(pc, *offset),
             _ => continue,
         };
         if target <= pc && !heads.contains(&target) {
@@ -3317,8 +3368,8 @@ mod tests {
             count += 1;
         }
         assert_eq!(
-            count, 52,
-            "expected the full accept corpus (60 files minus 8 .maps sidecars)"
+            count, 56,
+            "expected the full accept corpus (64 files minus 8 .maps sidecars)"
         );
     }
 
@@ -3351,8 +3402,8 @@ mod tests {
             count += 1;
         }
         assert_eq!(
-            count, 47,
-            "expected the full reject corpus (54 files minus 7 .maps sidecars); accepted: {accepted:#?}"
+            count, 51,
+            "expected the full reject corpus (58 files minus 7 .maps sidecars); accepted: {accepted:#?}"
         );
     }
 
@@ -3361,5 +3412,75 @@ mod tests {
         // call 999; exit — an unmodeled helper is a non-finding
         let insns = [insn_bytes(0x85, 0, 0, 0, 999), insn_bytes(0x95, 0, 0, 0, 0)];
         assert_eq!(run(&insns), SpecVerdict::Inconclusive);
+    }
+
+    // ── unwind_goto / unwind_exit (#169) ─────────────────────────────────────
+
+    #[test]
+    fn spec_accepts_unwind_call_goto_exit() {
+        // 0: call sub @6; 1: unwind_goto @4; 2: r0=7; 3: exit;
+        // 4: r0=42; 5: exit; 6: r0=5; 7: unwind_exit
+        let insns = [
+            insn_bytes(0x85, 0, 1, 0, 5),
+            insn_bytes(0xe5, 0, 1, 2, 0),
+            insn_bytes(0xb7, 0, 0, 0, 7),
+            insn_bytes(0x95, 0, 0, 0, 0),
+            insn_bytes(0xb7, 0, 0, 0, 42),
+            insn_bytes(0x95, 0, 0, 0, 0),
+            insn_bytes(0xb7, 0, 0, 0, 5),
+            insn_bytes(0x95, 0, 1, 0, 0),
+        ];
+        assert_eq!(run(&insns), SpecVerdict::Accept);
+    }
+
+    #[test]
+    fn spec_accepts_unwind_goto_fallthrough() {
+        // the callee uses ordinary exit: unwind_goto falls through
+        let insns = [
+            insn_bytes(0x85, 0, 1, 0, 5),
+            insn_bytes(0xe5, 0, 1, 2, 0),
+            insn_bytes(0xb7, 0, 0, 0, 7),
+            insn_bytes(0x95, 0, 0, 0, 0),
+            insn_bytes(0xb7, 0, 0, 0, 42),
+            insn_bytes(0x95, 0, 0, 0, 0),
+            insn_bytes(0xb7, 0, 0, 0, 5),
+            insn_bytes(0x95, 0, 0, 0, 0),
+        ];
+        assert_eq!(run(&insns), SpecVerdict::Accept);
+    }
+
+    #[test]
+    fn spec_accepts_unwind_exit_in_main() {
+        let insns = [insn_bytes(0xb7, 0, 0, 0, 3), insn_bytes(0x95, 0, 1, 0, 0)];
+        assert_eq!(run(&insns), SpecVerdict::Accept);
+    }
+
+    #[test]
+    fn spec_accepts_unwind_propagation_without_goto() {
+        let insns = [
+            insn_bytes(0x85, 0, 1, 0, 1),
+            insn_bytes(0x95, 0, 0, 0, 0),
+            insn_bytes(0xb7, 0, 0, 0, 5),
+            insn_bytes(0x95, 0, 1, 0, 0),
+        ];
+        assert_eq!(run(&insns), SpecVerdict::Accept);
+    }
+
+    #[test]
+    fn spec_rejects_unwind_goto_placement() {
+        let insns = [
+            insn_bytes(0xb7, 0, 0, 0, 0),
+            insn_bytes(0xe5, 0, 1, 0, 0),
+            insn_bytes(0x95, 0, 0, 0, 0),
+        ];
+        assert!(reject_contains(&insns, "unwind_goto at insn 1"));
+        let insns = [
+            insn_bytes(0x05, 0, 0, 1, 0), // 0: jmp -> 2 (unwind_goto)
+            insn_bytes(0x85, 0, 1, 0, 1), // 1: call sub @3
+            insn_bytes(0xe5, 0, 1, 0, 0),
+            insn_bytes(0x95, 0, 0, 0, 0),
+            insn_bytes(0x95, 0, 1, 0, 0),
+        ];
+        assert!(reject_contains(&insns, "jump to unwind_goto at insn 2"));
     }
 }

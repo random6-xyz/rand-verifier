@@ -254,6 +254,8 @@ pub(crate) fn step(
         // terminal and control flow are expanded by successors();
         // reaching them here is a driver bug
         BpfInsn::Exit
+        | BpfInsn::UnwindExit
+        | BpfInsn::UnwindGoto { .. }
         | BpfInsn::Jmp { .. }
         | BpfInsn::Jeq { .. }
         | BpfInsn::Jne { .. }
@@ -3551,6 +3553,13 @@ pub(crate) fn successors(
 ) -> Result<Vec<(u32, VerifierState)>, VerificationFailure> {
     match insn {
         BpfInsn::Exit => Ok(vec![]),
+        // unwind_goto is a pseudo jump whose direction depends on the
+        // state's unwind bit: an unwinding callee result takes the
+        // landing-pad target, a normal return falls through (#169).
+        BpfInsn::UnwindGoto { offset } => unwind_goto_successors(pc, *offset, state),
+        // an unwind_exit of a subprogram is expanded by the path
+        // drivers (which own the frame return + unwind bit), like Exit
+        BpfInsn::UnwindExit => Ok(vec![]),
         BpfInsn::Jmp { offset } => Ok(vec![(branch_target(pc, *offset), *state)]),
         // a subprogram call falls into the callee (the caller's
         // continuation is the return address, tracked by the mini's
@@ -3663,6 +3672,24 @@ pub(crate) fn successors(
             let next = step(pc, state, insn)?;
             Ok(vec![(pc + 1, next)])
         }
+    }
+}
+
+/// `unwind_goto` successor (#169): an unwinding state takes the
+/// landing-pad target and clears the unwind bit; a normal return falls
+/// through. Kept out of `successors` so the large state copies do not
+/// grow every branch arm's stack frame.
+fn unwind_goto_successors(
+    pc: u32,
+    offset: i16,
+    state: &VerifierState,
+) -> Result<Vec<(u32, VerifierState)>, VerificationFailure> {
+    let mut next_state = *state;
+    if state.unwound {
+        next_state.unwound = false;
+        Ok(vec![(branch_target(pc, offset), next_state)])
+    } else {
+        Ok(vec![(pc + 1, next_state)])
     }
 }
 
@@ -4358,6 +4385,27 @@ mod tests {
         // exit is expanded by successors() — no successors, path ends
         let nexts = successors(0, &insn, &state).unwrap();
         assert!(nexts.is_empty());
+    }
+
+    #[test]
+    fn successors_unwind_goto_falls_through_without_unwound() {
+        let state = VerifierState::initial();
+        let insn = BpfInsn::UnwindGoto { offset: 2 };
+        let nexts = successors(1, &insn, &state).unwrap();
+        assert_eq!(nexts, vec![(2, state)]);
+    }
+
+    #[test]
+    fn successors_unwind_goto_takes_landing_pad_when_unwound() {
+        let mut state = VerifierState::initial();
+        state.unwound = true;
+        let insn = BpfInsn::UnwindGoto { offset: 2 };
+        let nexts = successors(1, &insn, &state).unwrap();
+        assert_eq!(nexts.len(), 1);
+        assert_eq!(nexts[0].0, 4); // 1 + 1 + 2
+        assert!(!nexts[0].1.unwound);
+        // the arrival state is a copy; the input is unchanged
+        assert!(state.unwound);
     }
 
     #[test]

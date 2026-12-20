@@ -49,7 +49,7 @@ pub(crate) fn run_trace(program: &[BpfInsn]) -> Result<String, VerificationFailu
         // exit ends the trace (no state change); control flow is not
         // part of the straight-line subset
         if insn.is_control_flow() {
-            if matches!(insn, BpfInsn::Exit) {
+            if matches!(insn, BpfInsn::Exit | BpfInsn::UnwindExit) {
                 out.push_str(&trace_step(pc as u32, insn, &state, &state));
                 out.push('\n');
             } else {

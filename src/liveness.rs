@@ -275,10 +275,13 @@ fn use_def(insn: &BpfInsn) -> InsnUseDef {
             ud.use_regs = reg_bit(*dst) | src.map(reg_bit).unwrap_or(0);
         }
         // exit reads R0 (kernel BPF_EXIT: `use = r0` — the return value
-        // is conceptually read at exit)
-        BpfInsn::Exit => ud.use_regs = reg_bit(0),
+        // is conceptually read at exit); unwind_exit returns R0 the
+        // same way (#169)
+        BpfInsn::Exit | BpfInsn::UnwindExit => ud.use_regs = reg_bit(0),
         // unconditional jump: no registers (kernel BPF_JA: `use = 0`)
         BpfInsn::Jmp { .. } => {}
+        // unwind_goto reads no register (kernel BPF_JCOND: `use = 0`)
+        BpfInsn::UnwindGoto { .. } => {}
         // conditional jumps read both operands (kernel default JMP
         // case: `use = dst | src`)
         BpfInsn::Jset { dst, src, .. }
@@ -321,8 +324,9 @@ fn static_successors(i: usize, program: &[BpfInsn]) -> Vec<usize> {
     let mut succ = Vec::with_capacity(2);
     match insn {
         // a subprogram's exit returns to every call site + 1 (#100);
-        // the main program's exit is terminal
-        BpfInsn::Exit => {
+        // the main program's exit is terminal. unwind_exit also returns
+        // to the caller (with the unwind bit set, #169).
+        BpfInsn::Exit | BpfInsn::UnwindExit => {
             if i != 0
                 && let Some(start) = subprog_entry_at(i, program)
             {
@@ -343,6 +347,18 @@ fn static_successors(i: usize, program: &[BpfInsn]) -> Vec<usize> {
             }
         }
         BpfInsn::Jmp { offset } => {
+            let tgt = i as i64 + 1 + *offset as i64;
+            if tgt >= 0 && (tgt as usize) < program.len() {
+                succ.push(tgt as usize);
+            }
+        }
+        // unwind_goto is a state-dependent conditional pseudo jump:
+        // both the landing-pad target and the fall-through are static
+        // successors (kernel BPF_JCOND: can_jump + can_fallthrough).
+        BpfInsn::UnwindGoto { offset } => {
+            if i + 1 < program.len() {
+                succ.push(i + 1);
+            }
             let tgt = i as i64 + 1 + *offset as i64;
             if tgt >= 0 && (tgt as usize) < program.len() {
                 succ.push(tgt as usize);

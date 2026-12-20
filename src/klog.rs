@@ -72,6 +72,8 @@ pub fn categorize_reason(message: &str) -> ReasonCategory {
         || msg.contains("indirect jump out of range")
         || msg.contains("last insn is not an exit")
         || msg.contains("call to invalid destination")
+        || msg.contains("unwind_goto")
+        || msg.contains("unwind_exit")
     {
         ReasonCategory::CfgJump
     } else if msg.contains("back-edge") || msg.contains("infinite loop detected") {
@@ -291,6 +293,16 @@ mod tests {
         );
         assert_eq!(
             categorize_reason("last insn is not an exit or jmp"),
+            ReasonCategory::CfgJump
+        );
+        assert_eq!(
+            categorize_reason("jump to unwind_goto at insn 3"),
+            ReasonCategory::CfgJump
+        );
+        assert_eq!(
+            categorize_reason(
+                "unwind_goto at insn 1 doesn't follow a call of a subprog or of a helper with a callback"
+            ),
             ReasonCategory::CfgJump
         );
         assert_eq!(

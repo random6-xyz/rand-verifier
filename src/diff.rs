@@ -18,6 +18,8 @@ pub fn categorize_mini_reason(failure: &VerificationFailure) -> ReasonCategory {
         || msg.contains("falls through out of subprogram")
         || msg.contains("does not end with exit")
         || msg.contains("pc out of program range")
+        || msg.contains("unwind_goto")
+        || msg.contains("unwind_exit")
     {
         ReasonCategory::CfgJump
     } else if msg.contains("uninitialized") {
@@ -452,6 +454,11 @@ mod tests {
                 "branch target 5 crosses subprogram boundary [0, 3)",
                 ReasonCategory::CfgJump,
             ),
+            (
+                "unwind_goto at insn 1 doesn't follow a call of a subprog or of a helper with a callback",
+                ReasonCategory::CfgJump,
+            ),
+            ("jump to unwind_goto at insn 3", ReasonCategory::CfgJump),
             (
                 "falls through out of subprogram [0, 3)",
                 ReasonCategory::CfgJump,

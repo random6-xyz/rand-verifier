@@ -244,8 +244,9 @@ pub(crate) fn visit_insn(
 
     let nexts = match &insns[idx as usize] {
         // the main program's exit is terminal; a subprogram's exit
-        // returns to every call site + 1 (#100)
-        BpfInsn::Exit => {
+        // returns to every call site + 1 (#100). unwind_exit returns to
+        // the caller the same way, with the unwind bit set (#169).
+        BpfInsn::Exit | BpfInsn::UnwindExit => {
             if start == 0 {
                 vec![]
             } else {
@@ -300,7 +301,8 @@ pub(crate) fn visit_insn(
         | BpfInsn::JsleImm { offset, .. }
         | BpfInsn::Jset { offset, .. }
         | BpfInsn::JsetImm { offset, .. }
-        | BpfInsn::Jmp32 { offset, .. } => {
+        | BpfInsn::Jmp32 { offset, .. }
+        | BpfInsn::UnwindGoto { offset } => {
             // BPF branch target is PC-relative to the next insn: idx + 1 + offset
             let target = (idx as i32 + 1 + *offset as i32) as u32;
             if target < start || target >= end {
@@ -370,6 +372,124 @@ fn check_ldimm64_target(
     Ok(())
 }
 
+/// A placement violation of an unwind pseudo instruction (#169),
+/// mirroring the kernel's `check_unwind_insns` messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnwindPlacementViolation {
+    /// `unwind_goto` does not follow a call that can unwind.
+    GotoNotAfterCall { pc: u32 },
+    /// A branch or subprogram call targets the `unwind_goto` itself.
+    JumpToGoto { pc: u32 },
+}
+
+impl UnwindPlacementViolation {
+    pub(crate) fn pc(self) -> u32 {
+        match self {
+            Self::GotoNotAfterCall { pc } | Self::JumpToGoto { pc } => pc,
+        }
+    }
+
+    pub(crate) fn message(self) -> String {
+        match self {
+            Self::GotoNotAfterCall { pc } => format!(
+                "unwind_goto at insn {} doesn't follow a call of a subprog or of a helper with a callback",
+                pc
+            ),
+            Self::JumpToGoto { pc } => format!("jump to unwind_goto at insn {}", pc),
+        }
+    }
+}
+
+/// A call site that can unwind (#169): a BPF-to-BPF call, or a
+/// sync-callback helper that the kernel gives an unwind label. Callx
+/// has no decoder support yet; callback helpers are left to the
+/// existing unknown-helper surface-gap path.
+fn is_unwind_call_site(insn: &BpfInsn) -> bool {
+    matches!(insn, BpfInsn::CallSub { .. })
+        || matches!(
+            insn,
+            BpfInsn::Call { imm } if matches!(*imm, 164 | 180 | 181 | 209)
+        )
+}
+
+/// The PC-relative offset of a branch instruction (including the
+/// `unwind_goto` pseudo jump). `CallSub` carries its offset as `i32`
+/// and is handled separately.
+fn jump_offset(insn: &BpfInsn) -> Option<i16> {
+    match insn {
+        BpfInsn::Jmp { offset }
+        | BpfInsn::UnwindGoto { offset }
+        | BpfInsn::Jeq { offset, .. }
+        | BpfInsn::Jne { offset, .. }
+        | BpfInsn::Jgt { offset, .. }
+        | BpfInsn::Jge { offset, .. }
+        | BpfInsn::Jlt { offset, .. }
+        | BpfInsn::Jle { offset, .. }
+        | BpfInsn::Jsgt { offset, .. }
+        | BpfInsn::Jsge { offset, .. }
+        | BpfInsn::Jslt { offset, .. }
+        | BpfInsn::Jsle { offset, .. }
+        | BpfInsn::JeqImm { offset, .. }
+        | BpfInsn::JneImm { offset, .. }
+        | BpfInsn::JgtImm { offset, .. }
+        | BpfInsn::JgeImm { offset, .. }
+        | BpfInsn::JltImm { offset, .. }
+        | BpfInsn::JleImm { offset, .. }
+        | BpfInsn::JsgtImm { offset, .. }
+        | BpfInsn::JsgeImm { offset, .. }
+        | BpfInsn::JsltImm { offset, .. }
+        | BpfInsn::JsleImm { offset, .. }
+        | BpfInsn::Jset { offset, .. }
+        | BpfInsn::JsetImm { offset, .. }
+        | BpfInsn::Jmp32 { offset, .. } => Some(*offset),
+        _ => None,
+    }
+}
+
+pub(crate) fn unwind_placement_violation(insns: &[BpfInsn]) -> Option<UnwindPlacementViolation> {
+    let len = insns.len() as i64;
+    let mut targets: Vec<u32> = Vec::new();
+    for (pc, insn) in insns.iter().enumerate() {
+        let target = match insn {
+            BpfInsn::CallSub { offset } => Some(pc as i64 + 1 + *offset as i64),
+            _ => jump_offset(insn).map(|off| pc as i64 + 1 + off as i64),
+        };
+        if let Some(target) = target
+            && (0..len).contains(&target)
+        {
+            targets.push(target as u32);
+        }
+    }
+    for (pc, insn) in insns.iter().enumerate() {
+        if !matches!(insn, BpfInsn::UnwindGoto { .. }) {
+            continue;
+        }
+        let follows_call = pc > 0 && is_unwind_call_site(&insns[pc - 1]);
+        if !follows_call {
+            return Some(UnwindPlacementViolation::GotoNotAfterCall { pc: pc as u32 });
+        }
+        if targets.contains(&(pc as u32)) {
+            return Some(UnwindPlacementViolation::JumpToGoto { pc: pc as u32 });
+        }
+    }
+    None
+}
+
+/// The kernel's `check_unwind_insns` placement rules (#169):
+/// `unwind_goto` must immediately follow a call that can unwind and no
+/// branch or call may target it. `unwind_exit` has no placement rule
+/// here: in a subprogram it unwinds to the caller, and in the main
+/// program it behaves like an ordinary exit.
+pub fn check_unwind_placement(insns: &[BpfInsn]) -> Result<(), VerificationFailure> {
+    if let Some(violation) = unwind_placement_violation(insns) {
+        return Err(VerificationFailure::new(
+            violation.pc(),
+            violation.message(),
+        ));
+    }
+    Ok(())
+}
+
 /// Check the control flow graph with an iterative DFS:
 /// - every instruction must be reachable from the entry (insn 0)
 /// - branches must stay within their subprogram
@@ -396,7 +516,7 @@ pub fn check_cfg(insns: &[BpfInsn], subprogs: &[u32]) -> Result<Vec<u32>, Verifi
         let end = subprogs.get(i + 1).copied().unwrap_or(insn_cnt as u32);
         if !matches!(
             insns[(end - 1) as usize],
-            BpfInsn::Exit | BpfInsn::Jmp { .. }
+            BpfInsn::Exit | BpfInsn::UnwindExit | BpfInsn::Jmp { .. }
         ) {
             return Err(VerificationFailure::new(
                 end - 1,
@@ -796,5 +916,100 @@ mod tests {
         let err = check_cfg(&insns, &[0]).unwrap_err();
         assert_eq!(err.insn_idx, 1);
         assert!(err.message.contains("unreachable"));
+    }
+
+    // ── unwind_goto / unwind_exit (#169) ─────────────────────────────────────
+
+    #[test]
+    fn visit_insn_unwind_goto_has_target_and_fallthrough() {
+        let insns = vec![
+            BpfInsn::UnwindGoto { offset: 1 },
+            BpfInsn::Exit,
+            BpfInsn::Exit,
+        ];
+        let nexts = visit_insn(0, &insns, &[0]).unwrap();
+        assert_eq!(nexts, vec![2, 1]);
+    }
+
+    #[test]
+    fn visit_insn_unwind_exit_returns_to_call_site() {
+        // 0: call sub @3; 1: unwind_goto ...; 2: exit; 3: unwind_exit
+        let insns = vec![
+            BpfInsn::CallSub { offset: 2 },
+            BpfInsn::UnwindGoto { offset: 0 },
+            BpfInsn::Exit,
+            BpfInsn::UnwindExit,
+        ];
+        let nexts = visit_insn(3, &insns, &[0, 3]).unwrap();
+        assert_eq!(nexts, vec![1]);
+        assert!(check_cfg(&insns, &[0, 3]).is_ok());
+    }
+
+    #[test]
+    fn check_unwind_placement_valid_call_site() {
+        let insns = vec![
+            BpfInsn::CallSub { offset: 3 },
+            BpfInsn::UnwindGoto { offset: 1 },
+            BpfInsn::Exit,
+            BpfInsn::Exit,
+            BpfInsn::UnwindExit,
+        ];
+        assert!(check_unwind_placement(&insns).is_ok());
+    }
+
+    #[test]
+    fn check_unwind_placement_rejects_non_call_predecessor() {
+        // unwind_goto at insn 1 follows a mov, not a call
+        let insns = vec![
+            BpfInsn::MovImm { dst: 0, imm: 0 },
+            BpfInsn::UnwindGoto { offset: 0 },
+            BpfInsn::Exit,
+        ];
+        let err = check_unwind_placement(&insns).unwrap_err();
+        assert_eq!(err.insn_idx, 1);
+        assert_eq!(
+            err.message,
+            "unwind_goto at insn 1 doesn't follow a call of a subprog or of a helper with a callback"
+        );
+        // the first instruction has no predecessor at all
+        let insns = vec![BpfInsn::UnwindGoto { offset: 0 }, BpfInsn::Exit];
+        let err = check_unwind_placement(&insns).unwrap_err();
+        assert!(err.message.starts_with("unwind_goto at insn 0"));
+    }
+
+    #[test]
+    fn check_unwind_placement_rejects_jump_to_unwind_goto() {
+        let insns = vec![
+            BpfInsn::Jmp { offset: 1 },        // target = 2
+            BpfInsn::CallSub { offset: 1 },    // target = 3
+            BpfInsn::UnwindGoto { offset: 0 }, // target = 3
+            BpfInsn::Exit,
+            BpfInsn::UnwindExit,
+        ];
+        let err = check_unwind_placement(&insns).unwrap_err();
+        assert_eq!(err.insn_idx, 2);
+        assert_eq!(err.message, "jump to unwind_goto at insn 2");
+        // a subprog call target also counts as a jump target
+        let insns = vec![
+            BpfInsn::CallSub { offset: 2 }, // target = 3
+            BpfInsn::Exit,
+            BpfInsn::CallSub { offset: 0 }, // target = 3
+            BpfInsn::UnwindGoto { offset: 0 },
+            BpfInsn::UnwindExit,
+        ];
+        let err = check_unwind_placement(&insns).unwrap_err();
+        assert_eq!(err.message, "jump to unwind_goto at insn 3");
+    }
+
+    #[test]
+    fn check_unwind_placement_allows_callback_helper_site() {
+        // bpf_loop (181) has an unwind label in the kernel; the
+        // callback surface itself remains a model gap downstream.
+        let insns = vec![
+            BpfInsn::Call { imm: 181 },
+            BpfInsn::UnwindGoto { offset: 0 },
+            BpfInsn::Exit,
+        ];
+        assert!(check_unwind_placement(&insns).is_ok());
     }
 }

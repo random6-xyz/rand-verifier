@@ -302,8 +302,8 @@ fn backtrack_insn(
                 return BacktrackOutcome::Fallback;
             }
         }
-        BpfInsn::Exit => {}
-        BpfInsn::Jmp { .. } => {}
+        BpfInsn::Exit | BpfInsn::UnwindExit => {}
+        BpfInsn::Jmp { .. } | BpfInsn::UnwindGoto { .. } => {}
         // a conditional jump in the history: the branch operands'
         // values determined the path's refinement — both contribute if
         // either is required (kernel: `dreg <cond> sreg` → both need
@@ -462,7 +462,9 @@ fn compute_prune_points(program: &[BpfInsn]) -> Vec<bool> {
                     prune[tgt as usize] = true;
                 }
             }
-            insn if insn.is_conditional_branch() => prune[i] = true,
+            insn if insn.is_conditional_branch() || matches!(insn, BpfInsn::UnwindGoto { .. }) => {
+                prune[i] = true
+            }
             _ => {}
         }
     }
@@ -649,6 +651,7 @@ fn verify_mini_core(
     loop_heads: &[u32],
     limits: &VerifierLimits,
 ) -> Result<(usize, HashMap<u32, Vec<VerifierState>>), VerificationFailure> {
+    crate::cfg::check_unwind_placement(program)?;
     let liveness: Liveness = analyze(program);
     let prune_points = compute_prune_points(program);
     let mut worklist = vec![WorkItem {
@@ -849,10 +852,37 @@ fn verify_mini_core(
             jmps_processed += 1;
         }
 
+        // An unwinding state may only run an unwind_goto; at any other
+        // instruction the frame keeps unwinding to its caller (the
+        // kernel's unwound_in_turn / check_unwound_arrival, #169). In
+        // the main program the implicit landing pad exits the program.
+        let unwound_arrival = item.state.unwound && !matches!(insn, BpfInsn::UnwindGoto { .. });
+        if unwound_arrival && item.state.curframe == 0 {
+            let r0 = read_reg(pc, &item.state, 0)
+                .map_err(|_| VerificationFailure::new(pc, "r0 is uninitialized at exit"))?;
+            if !matches!(r0, RegState::Scalar(_)) {
+                return Err(VerificationFailure::new(
+                    pc,
+                    "r0 is not a scalar value at exit",
+                ));
+            }
+            if item.state.refs_cnt > 0 {
+                return Err(VerificationFailure::new(
+                    pc,
+                    format!("Unreleased reference id={}", item.state.refs[0]),
+                ));
+            }
+            bump_branches(&mut checkpoints, item.last_cp, -1);
+            continue;
+        }
+
         // an exit inside a subprogram returns to the caller (#100):
         // the callee's R0 becomes the caller's R0, the caller frame is
         // restored with its callee-saved registers, and the path
-        // continues at the call site + 1. The kernel runs NO return
+        // continues at the call site + 1. An unwind_exit — or an
+        // unwinding state that reaches any non-unwind_goto instruction —
+        // sets the caller's unwind bit so its following unwind_goto
+        // takes the landing pad (#169). The kernel runs NO return
         // CODE check on a nested (static) subprogram exit —
         // process_bpf_exit_full: `if (env->cur_state->curframe) { err =
         // prepare_func_exit(...); return; }` — an uninitialized R0 is
@@ -866,8 +896,9 @@ fn verify_mini_core(
         // callee's own stack pointer ("cannot return stack pointer to
         // the caller") — the pointer dies with the frame (verified in
         // the bpf-next guest).
-        if matches!(insn, BpfInsn::Exit) && item.state.curframe > 0 {
-            if matches!(item.state.regs[0], RegState::PtrToStack { .. }) {
+        let is_exit = matches!(insn, BpfInsn::Exit | BpfInsn::UnwindExit);
+        if (unwound_arrival || is_exit) && item.state.curframe > 0 {
+            if !unwound_arrival && matches!(item.state.regs[0], RegState::PtrToStack { .. }) {
                 return Err(VerificationFailure::new(
                     pc,
                     "cannot return stack pointer to the caller",
@@ -879,6 +910,9 @@ fn verify_mini_core(
             let return_pc = item.state.ret_pc;
             let mut returned = item.state;
             returned.return_from_subprog();
+            if unwound_arrival || matches!(insn, BpfInsn::UnwindExit) {
+                returned.unwound = true;
+            }
             // the returned path continues at the call site + 1 with a
             // fresh history segment (#100)
             bump_branches(&mut checkpoints, item.last_cp, 1);
@@ -893,7 +927,8 @@ fn verify_mini_core(
             continue;
         }
         // a path ends at exit; R0 must hold a valid value there
-        if matches!(insn, BpfInsn::Exit) {
+        // (unwind_exit in the main program is an ordinary exit)
+        if is_exit {
             let r0 = read_reg(pc, &item.state, 0)
                 .map_err(|_| VerificationFailure::new(pc, "r0 is uninitialized at exit"))?;
             // the kernel requires R0 to be a scalar return value at
@@ -1848,6 +1883,87 @@ mod tests {
             "the B path's uninit read must be found: {}",
             err.message
         );
+    }
+
+    #[test]
+    fn verify_mini_unwind_call_goto_exit() {
+        // main: call sub @6 ; unwind_goto @4 ; r0=7 ; exit ;
+        //       pad: r0=42 ; exit
+        // sub:  r0=5 ; unwind_exit
+        let program = vec![
+            BpfInsn::CallSub { offset: 5 },
+            BpfInsn::UnwindGoto { offset: 2 },
+            BpfInsn::MovImm { dst: 0, imm: 7 },
+            BpfInsn::Exit,
+            BpfInsn::MovImm { dst: 0, imm: 42 },
+            BpfInsn::Exit,
+            BpfInsn::MovImm { dst: 0, imm: 5 },
+            BpfInsn::UnwindExit,
+        ];
+        let subprogs = crate::cfg::add_subprog(&program).unwrap();
+        assert_eq!(subprogs, vec![0, 6]);
+        let heads = crate::cfg::check_cfg(&program, &subprogs).unwrap();
+        assert!(verify_mini(&program, &heads).is_ok());
+    }
+
+    #[test]
+    fn verify_mini_unwind_goto_falls_through_on_ordinary_exit() {
+        // the callee returns with ordinary exit: unwind_goto falls
+        // through to the normal continuation
+        let program = vec![
+            BpfInsn::CallSub { offset: 5 },
+            BpfInsn::UnwindGoto { offset: 2 },
+            BpfInsn::MovImm { dst: 0, imm: 7 },
+            BpfInsn::Exit,
+            BpfInsn::MovImm { dst: 0, imm: 42 },
+            BpfInsn::Exit,
+            BpfInsn::MovImm { dst: 0, imm: 5 },
+            BpfInsn::Exit,
+        ];
+        let subprogs = crate::cfg::add_subprog(&program).unwrap();
+        let heads = crate::cfg::check_cfg(&program, &subprogs).unwrap();
+        assert!(verify_mini(&program, &heads).is_ok());
+    }
+
+    #[test]
+    fn verify_mini_unwind_propagates_without_unwind_goto() {
+        // 0: call sub @2 ; 1: exit ; 2: r0=5 ; 3: unwind_exit
+        // the unwinding callee leaves the main program at the call
+        // site (the kernel's implicit landing pad)
+        let program = vec![
+            BpfInsn::CallSub { offset: 1 },
+            BpfInsn::Exit,
+            BpfInsn::MovImm { dst: 0, imm: 5 },
+            BpfInsn::UnwindExit,
+        ];
+        let subprogs = crate::cfg::add_subprog(&program).unwrap();
+        let heads = crate::cfg::check_cfg(&program, &subprogs).unwrap();
+        assert!(verify_mini(&program, &heads).is_ok());
+    }
+
+    #[test]
+    fn verify_mini_unwind_goto_placement_rejected() {
+        let program = vec![
+            BpfInsn::MovImm { dst: 0, imm: 0 },
+            BpfInsn::UnwindGoto { offset: 0 },
+            BpfInsn::Exit,
+        ];
+        let subprogs = crate::cfg::add_subprog(&program).unwrap();
+        let heads = crate::cfg::check_cfg(&program, &subprogs).unwrap();
+        let err = verify_mini(&program, &heads).unwrap_err();
+        assert!(
+            err.message.contains("unwind_goto at insn 1"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn verify_mini_unwind_exit_in_main_is_exit() {
+        let program = vec![BpfInsn::MovImm { dst: 0, imm: 3 }, BpfInsn::UnwindExit];
+        let subprogs = crate::cfg::add_subprog(&program).unwrap();
+        let heads = crate::cfg::check_cfg(&program, &subprogs).unwrap();
+        assert!(verify_mini(&program, &heads).is_ok());
     }
 
     #[test]
