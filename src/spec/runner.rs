@@ -1655,7 +1655,7 @@ impl<'a> SpecRunner<'a> {
                     let n = if size == 0 {
                         match (id, arg_idx, state.reg(1)) {
                             (2, 2, SpecValue::PtrToMap { value_size, .. }) => value_size,
-                            (1 | 2, _, SpecValue::PtrToMap { key_size, .. }) => key_size,
+                            (1..=3, _, SpecValue::PtrToMap { key_size, .. }) => key_size,
                             _ => 0,
                         }
                     } else {

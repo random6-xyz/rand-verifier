@@ -1792,7 +1792,7 @@ fn concrete_successors(
             }])
         }
         BpfInsn::Call { imm } => {
-            if matches!(*imm, 1 | 2) {
+            if matches!(*imm, 1..=3) {
                 concrete_map_call(pc, *imm, state, maps, mem)
             } else {
                 concrete_call(pc, *imm, state)
@@ -2065,8 +2065,12 @@ fn check_concrete_helper_args(
 
 /// Model a map helper call (#89): `map_lookup_elem` forks over the
 /// value pointer / NULL (the key's concrete value selects the entry;
-/// out-of-range keys yield NULL), and `map_update_elem` writes the
-/// value buffer into the map memory and returns 0.
+/// out-of-range keys yield NULL), `map_update_elem` writes the value
+/// buffer into the map memory and returns 0, and `map_delete_elem`
+/// (#171) validates the map/key arguments and forks over the default
+/// unknown-scalar return seeds (kernel RET_INTEGER; only ARRAY maps
+/// exist in the concrete map model, so there is no per-entry state to
+/// remove).
 fn concrete_map_call(
     pc: u32,
     imm: i32,
@@ -2131,7 +2135,21 @@ fn concrete_map_call(
             next.regs[0] = Some(ConcreteValue::Scalar(0));
             Ok(vec![(pc + 1, next)])
         }
-        _ => unreachable!("the caller routes 1|2 only"),
+        // map_delete_elem: RET_INTEGER, modeled as the default
+        // unknown-scalar seeds
+        3 => {
+            let helper = helper_prototype(imm).expect("map_delete_elem is in the helper table");
+            let seeds = helper_return_seeds(pc, imm, helper.return_type)?;
+            Ok(seeds
+                .into_iter()
+                .map(|seed| {
+                    let mut next = base_state;
+                    next.regs[0] = Some(seed);
+                    (pc + 1, next)
+                })
+                .collect())
+        }
+        _ => unreachable!("the caller routes 1|2|3 only"),
     }
 }
 
@@ -3774,11 +3792,12 @@ mod tests {
 
     #[test]
     fn run_base_helper_seed_fork() {
-        // the no-argument base helpers (5, 8, 10, 125, 160, 208) fork
-        // over the same default seeds as get_prandom_u32 (7) — mirrors
-        // the abstract unknown-scalar return (mseed-52555-5091 shape,
-        // mseed-65537-4391 socket-filter set)
-        for imm in [5, 8, 10, 125, 160, 208] {
+        // the no-argument base helpers (5, 8, 14, 15, 42, 80, 118,
+        // 125, 160, 208) fork over the same default seeds as
+        // get_prandom_u32 (7) — mirrors the abstract unknown-scalar
+        // return (mseed-52555-5091 shape, mseed-65537-4391
+        // socket-filter set; ids per include/uapi/linux/bpf.h, #171)
+        for imm in [5, 8, 14, 15, 42, 80, 118, 125, 160, 208] {
             let program = vec![BpfInsn::Call { imm }, BpfInsn::Exit];
             let run = run_concrete(&program, &[]).unwrap();
             assert!(!run.inconclusive, "helper {imm}");

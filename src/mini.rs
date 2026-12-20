@@ -1234,12 +1234,16 @@ mod tests {
     fn verify_mini_base_helpers_accepted() {
         // the kernel's bpf_base_func_proto family (no-argument scalar
         // returns) — ktime_get_ns (5), get_smp_processor_id (8),
-        // get_numa_node_id (10), ktime_get_boot_ns (125),
+        // get_current_pid_tgid (14), get_current_uid_gid (15),
+        // get_numa_node_id (42), get_current_cgroup_id (80),
+        // jiffies64 (118), ktime_get_boot_ns (125),
         // ktime_get_coarse_ns (160), ktime_get_tai_ns (208) — must be
         // accepted like get_prandom_u32 (7); the kernel accepts them
         // even under unprivileged-equivalent rules (mseed-52555-5091
-        // shape, mseed-65537-4391 socket-filter set)
-        for imm in [5, 7, 8, 10, 125, 160, 208] {
+        // shape, mseed-65537-4391 socket-filter set; ids per
+        // include/uapi/linux/bpf.h, #171). get_cgroup_classid (17)
+        // stays unmodelled (program-type-dependent prototype).
+        for imm in [5, 7, 8, 14, 15, 42, 80, 118, 125, 160, 208] {
             let program = vec![BpfInsn::Call { imm }, BpfInsn::Exit];
             assert!(
                 verify_mini(&program, &[]).is_ok(),

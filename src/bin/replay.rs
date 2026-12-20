@@ -37,7 +37,9 @@ use std::path::{Path, PathBuf};
 use rand_verifier::diff::SideVerdict;
 use rand_verifier::env::{BpfVerifierEnv, MapInfo};
 use rand_verifier::error::Verdict;
-use rand_verifier::fuzz::oracle::{Finding, SurfaceGapKind, classify_env, surface_gap_kind};
+use rand_verifier::fuzz::oracle::{
+    Finding, SurfaceGapKind, classify_env_with_gap, surface_gap_kind,
+};
 use rand_verifier::klog::ReasonCategory;
 use rand_verifier::krun::referenced_map_fds;
 use rand_verifier::prog_type::ProgType;
@@ -211,7 +213,7 @@ fn main() {
             SpecVerdict::Reject(f) => ("REJECT", Some(f.message.clone())),
             SpecVerdict::Inconclusive => ("INCONCLUSIVE", None),
         };
-        let finding = classify_env(
+        let (finding, gap) = classify_env_with_gap(
             &env,
             &row.name,
             &mini_side,
@@ -221,6 +223,9 @@ fn main() {
             args.strict,
         );
         *counts.entry(finding.name()).or_insert(0) += 1;
+        if let Some(kind) = gap {
+            *surface.entry(kind.name().to_string()).or_insert(0) += 1;
+        }
         if finding.is_finding() {
             findings.insert(row.id.clone());
             entry.1 += 1;
@@ -241,6 +246,7 @@ fn main() {
             "spec": spec_label,
             "spec_reason": spec_reason,
             "finding": finding.name(),
+            "surface_gap": gap.map(|kind| kind.name()),
         }));
     }
 
