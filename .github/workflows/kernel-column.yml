@@ -1,0 +1,219 @@
+name: Kernel column (manual QEMU replay)
+
+# Manual/scheduled recording and validation of the real kernel verdict column
+# through the unprivileged QEMU guest (#175).  The workflow never elevates
+# privileges: no host kernel module, mount, package install or root-only
+# operation is used; QEMU runs as the runner user with TCG (or unprivileged
+# KVM access when available) and the guest handles its own initramfs mounts.
+#
+# Required assets and environment (all user-owned):
+#   QEMU_ASSETS (default fuzz-out/qemu-assets; override with the dispatch
+#     input assets_dir or the repository variable KERNEL_COLUMN_ASSETS):
+#       $QEMU_ASSETS/bzImage           bpf-next image built from the pinned
+#                                      commit (with tools/kernel/unpriv.config
+#                                      when use_unpriv is true)
+#       $QEMU_ASSETS/rootfs.cpio.gz    guest rootfs containing /sbin/agent and
+#                                      the /init loop (for example built with
+#                                      tools/qemu-assets.sh --sample-initramfs)
+#     QEMU_KERNEL_IMG / QEMU_ROOTFS may point at alternate asset paths.
+#   Host tools on PATH: qemu-system-x86_64, clang, git, python3, cargo/rustc.
+#   Repository tooling: tools/guest_replay.py (#168), tools/selftest_corpus.py,
+#     tools/validate_kernel_column.py, tools/qemu-share.sh, tools/qemu-boot.sh.
+#   Expected provenance: kernel_commit defaults to tools/kernel-baseline.env
+#     (KERNEL_COMMIT) or tools/selftest-corpus.lock; kernel_version defaults
+#     to tools/kernel-baseline.env (KERNEL_VERSION) when present.  Both can
+#     be overridden by workflow_dispatch inputs.
+#   Optional runner override: repository variable KERNEL_COLUMN_RUNNER
+#     (a runner label, default ubuntu-24.04).  A self-hosted runner must
+#     provide the assets above at the configured path.
+# Without the assets the preflight fails closed with an explicit error and
+# refuses to write a fabricated kernel verdict column, on manual and
+# scheduled runs alike.
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_commit:
+        description: "Expected kernel commit (7-40 hex; default: pinned lock/baseline)"
+        required: false
+        type: string
+      kernel_version:
+        description: "Expected kernel version/release (default: kernel-baseline.env)"
+        required: false
+        type: string
+      assets_dir:
+        description: "QEMU asset directory containing bzImage and rootfs.cpio.gz"
+        required: false
+        default: "fuzz-out/qemu-assets"
+        type: string
+      use_unpriv:
+        description: "Run the guest agent with --caps unpriv (needs unpriv guest kernel)"
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    - cron: '17 4 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-column
+  cancel-in-progress: false
+
+jobs:
+  kernel-column:
+    name: Record and validate QEMU kernel column
+    runs-on: ${{ vars.KERNEL_COLUMN_RUNNER || 'ubuntu-24.04' }}
+    env:
+      CARGO_BUILD_JOBS: "2"
+      INPUT_KERNEL_COMMIT: ${{ inputs.kernel_commit }}
+      INPUT_KERNEL_VERSION: ${{ inputs.kernel_version }}
+      INPUT_ASSETS_DIR: ${{ inputs.assets_dir }}
+      INPUT_USE_UNPRIV: ${{ inputs.use_unpriv }}
+      KERNEL_COLUMN_ASSETS_VAR: ${{ vars.KERNEL_COLUMN_ASSETS }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Preflight (fail closed when QEMU assets are unavailable)
+        run: |
+          set -euo pipefail
+          assets="${INPUT_ASSETS_DIR:-${KERNEL_COLUMN_ASSETS_VAR:-fuzz-out/qemu-assets}}"
+          if [ -z "$assets" ]; then assets="fuzz-out/qemu-assets"; fi
+          kernel_img="${QEMU_KERNEL_IMG:-$assets/bzImage}"
+          rootfs="${QEMU_ROOTFS:-$assets/rootfs.cpio.gz}"
+          qemu_bin="${QEMU_BIN:-qemu-system-x86_64}"
+
+          commit="${INPUT_KERNEL_COMMIT:-}"
+          if [ -z "$commit" ] && [ -f tools/kernel-baseline.env ]; then
+            commit="$(sed -n 's/^KERNEL_COMMIT=//p' tools/kernel-baseline.env)"
+          fi
+          if [ -z "$commit" ] && [ -f tools/selftest-corpus.lock ]; then
+            commit="$(python3 -c 'import json; print(json.load(open("tools/selftest-corpus.lock"))["kernel_commit"])')"
+          fi
+          version="${INPUT_KERNEL_VERSION:-}"
+          if [ -z "$version" ] && [ -f tools/kernel-baseline.env ]; then
+            version="$(sed -n 's/^KERNEL_VERSION=//p' tools/kernel-baseline.env)"
+          fi
+
+          fail=0
+          missing() { echo "::error::$*"; fail=1; }
+          [ -n "$commit" ] || missing "kernel commit provenance unavailable: pass inputs.kernel_commit or provide tools/kernel-baseline.env / tools/selftest-corpus.lock"
+          if [ -n "$commit" ] && ! printf '%s' "$commit" | grep -Eq '^[0-9a-fA-F]{7,40}$'; then
+            missing "invalid kernel commit '$commit' (expected 7-40 hexadecimal characters)"
+          fi
+          [ -f "$kernel_img" ] && [ -r "$kernel_img" ] || missing "guest kernel image missing or unreadable: $kernel_img (set assets_dir or QEMU_KERNEL_IMG; populate with tools/qemu-assets.sh -k <bzImage>)"
+          [ -f "$rootfs" ] && [ -r "$rootfs" ] || missing "guest rootfs missing or unreadable: $rootfs (populate with tools/qemu-assets.sh --sample-initramfs or -r <rootfs.cpio.gz>)"
+          command -v "$qemu_bin" >/dev/null 2>&1 || missing "QEMU binary not found on PATH: $qemu_bin"
+          command -v clang >/dev/null 2>&1 || missing "clang not found on PATH (needed by tools/selftest_corpus.py)"
+          command -v git >/dev/null 2>&1 || missing "git not found on PATH"
+          command -v python3 >/dev/null 2>&1 || missing "python3 not found on PATH"
+          command -v cargo >/dev/null 2>&1 || missing "cargo not found on PATH (needed to build replay)"
+          for tool in tools/guest_replay.py tools/selftest_corpus.py tools/validate_kernel_column.py; do
+            [ -f "$tool" ] || missing "required repository tool missing: $tool"
+          done
+          for script in tools/qemu-share.sh tools/qemu-boot.sh; do
+            [ -x "$script" ] || missing "required executable script missing: $script"
+          done
+          if [ "$fail" -ne 0 ]; then
+            echo "::error title=Kernel-column assets unavailable::Refusing to record or fabricate kernel verdicts. Required assets/env: QEMU_ASSETS with bzImage + rootfs.cpio.gz, qemu-system-x86_64, clang, git, python3, cargo, and tools/guest_replay.py. See tools/SELFTEST_REPLAY.md."
+            exit 1
+          fi
+
+          qemu_share="${QEMU_SHARE:-$assets/share}"
+          {
+            echo "QEMU_ASSETS=$assets"
+            echo "QEMU_SHARE=$qemu_share"
+            echo "QEMU_KERNEL_IMG=$kernel_img"
+            echo "QEMU_ROOTFS=$rootfs"
+            echo "KERNEL_COLUMN_COMMIT=$commit"
+            echo "KERNEL_COLUMN_VERSION=$version"
+          } >> "${GITHUB_ENV:-/dev/null}"
+          echo "kernel-column preflight ok: commit=$commit assets=$assets"
+
+      - name: Extract the pinned selftest corpus
+        run: |
+          set -euo pipefail
+          fetch_commit="$KERNEL_COLUMN_COMMIT"
+          lock_commit=""
+          if [ -f tools/selftest-corpus.lock ]; then
+            lock_commit="$(python3 -c 'import json; print(json.load(open("tools/selftest-corpus.lock"))["kernel_commit"])')"
+          fi
+          # A dispatch input may abbreviate the pinned commit; fetch the full lock SHA.
+          if [ -n "$lock_commit" ]; then
+            case "$lock_commit" in
+              "$fetch_commit"*) fetch_commit="$lock_commit" ;;
+            esac
+          fi
+          if [ "${#fetch_commit}" -ne 40 ]; then
+            echo "::error::kernel commit must be a full 40-hex SHA unless it abbreviates the pinned corpus-lock commit: $fetch_commit"
+            exit 1
+          fi
+          rm -rf /tmp/bpf-next /tmp/selftest-corpus
+          git init -q /tmp/bpf-next
+          (
+            cd /tmp/bpf-next
+            git remote add origin https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf-next.git
+            git fetch -q --depth 1 --filter=blob:none origin "$fetch_commit"
+            git sparse-checkout init --cone
+            git sparse-checkout set tools/include tools/lib tools/testing/selftests/bpf/verifier
+            git checkout -q FETCH_HEAD
+          )
+          extract_args=(--tree /tmp/bpf-next --out /tmp/selftest-corpus)
+          if [ -n "$lock_commit" ] && [ "$fetch_commit" = "$lock_commit" ]; then
+            extract_args+=(--check-lock)
+          fi
+          python3 tools/selftest_corpus.py "${extract_args[@]}"
+
+      - name: Record kernel column through the QEMU guest
+        run: |
+          set -euo pipefail
+          export QEMU_ASSETS QEMU_SHARE QEMU_KERNEL_IMG QEMU_ROOTFS
+          tools/qemu-share.sh --fresh
+          trap 'tools/qemu-boot.sh --stop >/dev/null 2>&1 || true' EXIT
+          tools/qemu-boot.sh
+          args=(
+            --share "$QEMU_SHARE"
+            --manifest /tmp/selftest-corpus/manifest.jsonl
+            --programs /tmp/selftest-corpus/programs
+            --out /tmp/kernel-column.jsonl
+            --kernel-commit "$KERNEL_COLUMN_COMMIT"
+          )
+          if [ -n "${KERNEL_COLUMN_VERSION:-}" ]; then
+            args+=(--kernel-version "$KERNEL_COLUMN_VERSION")
+          fi
+          if [ "${INPUT_USE_UNPRIV:-false}" = "true" ]; then
+            args+=(--use-unpriv --skip-fixups --only-prog-type none)
+          fi
+          timeout 1800 python3 tools/guest_replay.py "${args[@]}"
+
+      - name: Validate kernel-column provenance
+        run: |
+          set -euo pipefail
+          args=(/tmp/kernel-column.jsonl --expected-kernel-commit "$KERNEL_COLUMN_COMMIT")
+          if [ -n "${KERNEL_COLUMN_VERSION:-}" ]; then
+            args+=(--expected-kernel-version "$KERNEL_COLUMN_VERSION")
+          fi
+          python3 tools/validate_kernel_column.py "${args[@]}"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build the replay tool
+        run: cargo build --release --bin replay
+
+      - name: Replay the validated kernel column and report provenance
+        run: |
+          set -euo pipefail
+          ./target/release/replay \
+            --manifest /tmp/selftest-corpus/manifest.jsonl \
+            --programs /tmp/selftest-corpus/programs \
+            --kernel-column /tmp/kernel-column.jsonl \
+            --json /tmp/replay-report.json
+
+      - name: Upload the kernel column and replay report
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-column
+          path: |
+            /tmp/kernel-column.jsonl
+            /tmp/replay-report.json
+          if-no-files-found: error
