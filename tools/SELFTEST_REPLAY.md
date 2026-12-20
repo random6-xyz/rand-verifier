@@ -268,3 +268,105 @@ Remaining priorities, largest and most reusable first:
    `ldimm64` pseudo classes.
 
 Surface gaps are counted separately and never gate the replay.
+
+## Kernel-column provenance contract (#175)
+
+A recorded kernel column is a JSONL artifact consumed by
+`replay --kernel-column`. Rows come from `tools/guest_replay.py` (#168)
+and carry kernel provenance; the validator (`tools/validate_kernel_column.py`,
+Python standard library only) gates the artifact before `replay` reads it:
+
+```sh
+python3 tools/validate_kernel_column.py /tmp/kernel-column.jsonl \
+    --expected-kernel-commit <pinned-commit> \
+    --expected-kernel-version <kernel-version>
+```
+
+Schema and validation rules:
+
+- UTF-8 JSONL, one JSON object per non-empty line; malformed JSON (including
+  duplicate keys or non-standard `NaN`/`Infinity` constants), non-object
+  rows, and invalid UTF-8 are rejected with `file:line` errors.
+- `id`: required unique non-empty string (duplicate ids are rejected).
+- `verdict`: required, exactly `ACCEPT` or `REJECT` (infrastructure failures
+  and skipped results are not verdicts and must never be written as rows).
+- `message`: optional (or `null`) string; `insn_idx`: optional non-negative
+  integer. Extra producer fields such as `errno`, `prog_type`, `caps` and
+  `use_unpriv` are allowed.
+- Provenance is required on **every** row: `kernel_commit` (7-40
+  hexadecimal characters from the pinned kernel SHA), `kernel_version`
+  (non-empty, from `/proc/version` or an explicit version pin) and
+  `kernel_release` (non-empty, `uname -r`). Missing, empty, wrongly typed
+  or malformed provenance is rejected, and rows whose provenance differs
+  from the rest of the column are rejected (a column is one kernel's
+  verdicts).
+- `--expected-kernel-commit` pins the commit (an abbreviated prefix and
+  the full SHA match); `--expected-kernel-version` matches the recorded
+  `kernel_version`, the release token extracted from a full
+  `Linux version <release> ...` string, or `kernel_release`.
+- Exit status is 0 for a valid column, 1 for validation errors (all errors
+  are reported with `file:line` to stderr), and 2 for CLI or I/O errors.
+
+`replay --kernel-column` applies the same contract when it reads the
+column: missing/malformed provenance, invalid verdicts, duplicate ids and
+mixed-provenance columns exit 2 instead of panicking or falling back to
+the selftest expectation. It prints the recorded provenance in the text
+summary and emits it in the `--json` report as:
+
+```json
+"kernel_provenance": {
+  "kernel_commit": "6eb627effe3d01088c29ad34b9d9434141efd8a3",
+  "kernel_version": "Linux version 7.4.0-rc7 ...",
+  "kernel_release": "7.4.0-rc7"
+}
+```
+
+(`kernel_provenance` is `null` when replay runs in expectation mode without
+`--kernel-column`.) A provenance-less or mismatched column is never accepted
+silently, so a recorded report always identifies the kernel that produced it.
+
+## Manual/scheduled QEMU replay workflow (#175)
+
+`.github/workflows/kernel-column.yml` records a real kernel column when
+QEMU assets are available. It is `workflow_dispatch`-triggered with a weekly
+`schedule` (Mondays 04:17 UTC) and never invokes `sudo` or any privileged
+host command: QEMU runs as the runner user (TCG, or unprivileged KVM access
+when the runner has it) and the guest handles its own initramfs mounts.
+
+Required assets and environment (all user-owned):
+
+- `QEMU_ASSETS` (default `fuzz-out/qemu-assets`; override with the dispatch
+  input `assets_dir` or the repository variable `KERNEL_COLUMN_ASSETS`):
+  - `bzImage` — bpf-next guest kernel built from the pinned commit; use
+    `tools/kernel/unpriv.config` when dispatching with `use_unpriv: true`.
+  - `rootfs.cpio.gz` — guest rootfs containing `/sbin/agent` and the `/init`
+    9p loop, for example built with `tools/qemu-assets.sh --sample-initramfs`.
+  `QEMU_KERNEL_IMG` / `QEMU_ROOTFS` may override those paths.
+- Host tools on `PATH`: `qemu-system-x86_64`, `clang` (for
+  `tools/selftest_corpus.py`), `git`, `python3`, and `cargo`/Rust (to build
+  `replay`).
+- Repository files: `tools/guest_replay.py` (#168), `tools/selftest_corpus.py`,
+  `tools/validate_kernel_column.py`, `tools/qemu-share.sh`, `tools/qemu-boot.sh`.
+- Provenance inputs: dispatch inputs `kernel_commit` / `kernel_version`, or
+  defaults from `tools/kernel-baseline.env` (`KERNEL_COMMIT`, `KERNEL_VERSION`)
+  and `tools/selftest-corpus.lock`. An abbreviated commit that prefixes the
+  lock commit fetches the full pinned SHA; any other override must be a full
+  40-hex SHA.
+- Optional repository variable `KERNEL_COLUMN_RUNNER` selects the runner
+  label (default `ubuntu-24.04`); a self-hosted runner must provide the
+  assets above at the configured path.
+- Dispatch `use_unpriv: true` adds `--use-unpriv --skip-fixups
+  --only-prog-type none` for an unprivileged guest kernel.
+
+The preflight step checks every asset/tool and fails closed with an explicit
+`::error::` when anything is missing, on manual and scheduled runs alike.
+It does **not** fabricate verdicts, fall back to selftest expectations, or
+write a partial column. The remaining
+steps extract the pinned selftest corpus, boot the guest over
+`tools/qemu-share.sh --fresh` / `tools/qemu-boot.sh`, record the column with
+`tools/guest_replay.py --kernel-commit ...`, stop the guest, validate the
+JSONL with the expected provenance pin, build and run `replay
+--kernel-column`, and upload `/tmp/kernel-column.jsonl` together with
+`/tmp/replay-report.json` (which includes `kernel_provenance`). The workflow
+does not commit or push artifacts; review and commit a validated column with
+its report only when the provenance matches the intended pinned image.

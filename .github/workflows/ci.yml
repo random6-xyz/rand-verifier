@@ -47,6 +47,14 @@ jobs:
       - name: Unit-test the extractor
         run: python3 -m unittest discover -s tools/tests -v
 
+      - name: Compile and unit-test the kernel-column validator
+        # tools/validate_kernel_column.py gates recorded kernel columns
+        # before replay consumes them (#175).
+        run: |
+          python3 -m py_compile tools/validate_kernel_column.py
+          python3 -m unittest discover -s tools/tests \
+            -p 'test_validate_kernel_column.py' -v
+
       - name: Sparse-checkout the pinned bpf-next selftests
         # tools/selftest-corpus.lock pins the commit and the expected
         # program count/catalog hash (#138).  The extractor only needs

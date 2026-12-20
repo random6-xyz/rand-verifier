@@ -65,6 +65,32 @@ struct KernelColumnRow {
     verdict: String,
     #[serde(default)]
     message: Option<String>,
+    kernel_commit: String,
+    kernel_version: String,
+    kernel_release: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct KernelProvenance {
+    commit: String,
+    version: String,
+    release: String,
+}
+
+impl KernelProvenance {
+    fn as_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "kernel_commit": self.commit,
+            "kernel_version": self.version,
+            "kernel_release": self.release,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct KernelColumn {
+    rows: HashMap<String, (String, Option<String>)>,
+    provenance: KernelProvenance,
 }
 
 struct Args {
@@ -178,7 +204,7 @@ fn main() {
         };
 
         let (kernel_side, kernel_reason) = match &column {
-            Some(column) => match column.get(&row.id) {
+            Some(column) => match column.rows.get(&row.id) {
                 Some((verdict, message)) => {
                     (verdict_of(verdict, message.as_deref()), message.clone())
                 }
@@ -251,11 +277,18 @@ fn main() {
     }
 
     print_summary(&agreement, &counts, &per_file, &surface, args.quiet);
+    if let Some(column) = &column {
+        println!(
+            "\nkernel column provenance: commit={} release={} version={}",
+            column.provenance.commit, column.provenance.release, column.provenance.version
+        );
+    }
 
     if let Some(path) = &args.json_out {
         let report = serde_json::json!({
             "generated_by": "replay",
             "kernel_source": if column.is_some() { "column" } else { "expected" },
+            "kernel_provenance": column.as_ref().map(|c| c.provenance.as_json()),
             "strict": args.strict,
             "cases": cases,
             "summary": {
@@ -344,18 +377,114 @@ fn read_manifest(path: &Path) -> Vec<Row> {
         .collect()
 }
 
-fn read_kernel_column(path: &Path) -> HashMap<String, (String, Option<String>)> {
+fn read_kernel_column(path: &Path) -> KernelColumn {
     let text = fs::read_to_string(path).unwrap_or_else(|e| {
         eprintln!("cannot read kernel column {}: {e}", path.display());
         std::process::exit(2)
     });
-    let mut out = HashMap::new();
-    for line in text.lines().filter(|l| !l.trim().is_empty()) {
-        let row: KernelColumnRow =
-            serde_json::from_str(line).unwrap_or_else(|e| panic!("kernel column row: {e}"));
-        out.insert(row.id, (row.verdict, row.message));
+    parse_kernel_column(path, &text).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2)
+    })
+}
+
+fn parse_kernel_column(path: &Path, text: &str) -> Result<KernelColumn, String> {
+    let mut rows = HashMap::new();
+    let mut provenance: Option<KernelProvenance> = None;
+    for (index, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let lineno = index + 1;
+        let row: KernelColumnRow = serde_json::from_str(line).map_err(|e| {
+            format!(
+                "{}:{lineno}: invalid kernel column row: {e}",
+                path.display()
+            )
+        })?;
+        if row.id.trim().is_empty() || has_control(&row.id) {
+            return Err(format!(
+                "{}:{lineno}: kernel column row needs a non-empty id",
+                path.display()
+            ));
+        }
+        if row.verdict != "ACCEPT" && row.verdict != "REJECT" {
+            return Err(format!(
+                "{}:{lineno}: invalid kernel verdict {:?} (expected ACCEPT or REJECT)",
+                path.display(),
+                row.verdict
+            ));
+        }
+        let row_prov = KernelProvenance {
+            commit: row.kernel_commit.trim().to_string(),
+            version: row.kernel_version.trim().to_string(),
+            release: row.kernel_release.trim().to_string(),
+        };
+        if row_prov.commit.is_empty() || row_prov.version.is_empty() || row_prov.release.is_empty()
+        {
+            return Err(format!(
+                "{}:{lineno}: kernel column row is missing kernel provenance",
+                path.display()
+            ));
+        }
+        if !valid_commit(&row_prov.commit) {
+            return Err(format!(
+                "{}:{lineno}: malformed kernel_commit {:?} (expected 7-40 hexadecimal characters)",
+                path.display(),
+                row_prov.commit
+            ));
+        }
+        if has_control(&row_prov.version) || has_control(&row_prov.release) {
+            return Err(format!(
+                "{}:{lineno}: kernel provenance contains control characters",
+                path.display()
+            ));
+        }
+        match &provenance {
+            None => provenance = Some(row_prov),
+            Some(existing) if !provenance_matches(existing, &row_prov) => {
+                return Err(format!(
+                    "{}:{lineno}: kernel provenance mismatch (commit {:?}, release {:?}, version {:?})",
+                    path.display(),
+                    row_prov.commit,
+                    row_prov.release,
+                    row_prov.version
+                ));
+            }
+            Some(_) => {}
+        }
+        if rows
+            .insert(row.id.clone(), (row.verdict, row.message))
+            .is_some()
+        {
+            return Err(format!(
+                "{}:{lineno}: duplicate kernel column id {:?}",
+                path.display(),
+                row.id
+            ));
+        }
     }
-    out
+    let provenance =
+        provenance.ok_or_else(|| format!("{}: kernel column contains no rows", path.display()))?;
+    Ok(KernelColumn { rows, provenance })
+}
+
+fn valid_commit(commit: &str) -> bool {
+    (7..=40).contains(&commit.len()) && commit.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn provenance_matches(a: &KernelProvenance, b: &KernelProvenance) -> bool {
+    let commit_a = a.commit.to_ascii_lowercase();
+    let commit_b = b.commit.to_ascii_lowercase();
+    let commits_match = commit_a == commit_b
+        || (commit_a.len() >= 7
+            && commit_b.len() >= 7
+            && (commit_a.starts_with(&commit_b) || commit_b.starts_with(&commit_a)));
+    commits_match && a.version == b.version && a.release == b.release
+}
+
+fn has_control(value: &str) -> bool {
+    value.chars().any(|c| c < ' ' || c == '\u{7f}')
 }
 
 fn read_baseline(path: &Path) -> BTreeSet<String> {
@@ -522,5 +651,99 @@ mod tests {
                 category: ReasonCategory::Other
             }
         ));
+    }
+
+    const COLUMN_COMMIT: &str = "a30c772627b2ef4bc715332b1b04938a914556cd";
+    const COLUMN_VERSION: &str = "Linux version 7.2.0-rc6 (gcc 14.2.0) #1 SMP";
+    const COLUMN_RELEASE: &str = "7.2.0-rc6";
+
+    fn column_row(id: &str, verdict: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "verdict": verdict,
+            "message": null,
+            "kernel_commit": COLUMN_COMMIT,
+            "kernel_version": COLUMN_VERSION,
+            "kernel_release": COLUMN_RELEASE,
+        })
+    }
+
+    fn parse_column(rows: &[serde_json::Value]) -> Result<KernelColumn, String> {
+        let text = rows
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        parse_kernel_column(Path::new("column.jsonl"), &text)
+    }
+
+    #[test]
+    fn kernel_column_parses_provenance_and_ignores_extra_fields() {
+        let mut row = column_row("basic__000", "ACCEPT");
+        row["errno"] = serde_json::json!(13);
+        row["insn_idx"] = serde_json::json!(3);
+        let column = parse_column(&[row, column_row("basic__001", "REJECT")]).unwrap();
+        assert_eq!(column.rows.len(), 2);
+        assert_eq!(column.rows["basic__000"].0, "ACCEPT");
+        assert_eq!(
+            column.provenance.as_json(),
+            serde_json::json!({
+                "kernel_commit": COLUMN_COMMIT,
+                "kernel_version": COLUMN_VERSION,
+                "kernel_release": COLUMN_RELEASE,
+            })
+        );
+    }
+
+    #[test]
+    fn kernel_column_rejects_missing_or_empty_provenance() {
+        let mut missing = column_row("basic__000", "ACCEPT");
+        missing.as_object_mut().unwrap().remove("kernel_commit");
+        let err = parse_column(&[missing]).unwrap_err();
+        assert!(err.contains("invalid kernel column row"), "{err}");
+
+        let mut empty = column_row("basic__000", "ACCEPT");
+        empty["kernel_version"] = serde_json::json!("  ");
+        let err = parse_column(&[empty]).unwrap_err();
+        assert!(err.contains("missing kernel provenance"), "{err}");
+    }
+
+    #[test]
+    fn kernel_column_rejects_malformed_provenance_verdict_and_ids() {
+        let mut bad_commit = column_row("basic__000", "ACCEPT");
+        bad_commit["kernel_commit"] = serde_json::json!("not-a-sha");
+        let err = parse_column(&[bad_commit]).unwrap_err();
+        assert!(err.contains("malformed kernel_commit"), "{err}");
+
+        let err = parse_column(&[column_row("basic__000", "MAYBE")]).unwrap_err();
+        assert!(err.contains("invalid kernel verdict"), "{err}");
+
+        let err = parse_column(&[
+            column_row("basic__000", "ACCEPT"),
+            column_row("basic__000", "REJECT"),
+        ])
+        .unwrap_err();
+        assert!(err.contains("duplicate kernel column id"), "{err}");
+    }
+
+    #[test]
+    fn kernel_column_rejects_inconsistent_or_empty_columns() {
+        let err = parse_column(&[]).unwrap_err();
+        assert!(err.contains("contains no rows"), "{err}");
+
+        let mut other_kernel = column_row("basic__001", "REJECT");
+        other_kernel["kernel_commit"] = serde_json::json!("deadbeef");
+        other_kernel["kernel_version"] = serde_json::json!("Linux version 7.3.0-rc1");
+        other_kernel["kernel_release"] = serde_json::json!("7.3.0-rc1");
+        let err = parse_column(&[column_row("basic__000", "ACCEPT"), other_kernel]).unwrap_err();
+        assert!(err.contains("kernel provenance mismatch"), "{err}");
+    }
+
+    #[test]
+    fn kernel_column_accepts_abbreviated_commit_prefix_across_rows() {
+        let mut short = column_row("basic__001", "REJECT");
+        short["kernel_commit"] = serde_json::json!("a30c772627b2");
+        let column = parse_column(&[column_row("basic__000", "ACCEPT"), short]).unwrap();
+        assert_eq!(column.rows.len(), 2);
     }
 }
