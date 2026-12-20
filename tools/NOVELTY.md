@@ -19,8 +19,8 @@ the same shapes. This module adds a novelty signal to the mutation loop.
 - **Promotion**: a program whose feature is new is written to
   `--novel-corpus <dir>` (default `fuzz-out/corpus`, capped at 512 files);
   the next campaign loads that directory as extra seeds.
-- `--novelty` enables the weighted selection; it is **opt-in** until the
-  A/B shows a win (`--no-novelty` is therefore the default).
+- `--novelty` enables the weighted selection; it is **on by default** after
+  the 20k A/B below (`--no-novelty` opts out).
 
 `summary.json` reports:
 
@@ -55,13 +55,13 @@ Historical measurement, bpf-next `a30c772627b2`, mutation mode, 2 000 programs
 - Findings are too rare at 2 000 programs (0 in both arms) to compare the
   finding-level duplicate ratio, which is the metric the issue targets.
 
-## Acceptance status
+## Acceptance status (2k pilot, historical)
 
-The issue's acceptance (duplicate ratio <= 2x, novel yield >= 3x) is **not
-met** by this pilot. The scheduler, promotion and A/B harness are in place
-so the experiment can be run at campaign scale (20k+ programs, multiple
-seeds) before the default flips. Until then `--novelty` stays opt-in and
-#140 stays open.
+The issue's acceptance (duplicate ratio <= 2x, novel yield >= 3x) was **not
+met** by this pilot. The scheduler, promotion and A/B harness were in place
+so the experiment could be run at campaign scale (20k+ programs, multiple
+seeds). At pilot time `--novelty` stayed opt-in and #140 stayed open; the
+20k result below later flipped the default.
 
 Next measurements worth trying:
 

@@ -69,7 +69,7 @@ struct Args {
     save_corpus: Option<PathBuf>,
     /// Kernel column via the qemu guest agent (9p share dir).
     qemu_dir: Option<PathBuf>,
-    /// Novelty-weighted seed selection (#140), opt-in.
+    /// Novelty-weighted seed selection (#140), enabled by default.
     novelty: bool,
     /// Directory for promoted novel programs (also loaded as seeds).
     novelty_corpus: PathBuf,
@@ -100,7 +100,6 @@ fn parse_args() -> Args {
         corpus_dirs: Vec::new(),
         save_corpus: None,
         qemu_dir: None,
-        // opt-in until the A/B shows a win (tools/NOVELTY.md)
         // #140: the 20k x 3-seed A/B shows +45% unique features and
         // a 1.45x lower duplicate ratio, so novelty scheduling is the
         // default (--no-novelty opts out)

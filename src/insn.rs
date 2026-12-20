@@ -69,9 +69,9 @@ pub(crate) mod opcode {
     pub const MOV32_IMM: u8 = 0xb4; // BPF_ALU | BPF_MOV | BPF_K
     pub const MOV32_REG: u8 = 0xbc; // BPF_ALU | BPF_MOV | BPF_X
 
-    // loads/stores — 8-byte (DW) accesses with the frame pointer as
-    // the base register (#100 adds the partial widths); the decode
-    // matches the MEM class generically, these stay for the tests
+    // stack loads/stores — DW aliases for the common frame-pointer
+    // forms; the decoder handles every MEM/MEMSX width and base register
+    // generically (#100), these stay for the tests
     #[allow(dead_code)]
     pub const LD_STACK: u8 = 0x79; // BPF_LDX | BPF_MEM | BPF_DW, src_reg = R10
     #[allow(dead_code)]
@@ -849,31 +849,22 @@ fn is_supported_alu(op: u8) -> bool {
 /// Reason for rejecting a valid kernel opcode that this verifier does
 /// not implement yet. `None` means the opcode is not in the kernel's
 /// instruction table at all (`unknown opcode`).
+///
+/// LD/ST/LDX/STX memory forms of every width, LD_ABS/LD_IND, MOV32,
+/// JMP32 compares, JSET, ALU64 HMUL and STX|ATOMIC W/DW are decoded
+/// before this fallback, so only the remaining kernel opcodes listed
+/// here are reported as unsupported.
 fn unsupported_reason(op: u8) -> Option<&'static str> {
-    match op & 0x07 {
-        // BPF_LD: the legacy absolute/indirect loads (0x00-0x0f);
-        // ldimm64 (0x18) is decoded by parse_ldimm64 (#89)
-        0x00 => Some("BPF_LD legacy absolute/indirect loads are not implemented"),
-        // BPF_ST: store-immediate
-        0x02 => Some("BPF_ST (store-immediate) is not implemented"),
-        // BPF_JMP32: 32-bit compares
-        0x06 => Some("BPF_JMP32 (32-bit compares) is not implemented"),
-        // BPF_LDX / BPF_STX: only the DW MEM stack forms are implemented
-        // (0x79 / 0x7b are matched before this helper is consulted)
-        0x01 => Some("only 8-byte loads from the stack frame are implemented"),
-        0x03 => Some("only 8-byte stores to the stack frame are implemented"),
-        // BPF_ALU / BPF_ALU64
-        0x04 | 0x07 => match op & 0xf0 {
-            0xd0 => Some("BPF_END is not implemented"),
-            0xb0 => Some("32-bit MOV (BPF_ALU | BPF_MOV) is not implemented"),
-            _ => None,
-        },
-        // BPF_JMP
-        0x05 => match op {
-            0x45 | 0x4d => Some("BPF_JSET is not implemented"),
-            0x0d => Some("indirect jumps (BPF_JA|BPF_X) are not implemented"),
-            _ => None,
-        },
+    match op {
+        // BPF_STX | BPF_ATOMIC with H/B width (#133 decodes W/DW only)
+        0xcb | 0xd3 => Some("BPF_ATOMIC B/H forms are not implemented"),
+        // BPF_JMP32 unconditional jump and JSET (#136 decodes compares)
+        0x06 => Some("BPF_JMP32 JA is not implemented"),
+        0x46 | 0x4e => Some("BPF_JMP32 JSET is not implemented"),
+        // BPF_ALU/BPF_ALU64 | BPF_END: ALU TO_LE/TO_BE and ALU64 TO_LE
+        0xd4 | 0xdc | 0xd7 => Some("BPF_END is not implemented"),
+        // BPF_JMP | BPF_JA with the BPF_X source bit
+        0x0d => Some("indirect jumps (BPF_JA|BPF_X) are not implemented"),
         _ => None,
     }
 }
@@ -912,9 +903,9 @@ pub fn parse_insn(bytes: &[u8]) -> Result<BpfInsn, DecodeError> {
     match op {
         // ALU / ALU64 / MOV — field rules mirror check_alu_fields:
         // BPF_X requires imm == 0, BPF_K requires src_reg == 0, and
-        // off must be 0 for every supported op (the kernel allows off
-        // hints only for MOV/32-bit subreg movs and DIV/MOD, none of
-        // which are implemented here)
+        // off is reserved except for the ALU64 MUL HMUL selector; the
+        // kernel's other off hints (MOV subreg widths/casts, DIV/MOD
+        // signedness) are not modelled here
         _ if is_supported_alu(op) => {
             let is_x = op & 0x08 != 0; // the kernel's BPF_SRC bit
             // ALU64 MUL carries the HMUL selector in `off` (kernel
@@ -1155,7 +1146,8 @@ pub fn parse_insn(bytes: &[u8]) -> Result<BpfInsn, DecodeError> {
         }
         // BPF_CALL: dst_reg must be R0 and off must be 0. src_reg 0 is a
         // helper call (imm = helper id, kernel convention); 1 and 2 are
-        // BPF_PSEUDO_CALL / BPF_PSEUDO_KFUNC_CALL, not implemented.
+        // BPF_PSEUDO_CALL / BPF_PSEUDO_KFUNC_CALL, decoded as subprogram
+        // and kfunc calls (#100/#101).
         opcode::CALL => {
             if dst != 0 || offset != 0 {
                 return Err(DecodeError::ReservedFields {
@@ -1184,7 +1176,6 @@ pub fn parse_insn(bytes: &[u8]) -> Result<BpfInsn, DecodeError> {
         // full two-slot decode happens in `parse_ldimm64` (driven by the
         // program loader, which owns the chunk stream).
         opcode::LD_IMM64 => Err(DecodeError::LdImm64Truncated),
-        // BPF_LDX|BPF_MEM|BPF_DW — 8-byte load from [base + off]
         // BPF_LDX|BPF_MEM (0x60) / BPF_LDX|BPF_MEMSX (0x80) — loads of
         // every width (#100); BPF_STX|BPF_MEM stores a register,
         // BPF_ST|BPF_MEM stores an immediate. The low 3 bits carry the
@@ -2168,17 +2159,22 @@ mod tests {
 
     #[test]
     fn parse_insn_unsupported_opcodes() {
-        // every unimplemented kernel opcode class gets a structured
-        // Unsupported error with a reason
+        // every genuine remaining unimplemented kernel opcode gets a
+        // structured Unsupported error with a specific reason
         let unsupported = [
-            // BPF_ST|BPF_XADD (store-immediate atomic, unmapped)
-            (0xc2, "BPF_ST"),
-            // BPF_JMP32|BPF_JA (no compare, no semantics)
-            (0x06, "BPF_JMP32"),
-            // BPF_ALU64|BPF_END
+            // BPF_STX|BPF_ATOMIC with H/B width (#133 decodes W/DW)
+            (0xcb, "BPF_ATOMIC"),
+            (0xd3, "BPF_ATOMIC"),
+            // BPF_JMP32|BPF_JA and JSET (#136 decodes the compares)
+            (0x06, "BPF_JMP32 JA"),
+            (0x46, "BPF_JMP32 JSET"),
+            (0x4e, "BPF_JMP32 JSET"),
+            // BPF_END: ALU TO_LE/TO_BE and ALU64 TO_LE
+            (0xd4, "BPF_END"),
+            (0xdc, "BPF_END"),
             (0xd7, "BPF_END"),
-            // BPF_LD|BPF_IMM (the 32-bit immediate load)
-            (0x60, "BPF_LD"),
+            // BPF_JMP|BPF_JA|BPF_X
+            (0x0d, "BPF_JA|BPF_X"),
         ];
         for (op, needle) in unsupported {
             let err = parse_insn(&insn_bytes(op, 0, 0, 0, 0)).unwrap_err();
@@ -2197,6 +2193,106 @@ mod tests {
                 needle
             );
         }
+    }
+
+    #[test]
+    fn parse_insn_formerly_stale_surfaces_are_decoded() {
+        // Surfaces that used to be reported as "not implemented" must
+        // keep decoding: every memory width, MOV32, JMP32 compares, JSET,
+        // LD_ABS/LD_IND, STX|ATOMIC W/DW and ALU64 MUL (HMUL selector).
+        let decoded = [
+            0x61, 0x69, 0x71, 0x79, // LDX|MEM W/H/B/DW
+            0x81, 0x89, 0x91, // LDX|MEMSX B/H/W
+            0x62, 0x6a, 0x72, 0x7a, // ST|MEM B/H/W/DW
+            0x63, 0x6b, 0x73, 0x7b, // STX|MEM B/H/W/DW
+            0xb4, 0xbc, // MOV32 IMM/REG
+            0x16, 0x1e, // JMP32 JEQ IMM/REG
+            0x45, 0x4d, // JSET IMM/REG
+            0x20, 0x28, 0x30, // LD ABS W/H/B
+            0x40, 0x48, 0x50, // LD IND W/H/B
+            0xc3, 0xdb, // STX|ATOMIC W/DW
+            0x27, 0x2f, // ALU64 MUL (HMUL is selected by off)
+        ];
+        for op in decoded {
+            let parsed = parse_insn(&insn_bytes(op, 0, 0, 0, 0));
+            assert!(
+                parsed.is_ok(),
+                "op {:#04x} should decode, got {:?}",
+                op,
+                parsed
+            );
+        }
+    }
+
+    #[test]
+    fn parse_insn_non_kernel_memory_forms_are_unknown() {
+        // BPF_ST with a non-MEM mode (0xc2) and BPF_LD with a non-ABS/IND
+        // mode (0x60) are not in the kernel instruction table; they stay
+        // unknown opcodes rather than claiming implemented surfaces are
+        // "not implemented".
+        for op in [0x60, 0xc2] {
+            let err = parse_insn(&insn_bytes(op, 0, 0, 0, 0)).unwrap_err();
+            assert_eq!(err, DecodeError::UnknownOpcode { op });
+        }
+    }
+
+    #[test]
+    fn unsupported_reason_matches_decoder_surface() {
+        // Documentation consistency: no opcode that decodes successfully
+        // may keep an unsupported reason, and every Unsupported error must
+        // come from `unsupported_reason`.
+        for op in 0u8..=255 {
+            let parsed = parse_insn(&insn_bytes(op, 0, 0, 0, 0));
+            let reason = unsupported_reason(op);
+            match parsed {
+                Ok(_) => assert!(
+                    reason.is_none(),
+                    "op {op:#04x} decodes but has unsupported reason {reason:?}"
+                ),
+                Err(DecodeError::Unsupported { reason: got, .. }) => {
+                    assert_eq!(reason, Some(got), "op {op:#04x} reason mismatch")
+                }
+                Err(_) => assert!(
+                    reason.is_none(),
+                    "op {op:#04x} has unsupported reason {reason:?} but parsed as another error"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn documented_program_opcode_map_matches_decoder() {
+        // The opcode map in tests/programs/README.md must only document
+        // opcodes the decoder accepts.
+        let doc = include_str!("../tests/programs/README.md");
+        let mut documented = 0usize;
+        for line in doc.lines() {
+            let Some(rest) = line.strip_prefix('|') else {
+                continue;
+            };
+            let first = rest.split('|').next().unwrap().trim();
+            for token in first.split('/') {
+                let token = token.trim().trim_matches('`');
+                let Some(hex) = token.strip_prefix("0x") else {
+                    continue;
+                };
+                if hex.len() != 2 {
+                    continue;
+                }
+                let op = u8::from_str_radix(hex, 16)
+                    .unwrap_or_else(|_| panic!("invalid documented opcode {token}"));
+                let parsed = parse_insn(&insn_bytes(op, 0, 0, 0, 0));
+                assert!(
+                    parsed.is_ok(),
+                    "tests/programs/README.md documents op {op:#04x} but decoder returned {parsed:?}"
+                );
+                documented += 1;
+            }
+        }
+        assert!(
+            documented >= 30,
+            "expected the opcode map to document at least 30 opcodes, checked {documented}"
+        );
     }
 
     /// #132: MUL decodes with the HMUL selector in `off`; ALU32 MUL and
