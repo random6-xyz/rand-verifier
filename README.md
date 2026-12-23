@@ -2,12 +2,13 @@
 
 `rand-verifier` is a Rust framework for differential testing and independent safety analysis of the Linux eBPF verifier.
 
-The project combines four verdict axes:
+The project combines five verdict axes:
 
 1. **mini** — a path-sensitive abstract interpreter that models scalar ranges, tnum, pointers, stack bytes, calls, references, dynptrs, and kfunc contracts;
 2. **concrete** — a bounded interpreter used as a witness axis. A concrete failure is a real unsafe witness; a clean run means only that no witness was found within the explored seeds and budgets;
 3. **Linux** — the real verifier through the raw `bpf()` syscall, either on the host or through a bpf-next QEMU guest;
-4. **spec** — an independent safety specification with its own value, state, helper, and convergence models.
+4. **spec** — an independent safety specification with its own value, state, helper, and convergence models;
+5. **runtime** — a sanitizing execution oracle with byte-granular definedness, explicit pointer provenance, attacker-controlled inputs, and input search that reports verifier↔execution GAPs (a kernel-ACCEPT program whose actual execution violates memory-safety/definedness invariants).
 
 SMT tooling separately checks the abstract tnum/range operators and synthesizes concrete precision witnesses. The fuzzer, reducer, triage logic, drift monitor, and QEMU backend share the same verdict artifacts.
 
@@ -69,6 +70,12 @@ The local validation run for this snapshot passed **666 tests** in total (652 li
 | Check the pinned kernel baseline | `tools/check-kernel-baseline.sh [--remote]` |
 | Verify abstract operators | `cargo run --bin smt_verify -- [--catalog <path>]` |
 | Synthesize precision witnesses | `cargo run --bin witness_synth -- [--out-dir <dir>]` |
+| Find verifier↔execution GAPs in one program | `cargo run --bin gap_find -- <file> [--kernel host\|none] [--assume-accept] [--strict]` |
+| Run a generated GAP campaign | `cargo run --bin gap_campaign -- --seed N --iters M --out-dir <dir>` |
+| Summarize GAP artifacts | `tools/gap-report.sh <campaign-out-dir>` |
+| Run GAP campaign over a corpus | `tools/gap-campaign.sh --corpus tests/programs/accept --out <dir>` |
+| Run GAP campaign over the selftest corpus | `tools/gap-campaign.sh --selftest <selftest-corpus> --out <dir>` |
+| Gate the runtime GAP baseline | `tools/check-gap-baseline.sh [work-dir]` |
 
 Build all binaries with:
 
@@ -139,3 +146,56 @@ The detailed project plan, operational notes, and the upstream contribution work
 ## License
 
 Apache-2.0 — see [`LICENSE`](LICENSE).
+
+
+## Verifier↔execution GAP finder
+
+The runtime axis (`src/runtime/`) checks the invariants the verifier promises:
+
+- **I1 memory bounds/provenance** — every load/store stays inside a live region:
+  stack frame, map value, context, packet `data..data_end`, ringbuf reservation,
+  dynptr slice;
+- **I2 definedness** — no read of an uninitialized register or stack byte;
+- **I3 type separation** — pointers never leak into scalars/map memory and
+  scalars are never dereferenced;
+- **I4 helper contract** — helper argument types, dynptr state, ringbuf
+  reservation lifetime, null-pointer handling.
+
+A violation is classified into `G1` OOB write, `G2` OOB read, `G3`
+type confusion/pointer leak, `G4` helper contract, `G5` uninitialized read,
+`G6` verifier-assumption (annotation), or `G7` range/truncation precision, and
+annotated with a root cause (`alu32-truncation`, `helper-contract`,
+`uninitialized-value`, ...). The runtime executor never approximates (no zero
+substitution for uninitialized bytes, no scalar substitution for pointers).
+
+`gap_find` runs one program through the sanitizing executor with boundary
+enumeration over the actually observed input channels (context fields, map
+payload lanes, helper scalar results, lookup decisions, packet bytes and
+lengths) followed by coverage-guided mutation over the input vector. Combined
+with the kernel verifier column, a violation on a kernel-ACCEPT program is a
+`verifier-runtime-gap` finding; with `--kernel none` (or an unprivileged host)
+it is a `model-only-violation` candidate, and `--assume-accept` provides a mock
+accepting verifier for end-to-end pipeline validation. `--strict`/`--privileged`
+select the verifier rule set (unprivileged vs `allow_ptr_leaks` /
+`allow_uninit_stack`) so the runtime model matches the kernel column.
+
+Findings carry a confirmation tier: `model-only` (the sanitizing executor
+observed the violation; the CPU/kernel was not observed), `kernel-splat`
+(KASAN/instrumented guest evidence) or `upstream-known` (matching kernel
+fix/CVE). `gap_find --reduce N` shrinks a violating program with the existing
+ddmin + branch-offset-fixup machinery while preserving the violation class.
+
+```sh
+# one program (real host kernel column; --strict drops caps first)
+gap_find prog.bin
+# model-only, unprivileged rules, mock accepting verifier
+gap_find prog.bin --kernel none --assume-accept --privileged --no-fuzz
+# write artifacts (prog.bin, prog.dump, report.json, input.json, ...)
+gap_find prog.bin --assume-accept --out-dir out/ --reduce 100
+```
+
+The `gap_campaign` binary generates programs with the existing generator and
+idioms (including the `CtxScalarAccess` and `Alu32BoundAccess` idioms), filters
+to programs the abstract axis accepts, runs the input search, and stores
+findings under `<out-dir>/findings/` with a `summary.json`. `tools/gap-report.sh`
+aggregates the JSON reports by verdict, class, root cause, and confirmation.

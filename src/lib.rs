@@ -41,6 +41,7 @@ pub mod krun;
 pub mod liveness;
 pub mod mini;
 pub mod prog_type;
+pub mod runtime;
 #[cfg(feature = "smt")]
 pub mod smt;
 pub mod spec;

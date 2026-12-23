@@ -48,6 +48,15 @@ pub enum Idiom {
     /// Counter register, increment, conditional backward edge —
     /// bounded loop. Mirrors `bounded_loop`.
     BoundedLoop,
+    /// Attacker-controlled context scalar (`__sk_buff.len`), optional
+    /// ALU32 truncation, unsigned bounds check, fixed stack store/load.
+    /// Stresses the runtime ctx input channel against the verifier's ctx
+    /// range and ALU32 precision.
+    CtxScalarAccess,
+    /// Unknown helper scalar truncated by ALU32 (`& 0xff`), checked
+    /// against a bound, then spilled/reloaded — stresses the
+    /// 32/64-bit truncation gap class.
+    Alu32BoundAccess,
 }
 
 /// All idioms, for iteration in tests.
@@ -59,6 +68,8 @@ pub const ALL_IDIOMS: &[Idiom] = &[
     Idiom::SpillFill,
     Idiom::NullCheck,
     Idiom::BoundedLoop,
+    Idiom::CtxScalarAccess,
+    Idiom::Alu32BoundAccess,
 ];
 
 /// A work register R1..R9 (never R0 — R0 carries the result/exit value).
@@ -78,6 +89,8 @@ pub(crate) fn gen_idiom_body(idiom: Idiom, rng: &mut SplitMix64) -> Vec<BpfInsn>
         Idiom::SpillFill => spill_fill(rng),
         Idiom::NullCheck => null_check(rng),
         Idiom::BoundedLoop => bounded_loop(rng),
+        Idiom::CtxScalarAccess => ctx_scalar_access(rng),
+        Idiom::Alu32BoundAccess => alu32_bound_access(rng),
     }
 }
 
@@ -264,6 +277,58 @@ fn bounded_loop(rng: &mut SplitMix64) -> Vec<BpfInsn> {
         insn_lib::mov_reg(0, idx_reg),
         insn_lib::exit(),
     ]
+}
+
+/// `r6 = r1; r2 = *(u32 *)(r6 + 0); [optional ALU32]; if r2 > bound
+/// goto exit; *(u64 *)(r10-8) = r2; r0 = *(u64 *)(r10-8); exit`.
+/// Reads the attacker-controlled `__sk_buff.len` field (off 0, valid
+/// scalar for socket_filter and sched_cls).
+fn ctx_scalar_access(rng: &mut SplitMix64) -> Vec<BpfInsn> {
+    let bound = *rng.pick(&[4i32, 8, 16, 64]);
+    let truncate = rng.below(2) == 0;
+    let mut insns = vec![
+        insn_lib::mov_reg(6, 1),
+        BpfInsn::LdMem {
+            dst: 2,
+            base: 6,
+            offset: 0,
+            size: crate::insn::MemSize::W,
+            sign_extend: false,
+        },
+    ];
+    if truncate {
+        let imm = *rng.pick(&[0xffi32, 0xffff, 0x7fff_ffff, 0xff]);
+        insns.push(insn_lib::and32_imm(2, imm));
+    }
+    // if r2 > bound goto +2 (skip the store/load, land on exit)
+    insns.push(insn_lib::jgt_imm(2, bound, 2));
+    insns.push(insn_lib::st_stack(2, -8));
+    insns.push(insn_lib::ld_stack(0, -8));
+    insns.push(insn_lib::exit());
+    insns
+}
+
+/// `call 7` → ALU32 `& mask` → compare against a bound → spill/load the
+/// truncated scalar. Exposes any 32/64-bit truncation disagreement
+/// between the abstract range and the concrete value.
+fn alu32_bound_access(rng: &mut SplitMix64) -> Vec<BpfInsn> {
+    let mask = *rng.pick(&[0xffi32, 0x7, 0xf, 0x7fff_ffff]);
+    let bound = *rng.pick(&[4i32, 8, 16, 0x7fff_ffff]);
+    let signed = rng.below(2) == 0;
+    let mut insns = vec![
+        insn_lib::call(7), // r0 = unknown scalar
+        insn_lib::and32_imm(0, mask),
+    ];
+    if signed {
+        insns.push(insn_lib::jsgt_imm(0, bound, 3));
+    } else {
+        insns.push(insn_lib::jgt_imm(0, bound, 3));
+    }
+    insns.push(insn_lib::st_stack(0, -8));
+    insns.push(insn_lib::add_imm(0, 1));
+    insns.push(insn_lib::ld_stack(0, -8));
+    insns.push(insn_lib::exit());
+    insns
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────

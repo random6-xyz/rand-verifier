@@ -165,6 +165,16 @@ fn skb_read(off: i32, size: u32, socket_filter: bool) -> Result<CtxAccess, CtxEr
     if SKB_PADDING.contains(&off) {
         return Err(CtxError::Invalid);
     }
+    // `cb[0]..cb[4]`: the kernel allows any aligned access (up to 8 bytes)
+    // that stays inside the 20-byte control block (`bpf_skb_is_valid_access`
+    // `bpf_ctx_range_till(cb[0], cb[4])` arm).
+    if (48..68).contains(&off) {
+        return if off + size as i32 <= 68 {
+            Ok(CtxAccess::Scalar)
+        } else {
+            Err(CtxError::Invalid)
+        };
+    }
     // `tstamp`/`hwtstamp` are 64-bit fields (only reachable for the
     // tc-style types here; socket_filter rejected them above).
     if matches!(off, SKB_TSTAMP | SKB_HWTSTAMP) {

@@ -15,6 +15,7 @@ use crate::concrete::{ConcreteFailure, ConcreteReport, ConcreteVerdict};
 use crate::diff::{SideVerdict, whitelisted};
 use crate::env::BpfVerifierEnv;
 use crate::klog::ReasonCategory;
+use crate::runtime::{RuntimeOutcome, RuntimeStatus};
 use crate::spec::{SpecVerdict, verify_spec_with};
 
 /// The spec side of one program — the fourth verdict axis (issue
@@ -129,6 +130,47 @@ pub(crate) fn concrete_side(report: &ConcreteReport) -> ConcreteSide {
     }
 }
 
+/// The runtime-safety axis (plan §1/§5): the sanitizing executor either
+/// observed a violation, ran clean within its search budget, or could not
+/// judge the program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeSide {
+    /// No violation found within the input search budget (bounded evidence).
+    Safe,
+    /// A concrete input triggered an invariant violation.
+    Violation,
+    /// The runtime model does not cover a surface the program uses.
+    Unsupported,
+    /// The search budget was exhausted before a verdict.
+    Inconclusive,
+}
+
+/// Map a runtime outcome onto the oracle axis.
+pub fn runtime_side(outcome: &RuntimeOutcome) -> RuntimeSide {
+    match &outcome.status {
+        RuntimeStatus::Clean => RuntimeSide::Safe,
+        RuntimeStatus::Violation(_) => RuntimeSide::Violation,
+        RuntimeStatus::Unsupported { .. } => RuntimeSide::Unsupported,
+        RuntimeStatus::BudgetExceeded => RuntimeSide::Inconclusive,
+    }
+}
+
+/// Fold the runtime axis into an existing classification: a kernel-ACCEPT
+/// program with a runtime violation is the strongest verifier↔execution
+/// GAP finding. A kernel-REJECT program with a violation is not a gap
+/// (the verifier did its job); a skipped kernel column stays model-only
+/// (never promoted to a soundness finding).
+pub fn classify_with_runtime(
+    base: Finding,
+    kernel: &SideVerdict,
+    outcome: &RuntimeOutcome,
+) -> Finding {
+    match (runtime_side(outcome), kernel) {
+        (RuntimeSide::Violation, SideVerdict::Accept) => Finding::VerifierRuntimeGap,
+        _ => base,
+    }
+}
+
 /// The classification of one program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Finding {
@@ -150,6 +192,11 @@ pub enum Finding {
     /// accepts a program with a genuine unsafe witness. Saved
     /// separately.
     SoundnessCandidate,
+    /// 🚨 Kernel ACCEPT + runtime-safety violation (the sanitizing
+    /// runtime axis): the verifier accepted a program whose actual
+    /// execution violates a memory-safety/definedness invariant under a
+    /// concrete input.
+    VerifierRuntimeGap,
     /// mini REJECT + kernel ACCEPT (concrete SAFE) — rand-verifier is
     /// more conservative than the kernel (our side).
     RvPrecisionGap,
@@ -183,6 +230,7 @@ impl Finding {
             Finding::KernelUnsoundCandidate => "kernel-unsound-candidate",
             Finding::KernelOverstrictCandidate => "kernel-overstrict-candidate",
             Finding::SoundnessCandidate => "soundness-candidate",
+            Finding::VerifierRuntimeGap => "verifier-runtime-gap",
             Finding::RvPrecisionGap => "rv-precision-gap",
             Finding::RvSoundnessBug => "rv-soundness-bug",
             Finding::RvPanic => "rv-panic",
@@ -202,6 +250,7 @@ impl Finding {
                 | Finding::KernelUnsoundCandidate
                 | Finding::KernelOverstrictCandidate
                 | Finding::SoundnessCandidate
+                | Finding::VerifierRuntimeGap
                 | Finding::RvPrecisionGap
                 | Finding::RvSoundnessBug
                 | Finding::RvPanic

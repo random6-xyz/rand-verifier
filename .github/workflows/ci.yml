@@ -229,3 +229,24 @@ jobs:
           name: drift-report
           path: /tmp/drift-ci.json
           if-no-files-found: error
+
+  gap:
+    name: Runtime GAP axis smoke
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build the GAP binaries (no SMT dependency)
+        run: cargo build --no-default-features --bin gap_find --bin gap_campaign
+
+      - name: Run the runtime GAP baseline gate
+        run: ./tools/check-gap-baseline.sh /tmp/gap-baseline
+
+      - name: Upload the GAP baseline reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: gap-baseline
+          path: /tmp/gap-baseline/
+          if-no-files-found: error
