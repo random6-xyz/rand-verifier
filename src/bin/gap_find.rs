@@ -27,7 +27,7 @@ use rand_verifier::krun::{
     KernelOutcome, LoadOptions, ProgFlags, drop_privileged_caps, load_with_kernel_maps_opts,
 };
 use rand_verifier::prog_type::ProgType;
-use rand_verifier::runtime::claim::{ClaimCheckResult, check_claims};
+use rand_verifier::runtime::claim::{ClaimCheckResult, check_claims_for_program};
 use rand_verifier::runtime::input::{SearchConfig, SearchResult, search_runtime};
 use rand_verifier::runtime::reduce::reduce_runtime_gap;
 use rand_verifier::runtime::report::{
@@ -308,6 +308,7 @@ fn kernel_column(args: &Args, raw: &[u8], maps: &HashMap<u32, MapInfo>) -> Kerne
         log_level,
         prog_type: args.prog_type.id(),
         prog_flags: args.prog_flags,
+        expected_attach_type: None,
     };
     let (outcome, log) = load_with_kernel_maps_opts(raw, maps, opts);
     let raw_log = if log.trim().is_empty() {
@@ -502,7 +503,12 @@ fn main() {
                 if claims.truncated_or_incomplete {
                     None
                 } else {
-                    Some(check_claims(&claims, &result.outcome.trace))
+                    let insns = crate::decode_program(&raw).ok();
+                    Some(check_claims_for_program(
+                        &claims,
+                        &result.outcome.trace,
+                        insns.as_deref(),
+                    ))
                 }
             }
             _ => None,

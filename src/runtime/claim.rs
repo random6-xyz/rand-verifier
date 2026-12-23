@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{GapClass, RegObservation, RootCause, TraceSummary};
+use crate::insn::BpfInsn;
 use crate::klog::{ClaimPoint, ClaimRange, ClaimValue, ParsedClaims, RegClaim, StateClaim};
 
 /// Why a runtime observation violates the parsed verifier claim.
@@ -281,6 +282,21 @@ fn make_violation(
 /// Truncated/incomplete logs are skipped (empty result). Unparsed,
 /// uncomparable, and poison observations are skipped rather than reported.
 pub fn check_claims(claims: &ParsedClaims, trace: &TraceSummary) -> ClaimCheckResult {
+    check_claims_for_program(claims, trace, None)
+}
+
+/// Like [`check_claims`], but with the decoded program available.
+///
+/// The program resolves one ambiguity a bare trace cannot: a conditional
+/// branch with `offset == 0` has both successors at `pc + 1`, so the
+/// post-state the kernel printed on that line is one branch's refinement
+/// and the trace cannot tell which path ran. Such post-states are skipped
+/// instead of being attributed to the successor.
+pub fn check_claims_for_program(
+    claims: &ParsedClaims,
+    trace: &TraceSummary,
+    insns: Option<&[BpfInsn]>,
+) -> ClaimCheckResult {
     let mut result = ClaimCheckResult::default();
     if claims.truncated_or_incomplete || trace.register_values.is_empty() {
         return result;
@@ -296,6 +312,15 @@ pub fn check_claims(claims: &ParsedClaims, trace: &TraceSummary) -> ClaimCheckRe
         outgoing.entry(*from).or_default().insert(*to);
     }
 
+    // A `goto pc+0` branch takes and falls through to the same successor,
+    // so the edge set cannot distinguish the refined branch from the other
+    // one. Its post-state is not attributable to the observed path.
+    let ambiguous_post = |pc: u32| {
+        insns
+            .and_then(|insns| insns.get(pc as usize))
+            .is_some_and(|insn| insn.is_conditional_branch() && insn.branch_offset() == 0)
+    };
+
     // Claims keyed by pc -> reg -> all claim sources (union-of-claims).
     type ClaimRef<'a> = (&'a RegClaim, &'a StateClaim);
     let mut by_pc: BTreeMap<u32, BTreeMap<u8, Vec<ClaimRef<'_>>>> = BTreeMap::new();
@@ -309,7 +334,7 @@ pub fn check_claims(claims: &ParsedClaims, trace: &TraceSummary) -> ClaimCheckRe
             let follows_fallthrough = outgoing
                 .get(&state.pc)
                 .is_some_and(|targets| targets.len() == 1 && targets.contains(&next));
-            if follows_fallthrough {
+            if follows_fallthrough && !ambiguous_post(state.pc) {
                 vec![next]
             } else {
                 Vec::new()
@@ -687,6 +712,93 @@ processed 1 insns (limit 1000000)
         let res = check_claims(&claims, &trace_with(99, 0, RegObservation::Scalar(8)));
         assert!(res.is_empty());
         assert_eq!(res.skipped_pcs, 1);
+    }
+
+    #[test]
+    fn step_and_base_scalar_fields_do_not_poison_the_claim() {
+        // bpf-next prints `step=BASE+STEP` for non-enumerated loop scalars
+        // (kernel/bpf/log.c:695). It is a reachability hint, not a violated
+        // constraint: the printed ranges are still a superset. Before this
+        // was ignored the whole claim became Unparsed, which narrowed the
+        // union-of-claims and reported a false `constant` mismatch against
+        // the loop re-entry value.
+        let log = "\
+from -1 to 0: R3=0 R10=fp0
+0: (b7) r3 = 0 ; R3=0
+from 0 to 1: R3=scalar(smin=0,smax=2,var_off=(0x0; 0x2),step=0+2) R10=fp0
+1: R3=scalar(smin=0,smax=2,var_off=(0x0; 0x2),step=0+2) R10=fp0
+1: (07) r3 += 1 ; R3=scalar(smin=0,smax=3,var_off=(0x0; 0x3),step=0+2)
+2: (95) exit
+processed 3 insns (limit 1000000)
+";
+        let claims = parse_verifier_claims(log);
+        assert!(
+            !claims.warnings.iter().any(|w| w.contains("step")),
+            "step= must not warn: {:?}",
+            claims.warnings
+        );
+        let mut trace = TraceSummary::default();
+        trace.edges.insert((0, 1));
+        trace.edges.insert((1, 2));
+        trace
+            .register_values
+            .insert((1, 3), BTreeSet::from([RegObservation::Scalar(2)]));
+        let res = check_claims(&claims, &trace);
+        assert!(res.is_empty(), "{:?}", res.violations);
+        // The `step=` claims are what cover the observed value: dropping them
+        // (the pre-fix Unparsed behaviour) leaves only the stale R3=0 claim.
+        let mut poisoned = claims.clone();
+        for state in &mut poisoned.states {
+            for rc in &mut state.regs {
+                if matches!(rc.value, ClaimValue::Scalar(_)) {
+                    rc.value = ClaimValue::Unparsed(rc.raw.clone());
+                }
+            }
+        }
+        assert!(!check_claims(&poisoned, &trace).violations.is_empty());
+    }
+
+    #[test]
+    fn zero_offset_branch_post_state_is_not_attributed_to_successor() {
+        // `goto pc+0` has both successors at pc+1, so the post-state the
+        // kernel printed on that line refines only one of the two branches
+        // and the trace cannot say which path ran. Attributing it to the
+        // successor produced false `constant` mismatches (a pruned branch's
+        // refinement compared against the observed other branch).
+        let log = "\
+from -1 to 0: R0=0 R7=0 R10=fp0
+0: (b7) r0 = 0 ; R0=0
+1: (b4) w7 = 0 ; R7=0
+2: (5d) if r0 != r7 goto pc+0 ; R0=0 R7=0
+3: (b7) r0 = 1 ; R0=1
+4: (95) exit
+processed 5 insns (limit 1000000)
+";
+        let insns = crate::insn::decode_program(&[
+            0xb7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // r0 = 0
+            0xb4, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // w7 = 0
+            0x5d, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // if r0 != r7 goto +0
+            0xb7, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, // r0 = 1
+            0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // exit
+        ])
+        .expect("decode");
+        let claims = parse_verifier_claims(log);
+        let mut trace = TraceSummary::default();
+        trace.edges.insert((0, 1));
+        trace.edges.insert((1, 2));
+        trace.edges.insert((2, 3));
+        trace.edges.insert((3, 4));
+        // The runtime took the fall-through with R0 = a non-zero scalar, so
+        // the kernel's `R0=0` post-state on the branch line must be skipped.
+        trace
+            .register_values
+            .insert((3, 0), BTreeSet::from([RegObservation::Scalar(7)]));
+        let res = check_claims_for_program(&claims, &trace, Some(&insns));
+        assert!(res.is_empty(), "{:?}", res.violations);
+        // Without the program the ambiguity is invisible: this documents why
+        // the program-aware entry point exists.
+        let unguarded = check_claims(&claims, &trace);
+        assert!(!unguarded.violations.is_empty());
     }
 
     #[test]

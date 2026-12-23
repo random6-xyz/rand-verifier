@@ -580,6 +580,18 @@ fn parse_range_fields(inner: &str) -> Result<ClaimRange, String> {
         let value = parts[parts.len() - 1].trim();
         for name in &parts[..parts.len() - 1] {
             let n = name.trim();
+            // `step=BASE+STEP` (kernel/bpf/log.c:695) and `base=N` are a
+            // lattice hint narrowing which values inside [smin, smax] are
+            // reachable. Ignoring them keeps the printed ranges a superset
+            // of reachable values, so claim checking stays sound (no false
+            // positives) at the cost of some missed detections. Treating
+            // them as unknown instead made the whole claim `Unparsed`, which
+            // narrowed the union-of-claims and produced false mismatches:
+            // e.g. `R3=scalar(...,step=0+2)` plus a stale `R3=0` claim was
+            // reported against a runtime R3=2 on a loop re-entry path.
+            if n == "step" || n == "base" {
+                continue;
+            }
             let Some(rf) = range_field(n) else {
                 return Err(format!("unknown scalar field `{n}`"));
             };

@@ -493,6 +493,7 @@ fn main() {
             log_level: 1,
             prog_type: args.prog_type.id(),
             prog_flags: args.prog_flags,
+            expected_attach_type: None,
         };
         let input = TestRunInput {
             data: data.clone(),

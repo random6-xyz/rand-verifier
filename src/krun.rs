@@ -151,6 +151,17 @@ pub struct LoadOptions {
     pub log_level: u32,
     pub prog_type: u32,
     pub prog_flags: ProgFlags,
+    /// `expected_attach_type` (offset 68 in `union bpf_attr`); `None`
+    /// derives one from `prog_type` via [`default_expected_attach_type`].
+    ///
+    /// Program types that need it (`CGROUP_SKB`, `CGROUP_SOCK`,
+    /// `CGROUP_SOCK_ADDR`, `CGROUP_SOCKOPT`, `SK_LOOKUP`, `SK_REUSEPORT`,
+    /// `NETFILTER`) are rejected by `bpf_prog_load_check_attach()` with
+    /// `-EINVAL` *before* the verifier runs, so the kernel emits no verifier
+    /// log at all. Omitting the field therefore lost those verdicts
+    /// entirely: they surfaced as `REJECT no-error-line errno=22` and were
+    /// classified as infrastructure skips instead of a kernel REJECT.
+    pub expected_attach_type: Option<u32>,
 }
 
 impl Default for LoadOptions {
@@ -159,6 +170,7 @@ impl Default for LoadOptions {
             log_level: 1,
             prog_type: BPF_PROG_TYPE_SOCKET_FILTER,
             prog_flags: ProgFlags::NONE,
+            expected_attach_type: None,
         }
     }
 }
@@ -180,11 +192,15 @@ struct BpfProgLoadAttr {
     log_buf: u64,
     kern_version: u32,
     prog_flags: u32,
+    prog_name: [u8; 16],
+    prog_ifindex: u32,
+    expected_attach_type: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<BpfProgLoadAttr>() == 48);
+const _: () = assert!(std::mem::size_of::<BpfProgLoadAttr>() == 72);
 const _: () = assert!(std::mem::offset_of!(BpfProgLoadAttr, kern_version) == 40);
 const _: () = assert!(std::mem::offset_of!(BpfProgLoadAttr, prog_flags) == 44);
+const _: () = assert!(std::mem::offset_of!(BpfProgLoadAttr, expected_attach_type) == 68);
 
 /// Raw `bpf(BPF_MAP_CREATE, ...)` syscall (#89): creates a real map so
 /// ldimm64 pseudo instructions can reference a live fd, like libbpf
@@ -319,6 +335,7 @@ pub fn load_with_kernel_maps_typed(
             log_level,
             prog_type,
             prog_flags: ProgFlags::NONE,
+            expected_attach_type: None,
         },
     )
 }
@@ -358,6 +375,38 @@ pub fn load_with_kernel_maps_opts(
     (outcome, log)
 }
 
+/// The `expected_attach_type` a program type needs to survive
+/// `bpf_prog_load_check_attach()` (kernel/bpf/syscall.c:2777).
+///
+/// Six program types are rejected with `-EINVAL` from that check when
+/// `expected_attach_type` is 0, before the verifier is ever reached, so the
+/// kernel produces no verifier log. Picking the type's most permissive
+/// attach type lets the kernel run the real verifier and report a genuine
+/// verdict. Types not listed here accept any (or require zero) value.
+pub fn default_expected_attach_type(prog_type: u32) -> u32 {
+    // enum bpf_attach_type (include/uapi/linux/bpf.h)
+    const BPF_CGROUP_INET_INGRESS: u32 = 0;
+    const BPF_CGROUP_INET_SOCK_CREATE: u32 = 3;
+    const BPF_CGROUP_INET4_BIND: u32 = 9;
+    const BPF_CGROUP_SETSOCKOPT: u32 = 23;
+    const BPF_SK_LOOKUP: u32 = 37;
+    const BPF_SK_REUSEPORT_SELECT: u32 = 40;
+    const BPF_NETFILTER: u32 = 46;
+
+    // enum bpf_prog_type (include/uapi/linux/bpf.h)
+    const BPF_PROG_TYPE_SK_LOOKUP_T: u32 = 30;
+    match prog_type {
+        8 => BPF_CGROUP_INET_INGRESS,     // CGROUP_SKB
+        9 => BPF_CGROUP_INET_SOCK_CREATE, // CGROUP_SOCK
+        18 => BPF_CGROUP_INET4_BIND,      // CGROUP_SOCK_ADDR
+        25 => BPF_CGROUP_SETSOCKOPT,      // CGROUP_SOCKOPT
+        BPF_PROG_TYPE_SK_LOOKUP_T => BPF_SK_LOOKUP,
+        33 => BPF_SK_REUSEPORT_SELECT, // SK_REUSEPORT
+        34 => BPF_NETFILTER,
+        _ => 0,
+    }
+}
+
 /// Raw `bpf(BPF_PROG_LOAD, ...)` syscall. `log_buf` receives the
 /// verifier log. Returns the program fd, or the errno.
 fn bpf_prog_load(
@@ -366,6 +415,7 @@ fn bpf_prog_load(
     log_level: u32,
     prog_type: u32,
     prog_flags: ProgFlags,
+    expected_attach_type: Option<u32>,
 ) -> Result<i32, i32> {
     let mut attr = BpfProgLoadAttr {
         prog_type,
@@ -377,6 +427,10 @@ fn bpf_prog_load(
         log_buf: log_buf.as_mut_ptr() as u64,
         kern_version: 0,
         prog_flags: prog_flags.bits(),
+        prog_name: [0; 16],
+        prog_ifindex: 0,
+        expected_attach_type: expected_attach_type
+            .unwrap_or_else(|| default_expected_attach_type(prog_type)),
     };
     let ret = unsafe {
         libc::syscall(
@@ -602,7 +656,7 @@ fn load_with_level_typed_opts(
         return (KernelOutcome::InvalidProgram, String::new());
     }
     let mut log_buf = vec![0u8; LOG_BUF_SIZE];
-    let outcome = match bpf_prog_load(insns, &mut log_buf, log_level, prog_type, prog_flags) {
+    let outcome = match bpf_prog_load(insns, &mut log_buf, log_level, prog_type, prog_flags, None) {
         Ok(fd) => {
             // the fd is only a proof of acceptance — nothing to attach
             unsafe { libc::close(fd) };
@@ -972,6 +1026,7 @@ pub fn load_and_test_run(
         opts.log_level,
         opts.prog_type,
         opts.prog_flags,
+        opts.expected_attach_type,
     );
     let mut log = log_text(&log_buf);
     if let Err(errno) = loaded
@@ -980,7 +1035,14 @@ pub fn load_and_test_run(
         && parse_verifier_log(&log).is_none()
     {
         let mut retry_buf = vec![0u8; LOG_BUF_SIZE];
-        loaded = bpf_prog_load(&patched, &mut retry_buf, 1, opts.prog_type, opts.prog_flags);
+        loaded = bpf_prog_load(
+            &patched,
+            &mut retry_buf,
+            1,
+            opts.prog_type,
+            opts.prog_flags,
+            opts.expected_attach_type,
+        );
         log = log_text(&retry_buf);
     }
 
@@ -1172,9 +1234,14 @@ mod prog_flags_tests {
 
     #[test]
     fn bpf_prog_load_attr_layout_matches_uapi() {
-        assert_eq!(std::mem::size_of::<BpfProgLoadAttr>(), 48);
+        assert_eq!(std::mem::size_of::<BpfProgLoadAttr>(), 72);
         assert_eq!(std::mem::offset_of!(BpfProgLoadAttr, kern_version), 40);
         assert_eq!(std::mem::offset_of!(BpfProgLoadAttr, prog_flags), 44);
+        assert_eq!(
+            std::mem::offset_of!(BpfProgLoadAttr, expected_attach_type),
+            68,
+            "expected_attach_type sits at byte 68 of union bpf_attr"
+        );
         let attr = BpfProgLoadAttr::default();
         assert_eq!(attr.kern_version, 0);
         assert_eq!(attr.prog_flags, 0);

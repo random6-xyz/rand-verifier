@@ -45,7 +45,7 @@ use rand_verifier::krun::{
     KernelOutcome, LoadOptions, ProgFlags, drop_privileged_caps, load_with_kernel_maps_opts,
 };
 use rand_verifier::prog_type::ProgType;
-use rand_verifier::runtime::claim::{ClaimCheckResult, check_claims};
+use rand_verifier::runtime::claim::{ClaimCheckResult, check_claims_for_program};
 use rand_verifier::runtime::input::{SearchConfig, SearchResult, search_runtime};
 use rand_verifier::runtime::report::{
     Triage, claim_finding_signature, input_to_json, render_json_with_claim, render_text_with_claim,
@@ -846,7 +846,7 @@ fn precision_row_json(cand: &Candidate, krow: &KernelRow) -> String {
     .to_string()
 }
 
-fn claim_check_for(log: &str, result: &SearchResult) -> Option<ClaimCheckResult> {
+fn claim_check_for(log: &str, result: &SearchResult, prog: &[u8]) -> Option<ClaimCheckResult> {
     if log.trim().is_empty() {
         return None;
     }
@@ -854,7 +854,14 @@ fn claim_check_for(log: &str, result: &SearchResult) -> Option<ClaimCheckResult>
     if claims.truncated_or_incomplete {
         return None;
     }
-    Some(check_claims(&claims, &result.outcome.trace))
+    // The decoded program lets the oracle drop branch-line post-states whose
+    // successor the trace cannot identify (offset==0 branches).
+    let insns = crate::decode_program(prog).ok();
+    Some(check_claims_for_program(
+        &claims,
+        &result.outcome.trace,
+        insns.as_deref(),
+    ))
 }
 
 // ── P2-2: persistent kernel-verdict hash cache ────────────────────────────
@@ -1418,6 +1425,7 @@ impl<'a> FunnelState<'a> {
                         log_level: 2,
                         prog_type: cand.prog_type.id(),
                         prog_flags: self.args.prog_flags,
+                        expected_attach_type: None,
                     };
                     let (outcome, log) = load_with_kernel_maps_opts(&cand.bytes, &cand.maps, opts);
                     kernel_row_from_host(outcome, log)
@@ -1482,7 +1490,7 @@ impl<'a> FunnelState<'a> {
                 let mut claim_check: Option<ClaimCheckResult> = None;
                 if !matches!(result.outcome.status, RuntimeStatus::Violation(_))
                     && let Some(log) = row.log.as_deref()
-                    && let Some(check) = claim_check_for(log, &result)
+                    && let Some(check) = claim_check_for(log, &result, &cand.bytes)
                     && check.first_violation().is_some()
                 {
                     self.claim_mismatch += 1;

@@ -41,7 +41,7 @@ use crate::helper::{
     ArgType, KfuncArgKind, KfuncOp, KfuncReturnKind, helper_prototype, kfunc_prototype,
     kfunc_runtime_contract,
 };
-use crate::insn::{BpfInsn, Jmp32Op, MulHigh, disassemble};
+use crate::insn::{BpfInsn, Jmp32Op, MemSize, MulHigh, disassemble};
 use crate::prog_type::ProgType;
 use crate::state::{MAX_CALL_FRAMES, NUM_REGS};
 
@@ -212,6 +212,10 @@ impl Memory {
 struct Exec<'a> {
     prog: &'a [BpfInsn],
     cfg: &'a RuntimeConfig,
+    /// For each top-relative stack slot (`fp-8` is 0), the pcs that load the
+    /// whole 8 bytes of it. Only such a load can bring a spilled pointer back
+    /// into a register (`bpf_stack_slot_filled`).
+    full_slot_loads: Vec<Vec<u32>>,
     input: &'a RuntimeInput,
     regs: [Option<RtValue>; NUM_REGS],
     frames: Vec<StackFrame>,
@@ -229,6 +233,38 @@ struct Exec<'a> {
     sym: Option<SymState>,
     call_sym: Option<SymVal>,
     last_decision_sym: Option<SymVal>,
+}
+
+/// For each top-relative stack slot (`fp-8` is slot 0, matching
+/// `kernel/bpf/liveness.c` `fixed_slot()`), the pcs that load its whole 8
+/// bytes relative to `r10` with a statically known offset.
+///
+/// `bpf_stack_slot_filled()` (kernel/bpf/liveness.c:595) treats only an
+/// 8-byte load as bringing a spilled pointer back into a register; a narrow
+/// load reads the bytes, not the pointer, so the slot stops being a spilled
+/// pointer and a later partial store is not rejected.
+fn full_slot_load_pcs(prog: &[BpfInsn], stack_limit: usize) -> Vec<Vec<u32>> {
+    let slots = stack_limit / 8;
+    let mut out = vec![Vec::new(); slots];
+    for (pc, insn) in prog.iter().enumerate() {
+        if let BpfInsn::LdMem {
+            base: 10,
+            offset,
+            size,
+            ..
+        } = insn
+            && *size == MemSize::DW
+        {
+            let off = *offset as i32;
+            if off < 0 && off % 8 == 0 && off > -(stack_limit as i32) {
+                let top_index = ((-off) as usize - 1) / 8;
+                if let Some(slot) = out.get_mut(top_index) {
+                    slot.push(pc as u32);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Run one deterministic execution.
@@ -256,9 +292,11 @@ fn run_inner(
     let mut regs = [None; NUM_REGS];
     regs[1] = Some(RtValue::Ptr(Ptr::new(PtrRegion::Ctx, 0)));
     regs[10] = Some(RtValue::Ptr(Ptr::new(PtrRegion::Stack { frame: 0 }, 0)));
+    let full_slot_loads = full_slot_load_pcs(prog, cfg.stack_limit);
     let mut ex = Exec {
         prog,
         cfg,
+        full_slot_loads,
         input,
         regs,
         frames: vec![StackFrame::new()],
@@ -474,6 +512,15 @@ impl Exec<'_> {
             match self.step(pc, insn) {
                 Ok(Step::Next(next)) => {
                     prev = Some(pc);
+                    // Both successors of a branch are pushed on the verifier
+                    // worklist and popped as fresh state instances, so the
+                    // kernel cleans each of them before checking anything at
+                    // that pc (the log prints `from <branch> to <target>`
+                    // followed by a state with the dead slots already gone).
+                    // Straight-line fall-through keeps the current instance.
+                    if insn.is_control_flow() {
+                        self.clean_dead_stack_slots(next);
+                    }
                     pc = next;
                 }
                 Ok(Step::Exit(retval)) => {
@@ -860,6 +907,7 @@ impl Exec<'_> {
         // unprivileged: a partial write over a slot holding a spilled pointer
         // is rejected (`check_stack_write_fixed_off`); privileged permits it
         // and the slot loses pointer provenance.
+        //
         if !self.cfg.privileged
             && size != 8
             && (first..=last).any(|slot| self.frames[frame as usize].slot_ptrs[slot].is_some())
@@ -926,6 +974,53 @@ impl Exec<'_> {
         // (kernel `destroy_if_dynptr_stack_slot`).
         self.invalidate_dynptrs_in_stack_range(frame, b, size);
         Ok(())
+    }
+
+    /// Drop spill provenance for stack slots the verifier no longer tracks.
+    ///
+    /// The kernel cleans a state when it pops one off the worklist, which
+    /// happens at a branch target (the log prints `from <br> to <target>`
+    /// followed by a state whose dead slot markers are already gone) — not at
+    /// each straight-line instruction. `__clean_func_state()`
+    /// (kernel/bpf/states.c:230-259) then decides, per 4-byte half slot,
+    /// whether a future instruction can still bring the spilled value back
+    /// into a register. `bpf_stack_slot_filled()` (kernel/bpf/liveness.c:595)
+    /// is explicit that only an 8-byte load fills a pointer: "a load of less
+    /// than 8 bytes doesn't fill a pointer". A narrow read keeps the *bytes*
+    /// live but not the spilled pointer, so `bpf_is_spilled_reg()` goes false
+    /// and `check_stack_write_fixed_off()`'s partial-store check is skipped.
+    ///
+    /// Modeling that distinction is what separates the programs the kernel
+    /// rejects from the ones it accepts:
+    ///
+    /// - `*(u64 *)(r10-64) = r6; *(u32 *)(r10-64) = r0` in one state instance
+    ///   (no branch between, nothing reloads the slot as a pointer): REJECT.
+    /// - the same store behind a branch, with no 8-byte reload of the slot
+    ///   afterwards (only a narrow read or nothing at all): ACCEPT.
+    /// - the same store with an 8-byte reload later: REJECT.
+    ///
+    /// The "later" test is a linear scan over the program rather than a CFG
+    /// reachability query: a reload that is textually later but unreachable
+    /// keeps the provenance and makes the model stricter than the kernel
+    /// (a false positive in this corner, never a false negative).
+    fn clean_dead_stack_slots(&mut self, pc: u32) {
+        let top = self.cfg.stack_limit / 8;
+        let full_loads = self.full_slot_loads.clone();
+        let frame_mem = self.frames.last_mut().expect("main frame");
+        for slot in 0..frame_mem.slot_ptrs.len() {
+            if frame_mem.slot_ptrs[slot].is_none() {
+                continue;
+            }
+            let Some(live_index) = top.checked_sub(slot + 1) else {
+                break;
+            };
+            let refilled = full_loads
+                .get(live_index)
+                .is_some_and(|pcs| pcs.iter().any(|&load_pc| load_pc > pc));
+            if !refilled {
+                frame_mem.slot_ptrs[slot] = None;
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4303,6 +4398,146 @@ mod tests {
 
     fn exit() -> BpfInsn {
         BpfInsn::Exit
+    }
+
+    /// Sockets the bpf-next static-stack-liveness rule for a partial store
+    /// over a spilled pointer: the partial-store rejection only fires while
+    /// the slot still looks like a spilled pointer, which requires an
+    /// instruction that can bring it back into a register — an *8-byte*
+    /// load (`bpf_stack_slot_filled`, kernel/bpf/liveness.c:595: "a load of
+    /// less than 8 bytes doesn't fill a pointer").
+    ///
+    /// Every expectation here was confirmed against the bpf-next
+    /// `6eb627effe3d` verifier (QEMU guest, `--strict`), so the model and the
+    /// kernel agree on all four shapes.
+    mod stack_spill_liveness {
+        use super::*;
+
+        fn spill_ctx_at(offset: i16) -> BpfInsn {
+            BpfInsn::StMem {
+                src: 6,
+                base: 10,
+                offset,
+                size: MemSize::DW,
+            }
+        }
+
+        fn partial_store_at(offset: i16) -> BpfInsn {
+            BpfInsn::StMem {
+                src: 0,
+                base: 10,
+                offset,
+                size: MemSize::W,
+            }
+        }
+
+        fn load_at(dst: u8, offset: i16, size: MemSize) -> BpfInsn {
+            BpfInsn::LdMem {
+                dst,
+                base: 10,
+                offset,
+                size,
+                sign_extend: false,
+            }
+        }
+
+        /// Dead slot halves are worth something only as a hint: without a
+        /// branch, the spill and the partial store live in one state
+        /// instance, so the kernel rejects.
+        fn straight_line_prog() -> Vec<BpfInsn> {
+            vec![
+                BpfInsn::MovReg { dst: 6, src: 1 },
+                spill_ctx_at(-64),
+                BpfInsn::MovImm { dst: 0, imm: 18 },
+                partial_store_at(-64),
+                exit(),
+            ]
+        }
+
+        /// The branch makes the target a fresh state instance, and no 8-byte
+        /// load follows: kernel ACCEPT.
+        fn branch_no_reload_prog() -> Vec<BpfInsn> {
+            vec![
+                BpfInsn::MovReg { dst: 6, src: 1 },
+                spill_ctx_at(-64),
+                BpfInsn::MovImm { dst: 0, imm: 18 },
+                // r0 = 18, so `r0 != 0` takes the branch to the store.
+                BpfInsn::JneImm {
+                    dst: 0,
+                    imm: 0,
+                    offset: 1,
+                },
+                exit(),
+                partial_store_at(-64),
+                exit(),
+            ]
+        }
+
+        /// Same, but a narrow (4-byte) read of the slot follows. A narrow
+        /// read keeps the bytes live, not the spilled pointer: kernel ACCEPT.
+        fn branch_narrow_read_prog() -> Vec<BpfInsn> {
+            let mut prog = branch_no_reload_prog();
+            prog.insert(6, load_at(1, -64, MemSize::W));
+            prog
+        }
+
+        /// Same, but an 8-byte load of the slot follows: that *can* bring the
+        /// pointer back, so the slot stays a spilled pointer and the kernel
+        /// rejects the partial store.
+        fn branch_full_reload_prog() -> Vec<BpfInsn> {
+            let mut prog = branch_no_reload_prog();
+            prog.insert(6, load_at(1, -64, MemSize::DW));
+            prog
+        }
+
+        fn cfg() -> RuntimeConfig {
+            RuntimeConfig {
+                privileged: false,
+                ..RuntimeConfig::default()
+            }
+        }
+
+        fn status(prog: &[BpfInsn]) -> RuntimeStatus {
+            let cfg = cfg();
+            run(prog, &cfg, &base(&cfg)).status
+        }
+
+        #[test]
+        fn straight_line_partial_store_is_a_violation() {
+            let prog = straight_line_prog();
+            let out = status(&prog);
+            assert!(
+                matches!(out, RuntimeStatus::Violation(_)),
+                "kernel REJECTs this shape, model must too: {out:?}"
+            );
+        }
+
+        #[test]
+        fn branch_reached_partial_store_without_reload_is_clean() {
+            let prog = branch_no_reload_prog();
+            assert!(
+                matches!(status(&prog), RuntimeStatus::Clean),
+                "kernel ACCEPTs this shape"
+            );
+        }
+
+        #[test]
+        fn narrow_read_does_not_keep_the_slot_a_spilled_pointer() {
+            let prog = branch_narrow_read_prog();
+            assert!(
+                matches!(status(&prog), RuntimeStatus::Clean),
+                "a 4-byte load cannot fill a pointer (kernel ACCEPTs)"
+            );
+        }
+
+        #[test]
+        fn full_reload_keeps_the_slot_a_spilled_pointer() {
+            let prog = branch_full_reload_prog();
+            assert!(
+                matches!(status(&prog), RuntimeStatus::Violation(_)),
+                "an 8-byte load fills the pointer (kernel REJECTs)"
+            );
+        }
     }
 
     fn run(prog: &[BpfInsn], cfg: &RuntimeConfig, input: &RuntimeInput) -> RuntimeOutcome {

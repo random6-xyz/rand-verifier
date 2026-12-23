@@ -37,7 +37,7 @@ use rand_verifier::krun::{
     KernelOutcome, LoadOptions, ProgFlags, drop_privileged_caps, load_with_kernel_maps_opts,
 };
 use rand_verifier::prog_type::ProgType;
-use rand_verifier::runtime::claim::{ClaimCheckResult, check_claims};
+use rand_verifier::runtime::claim::{ClaimCheckResult, check_claims_for_program};
 use rand_verifier::runtime::input::{SearchConfig, SearchResult, search_runtime};
 use rand_verifier::runtime::report::{
     Triage, claim_finding_signature, input_to_json, render_json_with_claim, render_text_with_claim,
@@ -683,7 +683,11 @@ fn precision_row_json(cand: &Candidate, krow: &KernelRow) -> String {
     .to_string()
 }
 
-fn claim_check_for(log: &str, result: &SearchResult) -> Option<ClaimCheckResult> {
+fn claim_check_for(
+    log: &str,
+    result: &SearchResult,
+    insns: &[BpfInsn],
+) -> Option<ClaimCheckResult> {
     if log.trim().is_empty() {
         return None;
     }
@@ -691,7 +695,11 @@ fn claim_check_for(log: &str, result: &SearchResult) -> Option<ClaimCheckResult>
     if claims.truncated_or_incomplete {
         return None;
     }
-    Some(check_claims(&claims, &result.outcome.trace))
+    Some(check_claims_for_program(
+        &claims,
+        &result.outcome.trace,
+        Some(insns),
+    ))
 }
 
 // ── P2-2: persistent kernel-verdict hash cache ────────────────────────────
@@ -1162,6 +1170,7 @@ impl<'a> FunnelState<'a> {
                         log_level: 2,
                         prog_type: cand.prog_type.id(),
                         prog_flags: self.args.prog_flags,
+                        expected_attach_type: None,
                     };
                     let (outcome, log) =
                         load_with_kernel_maps_opts(&cand.bytes, &Default::default(), opts);
@@ -1215,7 +1224,7 @@ impl<'a> FunnelState<'a> {
                 let mut claim_check: Option<ClaimCheckResult> = None;
                 if !matches!(result.outcome.status, RuntimeStatus::Violation(_))
                     && let Some(log) = row.log.as_deref()
-                    && let Some(check) = claim_check_for(log, &result)
+                    && let Some(check) = claim_check_for(log, &result, &cand.insns)
                     && check.first_violation().is_some()
                 {
                     self.summary.claim_mismatch += 1;
@@ -1600,6 +1609,7 @@ fn run_legacy(args: &Args) {
                 log_level: 1,
                 prog_type: ProgType::SocketFilter.id(),
                 prog_flags: args.prog_flags,
+                expected_attach_type: None,
             };
             let (outcome, log) = load_with_kernel_maps_opts(bytes, &Default::default(), opts);
             let log = nonempty_log(Some(log));

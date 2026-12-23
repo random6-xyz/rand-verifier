@@ -332,6 +332,7 @@ fn run_program_bytes(job: &JobPayload) {
         log_level,
         prog_type: job.prog_type,
         prog_flags: job.prog_flags,
+        expected_attach_type: None,
     };
     let (outcome, log, testrun) = if let Some(input) = job.testrun.clone() {
         let result = load_and_test_run(&job.data, &job.maps, opts, input);
