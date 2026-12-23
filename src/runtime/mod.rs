@@ -13,10 +13,13 @@
 //! bytes, no scalar substitution for pointers) and it runs with
 //! attacker-controlled context, packet, map payloads and helper results.
 
+pub mod claim;
 pub mod exec;
 pub mod input;
 pub mod reduce;
 pub mod report;
+pub(crate) mod solve;
+pub mod validate;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -365,6 +368,108 @@ pub fn infer_root_cause(class: GapClass, origin: Origin) -> RootCause {
     }
 }
 
+/// One observed register value during a runtime execution.
+///
+/// Recorded before each instruction when `RuntimeConfig::record_register_values`
+/// is enabled. Undefined scalars are represented as `Poison` (never
+/// approximated to zero), uninitialized registers are omitted.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RegObservation {
+    Scalar(u64),
+    Ptr { kind: String, offset: i64 },
+    Poison,
+}
+
+/// Stable address of one runtime-provided helper/decision channel.
+///
+/// `ordinal` counts occurrences of the channel kind at that call-site pc
+/// (0-based), so repeated executions of the same pc in a loop are distinct.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum InputKey {
+    HelperScalar { pc: u32, ordinal: u32 },
+    Decision { pc: u32, ordinal: u32 },
+}
+
+/// One attacker-controlled runtime input variable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum InputVar {
+    CtxByte { off: i32 },
+    PacketByte { off: i64 },
+    MapByte { fd: u32, index: u64, off: i64 },
+    HelperScalar { pc: u32, ordinal: u32 },
+    Decision { pc: u32, ordinal: u32 },
+}
+
+/// Which channel supplied a resolved helper/decision value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelSource {
+    Keyed,
+    Legacy,
+}
+
+/// Result of resolving a helper/decision channel value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedChannel {
+    pub value: u64,
+    pub source: ChannelSource,
+}
+
+/// Conditional-branch operator kind recorded in [`BranchConstraint`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchOp {
+    Eq,
+    Ne,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+    Sgt,
+    Sge,
+    Slt,
+    Sle,
+    Set,
+}
+
+impl BranchOp {
+    pub fn name(self) -> &'static str {
+        match self {
+            BranchOp::Eq => "eq",
+            BranchOp::Ne => "ne",
+            BranchOp::Gt => "gt",
+            BranchOp::Ge => "ge",
+            BranchOp::Lt => "lt",
+            BranchOp::Le => "le",
+            BranchOp::Sgt => "sgt",
+            BranchOp::Sge => "sge",
+            BranchOp::Slt => "slt",
+            BranchOp::Sle => "sle",
+            BranchOp::Set => "set",
+        }
+    }
+}
+
+/// One observed conditional branch with its operands and input provenance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchConstraint {
+    pub pc: u32,
+    pub op: BranchOp,
+    /// Operand width in bits (32 for JMP32, 64 otherwise).
+    pub width: u32,
+    pub dst_reg: u8,
+    pub dst_value: u64,
+    pub dst_origin: Origin,
+    pub dst_inputs: BTreeSet<InputVar>,
+    pub src_reg: Option<u8>,
+    pub src_value: u64,
+    pub src_origin: Origin,
+    pub src_inputs: BTreeSet<InputVar>,
+    pub taken: bool,
+    /// Taken branch target pc.
+    pub target: u32,
+    /// Fall-through pc.
+    pub fallthrough: u32,
+}
+
 /// Factual summary of one runtime execution (no policy decision).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TraceSummary {
@@ -383,6 +488,14 @@ pub struct TraceSummary {
     pub retval: Option<u64>,
     /// Map value bytes written by the program at exit (fd, index) -> bytes.
     pub map_writes: BTreeMap<(u32, u64), Vec<u8>>,
+    /// Per-(pc, reg) observed values recorded before executing the insn.
+    /// Empty unless `RuntimeConfig::record_register_values` is enabled.
+    pub register_values: BTreeMap<(u32, u8), BTreeSet<RegObservation>>,
+    /// Conditional branches observed in execution order, with operand
+    /// values and input-variable provenance. Empty unless
+    /// `RuntimeConfig::record_branch_constraints` is enabled (or an internal
+    /// symbolic run is requested).
+    pub branch_constraints: Vec<BranchConstraint>,
 }
 
 /// Status of one runtime execution.
@@ -431,6 +544,12 @@ pub struct RuntimeConfig {
     /// Usable stack frame bytes below r10. The kernel grants up to
     /// MAX_BPF_STACK_JIT (2048) on JITed bpf-next programs and 512 otherwise.
     pub stack_limit: usize,
+    /// Record per-(pc, register) observed values into the trace for the
+    /// verifier-log claim oracle (off by default: zero overhead when unused).
+    pub record_register_values: bool,
+    /// Record conditional branch constraints and input provenance into the
+    /// trace (off by default: zero overhead when unused).
+    pub record_branch_constraints: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -443,6 +562,8 @@ impl Default for RuntimeConfig {
             privileged: false,
             ctx_len: 192,
             stack_limit: 512,
+            record_register_values: false,
+            record_branch_constraints: false,
         }
     }
 }
@@ -459,8 +580,13 @@ pub struct RuntimeInput {
     /// Initial map payloads keyed by (fd, entry index). Missing entries are
     /// zero-initialized to the map's `value_size`.
     pub map_values: BTreeMap<(u32, u64), Vec<u8>>,
+    /// Legacy helper-scalar channels addressed by global call order.
     pub helper_scalars: Vec<u64>,
+    /// Legacy decision channels addressed by global call order.
     pub decisions: Vec<u64>,
+    /// Keyed helper/decision channels addressed by (pc, per-site ordinal).
+    /// A keyed entry takes precedence over the legacy cursor vector.
+    pub keyed_channels: BTreeMap<InputKey, u64>,
 }
 
 impl RuntimeInput {
@@ -472,7 +598,73 @@ impl RuntimeInput {
             map_values: BTreeMap::new(),
             helper_scalars: Vec::new(),
             decisions: Vec::new(),
+            keyed_channels: BTreeMap::new(),
         }
+    }
+
+    /// Set a keyed helper-scalar channel at `(pc, ordinal)`.
+    pub fn set_helper_scalar(&mut self, pc: u32, ordinal: u32, value: u64) {
+        self.keyed_channels
+            .insert(InputKey::HelperScalar { pc, ordinal }, value);
+    }
+
+    /// Set a keyed decision channel at `(pc, ordinal)`.
+    pub fn set_decision(&mut self, pc: u32, ordinal: u32, value: u64) {
+        self.keyed_channels
+            .insert(InputKey::Decision { pc, ordinal }, value);
+    }
+
+    /// Read a keyed channel value without legacy fallback.
+    pub fn keyed(&self, key: InputKey) -> Option<u64> {
+        self.keyed_channels.get(&key).copied()
+    }
+
+    /// Resolve a helper-scalar channel: keyed value first, then the legacy
+    /// cursor vector at `legacy_index`.
+    pub fn resolve_helper_scalar(
+        &self,
+        pc: u32,
+        ordinal: u32,
+        legacy_index: usize,
+    ) -> Option<ResolvedChannel> {
+        let key = InputKey::HelperScalar { pc, ordinal };
+        if let Some(value) = self.keyed_channels.get(&key) {
+            return Some(ResolvedChannel {
+                value: *value,
+                source: ChannelSource::Keyed,
+            });
+        }
+        self.helper_scalars
+            .get(legacy_index)
+            .copied()
+            .map(|value| ResolvedChannel {
+                value,
+                source: ChannelSource::Legacy,
+            })
+    }
+
+    /// Resolve a decision channel: keyed value first, then the legacy
+    /// cursor vector at `legacy_index`.
+    pub fn resolve_decision(
+        &self,
+        pc: u32,
+        ordinal: u32,
+        legacy_index: usize,
+    ) -> Option<ResolvedChannel> {
+        let key = InputKey::Decision { pc, ordinal };
+        if let Some(value) = self.keyed_channels.get(&key) {
+            return Some(ResolvedChannel {
+                value: *value,
+                source: ChannelSource::Keyed,
+            });
+        }
+        self.decisions
+            .get(legacy_index)
+            .copied()
+            .map(|value| ResolvedChannel {
+                value,
+                source: ChannelSource::Legacy,
+            })
     }
 }
 
@@ -1087,6 +1279,250 @@ mod tests {
             "{:?}",
             out.status
         );
+    }
+
+    #[test]
+    fn record_register_values_is_opt_in_and_captures_pre_state() {
+        let prog = vec![
+            BpfInsn::MovReg { dst: 2, src: 1 },
+            BpfInsn::MovImm { dst: 0, imm: 0 },
+            exit(0),
+        ];
+        let mut config = cfg();
+        let out = run_runtime(&prog, &config, &RuntimeInput::baseline(&config));
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        assert!(out.trace.register_values.is_empty());
+
+        config.record_register_values = true;
+        let out = run_runtime(&prog, &config, &RuntimeInput::baseline(&config));
+        assert!(matches!(out.status, RuntimeStatus::Clean));
+        let obs = out.trace.register_values.get(&(0, 1)).expect("r1 at pc 0");
+        assert!(obs.contains(&RegObservation::Ptr {
+            kind: "ctx".into(),
+            offset: 0
+        }));
+        let obs10 = out
+            .trace
+            .register_values
+            .get(&(0, 10))
+            .expect("r10 at pc 0");
+        assert!(obs10.contains(&RegObservation::Ptr {
+            kind: "fp".into(),
+            offset: 0
+        }));
+        // r2 is uninitialized at pc 0 -> not recorded
+        assert!(!out.trace.register_values.contains_key(&(0, 2)));
+        // at pc 1, r2 carries the ctx pointer
+        let obs2 = out.trace.register_values.get(&(1, 2)).expect("r2 at pc 1");
+        assert!(obs2.contains(&RegObservation::Ptr {
+            kind: "ctx".into(),
+            offset: 0
+        }));
+    }
+
+    fn correlated_branch_prog() -> Vec<BpfInsn> {
+        // if ctx0 == 0x42 and ctx8 == ctx0 + 13 then load at map_value + ctx8
+        // (ctx8 = 79 > value_size 8 -> G2). Neither 0x42 nor 0x4f is in the
+        // boundary/pair tables, so only correlated solving can reach it.
+        vec![
+            BpfInsn::LdMem {
+                dst: 2,
+                base: 1,
+                offset: 0,
+                size: MemSize::W,
+                sign_extend: false,
+            },
+            BpfInsn::LdMem {
+                dst: 3,
+                base: 1,
+                offset: 8,
+                size: MemSize::W,
+                sign_extend: false,
+            },
+            BpfInsn::MovReg { dst: 4, src: 2 },
+            BpfInsn::AddImm { dst: 4, imm: 13 },
+            BpfInsn::JneImm {
+                dst: 2,
+                imm: 0x42,
+                offset: 4,
+            },
+            BpfInsn::Jne {
+                dst: 3,
+                src: 4,
+                offset: 3,
+            },
+            BpfInsn::LdMapValue {
+                dst: 5,
+                fd: 1,
+                offset: 0,
+                key_size: 4,
+                value_size: 8,
+            },
+            BpfInsn::AddReg { dst: 5, src: 3 },
+            BpfInsn::LdMem {
+                dst: 0,
+                base: 5,
+                offset: 0,
+                size: MemSize::DW,
+                sign_extend: false,
+            },
+            BpfInsn::MovImm { dst: 0, imm: 0 },
+            exit(0),
+        ]
+    }
+
+    #[test]
+    fn keyed_channels_override_legacy_cursor_by_call_site() {
+        // call helper 5 (unknown scalar) twice at different pcs: r0 = h1 + h2.
+        let prog = vec![
+            BpfInsn::Call { imm: 5 },
+            BpfInsn::MovReg { dst: 6, src: 0 },
+            BpfInsn::Call { imm: 5 },
+            BpfInsn::AddReg { dst: 6, src: 0 },
+            BpfInsn::MovReg { dst: 0, src: 6 },
+            exit(0),
+        ];
+        let config = cfg();
+        let mut input = RuntimeInput::baseline(&config);
+        input.helper_scalars = vec![10, 20];
+        let out = run_runtime(&prog, &config, &input);
+        assert_eq!(out.trace.retval, Some(30));
+        assert_eq!(out.trace.helper_calls, vec![(0, 5), (2, 5)]);
+        // keyed value at the second call site overrides legacy index 1 only.
+        input.set_helper_scalar(2, 0, 99);
+        let out = run_runtime(&prog, &config, &input);
+        assert_eq!(out.trace.retval, Some(109));
+        // keyed value at the first call site overrides legacy index 0.
+        input.set_helper_scalar(0, 0, 7);
+        let out = run_runtime(&prog, &config, &input);
+        assert_eq!(out.trace.retval, Some(106));
+        assert_eq!(
+            input
+                .resolve_helper_scalar(2, 0, 1)
+                .map(|r| (r.value, r.source)),
+            Some((99, ChannelSource::Keyed))
+        );
+        assert_eq!(
+            input
+                .resolve_helper_scalar(9, 0, 1)
+                .map(|r| (r.value, r.source)),
+            Some((20, ChannelSource::Legacy))
+        );
+    }
+
+    #[test]
+    fn branch_constraints_record_operands_and_input_dependencies() {
+        let prog = correlated_branch_prog();
+        let config = RuntimeConfig {
+            record_branch_constraints: true,
+            ..cfg()
+        };
+        let out = run_runtime(&prog, &config, &RuntimeInput::baseline(&config));
+        assert!(matches!(out.status, RuntimeStatus::Clean));
+        assert!(!out.trace.branch_constraints.is_empty());
+        let first = &out.trace.branch_constraints[0];
+        assert_eq!(first.pc, 4);
+        assert_eq!(first.op, BranchOp::Ne);
+        assert!(first.taken);
+        assert!(first.dst_inputs.contains(&InputVar::CtxByte { off: 0 }));
+    }
+
+    #[test]
+    fn concolic_search_solves_multi_field_correlation() {
+        let prog = correlated_branch_prog();
+        let config = cfg();
+        // Boundary enumeration alone (no concolic, no mutation) misses it.
+        let naive = SearchConfig {
+            concolic: false,
+            fuzz_iters: 0,
+            ..SearchConfig::default()
+        };
+        let naive_res = search_runtime(&prog, &config, &naive);
+        assert!(naive_res.violation().is_none());
+
+        let res = search_runtime(&prog, &config, &SearchConfig::default());
+        let violation = res
+            .violation()
+            .expect("concolic search must find correlation");
+        assert_eq!(violation.class, GapClass::G2);
+        let input = res.violating_input.expect("violating input");
+        assert_eq!(&input.ctx[0..4], &0x42u32.to_le_bytes());
+        assert_eq!(&input.ctx[8..12], &0x4fu32.to_le_bytes());
+
+        // Determinism: the same seed/config reproduces the same witness.
+        let again = search_runtime(&prog, &config, &SearchConfig::default());
+        assert_eq!(again.inputs_tried, res.inputs_tried);
+        assert_eq!(again.violating_input, Some(input));
+    }
+
+    #[test]
+    fn concolic_branch_guided_fallback_without_smt() {
+        let prog = correlated_branch_prog();
+        let config = cfg();
+        let search = SearchConfig {
+            use_smt: false,
+            fuzz_iters: 0,
+            ..SearchConfig::default()
+        };
+        let res = search_runtime(&prog, &config, &search);
+        assert_eq!(
+            res.violation().map(|v| v.class),
+            Some(GapClass::G2),
+            "algebraic branch-distance fallback must still explore"
+        );
+    }
+
+    #[test]
+    fn concolic_solves_alu32_truncation_with_signed_compare() {
+        // r2 = ctx0; r2 +=32 1; if (s32)r2 < 100 goto clean;
+        // else map_value + r2 load -> OOB when r2 >= 100.
+        let prog = vec![
+            BpfInsn::LdMem {
+                dst: 2,
+                base: 1,
+                offset: 0,
+                size: MemSize::W,
+                sign_extend: false,
+            },
+            BpfInsn::Add32Imm { dst: 2, imm: 1 },
+            BpfInsn::JsltImm {
+                dst: 2,
+                imm: 100,
+                offset: 4,
+            },
+            BpfInsn::LdMapValue {
+                dst: 3,
+                fd: 1,
+                offset: 0,
+                key_size: 4,
+                value_size: 8,
+            },
+            BpfInsn::AddReg { dst: 3, src: 2 },
+            BpfInsn::LdMem {
+                dst: 0,
+                base: 3,
+                offset: 0,
+                size: MemSize::DW,
+                sign_extend: false,
+            },
+            BpfInsn::MovImm { dst: 0, imm: 0 },
+            BpfInsn::MovImm { dst: 0, imm: 0 },
+            exit(0),
+        ];
+        let config = cfg();
+        let res = search_runtime(&prog, &config, &SearchConfig::default());
+        assert_eq!(
+            res.violation().map(|v| v.class),
+            Some(GapClass::G2),
+            "SMT must invert Add32 + signed comparison"
+        );
+        let input = res.violating_input.expect("input");
+        let loaded = u32::from_le_bytes(input.ctx[0..4].try_into().unwrap());
+        assert!((loaded.wrapping_add(1) as u64) >= 100, "loaded={loaded:#x}");
     }
 }
 

@@ -179,3 +179,116 @@ fn search_is_deterministic() {
     };
     assert_eq!(run(), run());
 }
+
+/// P2-2 deterministic replay: the stored `input.json` artifact (with the
+/// keyed helper/decision channels) re-executes the program and reproduces
+/// the same violation, bit for bit across runs. A clean program replayed
+/// with a valid input is not a finding.
+#[test]
+fn stored_input_replays_the_finding() {
+    let dir = scratch("replay");
+    let prog = write_prog(&dir, "unsafe.bin", &unsafe_stack_write());
+    let out_dir = dir.join("out");
+    let out = Command::new(gap_bin())
+        .args([
+            prog.to_str().unwrap(),
+            "--assume-accept",
+            "--no-fuzz",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{:?}", out.status);
+    let original: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    assert_eq!(original["verdict"], "verifier-runtime-gap");
+    assert_eq!(original["status"], "kernel-accept+runtime-violation");
+    assert!(
+        original["signature"]
+            .as_str()
+            .unwrap()
+            .starts_with("G1|pc="),
+        "signature missing: {}",
+        original["signature"]
+    );
+    let input_path = out_dir.join("input.json");
+    assert!(input_path.exists(), "input.json artifact missing");
+
+    let replay = || {
+        let out = Command::new(gap_bin())
+            .args([
+                prog.to_str().unwrap(),
+                "--assume-accept",
+                "--no-fuzz",
+                "--replay-input",
+                input_path.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+    let (code, stdout) = replay();
+    assert_eq!(code, Some(1), "stored input must reproduce the finding");
+    assert_eq!(
+        replay(),
+        (code, stdout.clone()),
+        "replay must be deterministic"
+    );
+    let replayed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(replayed["replay"], serde_json::Value::Bool(true));
+    assert_eq!(replayed["verdict"], "verifier-runtime-gap");
+    // same violation at the same pc with the same class
+    assert_eq!(
+        replayed["violation"]["class"],
+        original["violation"]["class"]
+    );
+    assert_eq!(replayed["violation"]["pc"], original["violation"]["pc"]);
+    assert_eq!(replayed["input"], original["input"]);
+
+    // a clean program replayed with a valid (all-zero) input is not a
+    // finding: the replay contract is "exit 1 iff the input reproduces"
+    let safe = write_prog(&dir, "safe.bin", &safe_exit());
+    let clean_input = dir.join("clean-input.json");
+    std::fs::write(&clean_input, "{\"ctx_hex\":\"0000\",\"packet_hex\":\"00\"}").unwrap();
+    let out = Command::new(gap_bin())
+        .args([
+            safe.to_str().unwrap(),
+            "--assume-accept",
+            "--no-fuzz",
+            "--replay-input",
+            clean_input.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{:?}", out.status);
+    let clean: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    assert_eq!(clean["replay"], serde_json::Value::Bool(true));
+    assert_eq!(clean["verdict"], "no-gap-found");
+}
+
+#[test]
+fn malformed_replay_input_is_an_error() {
+    let dir = scratch("replay-bad");
+    let prog = write_prog(&dir, "safe.bin", &safe_exit());
+    let bad = dir.join("bad-input.json");
+    std::fs::write(&bad, "{\"ctx_hex\":\"zz\"}").unwrap();
+    let out = Command::new(gap_bin())
+        .args([
+            prog.to_str().unwrap(),
+            "--replay-input",
+            bad.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{:?}", out.status);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("invalid replay input"), "{stderr}");
+}

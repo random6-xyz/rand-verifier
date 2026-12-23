@@ -69,5 +69,63 @@ class ClusterTests(unittest.TestCase):
         self.assertEqual(out["unique_clusters_per_10k"], 0.0)
 
 
+class FunnelKpiTests(unittest.TestCase):
+    """P2-2 gap-funnel summaries get a counter-derived KPI block."""
+
+    def test_funnel_summary_detected(self) -> None:
+        self.assertTrue(kpi.is_funnel_summary({"funnel": "kernel-first"}))
+        self.assertTrue(kpi.is_funnel_summary({"kernel_first": True}))
+        self.assertFalse(kpi.is_funnel_summary({"findings_total": 1}))
+
+    def test_counter_derived_ratios(self) -> None:
+        out = kpi.compute_funnel_kpi(
+            {
+                "funnel": "kernel-first",
+                "programs": 10,
+                "kernel_accept": 5,
+                "violations": 2,
+                "kernel_accept_violations": 2,
+            }
+        )
+        self.assertEqual(out["kernel_accept_yield"], 0.5)
+        self.assertEqual(out["runtime_violation_yield"], 0.4)
+        self.assertEqual(out["confirmation_ratio"], 1.0)
+        # not recoverable from counters alone
+        self.assertIsNone(out["input_search_secs"])
+        self.assertIsNone(out["feature_coverage"])
+        self.assertIsNone(out["false_positive_rate"])
+        self.assertTrue(out["backfilled"])
+
+    def test_zero_denominators_are_null(self) -> None:
+        out = kpi.compute_funnel_kpi(
+            {"funnel": "legacy", "programs": 0, "violations": 0}
+        )
+        self.assertIsNone(out["kernel_accept_yield"])
+        self.assertIsNone(out["runtime_violation_yield"])
+        self.assertIsNone(out["confirmation_ratio"])
+
+    def test_backfill_writes_funnel_kpi(self) -> None:
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            campaign = Path(tmp)
+            summary = {
+                "funnel": "kernel-first",
+                "programs": 4,
+                "kernel_accept": 2,
+                "violations": 1,
+                "kernel_accept_violations": 1,
+            }
+            (campaign / "summary.json").write_text(json.dumps(summary))
+            out = kpi.backfill(campaign, dry_run=False, force=False)
+            self.assertIsNotNone(out)
+            written = json.loads((campaign / "summary.json").read_text())
+            self.assertEqual(written["kpi"]["kernel_accept_yield"], 0.5)
+            self.assertEqual(written["kpi"]["confirmation_ratio"], 1.0)
+            # a second run is a no-op unless --force
+            self.assertIsNone(kpi.backfill(campaign, dry_run=False, force=False))
+
+
 if __name__ == "__main__":
     unittest.main()

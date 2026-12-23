@@ -12,6 +12,14 @@ already on disk:
 - `time_to_first_new_cluster_ms` is not recoverable without timestamps, so
   it is reported as null.
 
+Gap-funnel campaign directories (``gap_campaign`` / ``gap_mine``) are
+backfilled too once ``funnel`` is present in ``summary.json``. Their KPI is
+derived from the counters already on disk (``kernel_accept_yield``,
+``runtime_violation_yield``, ``confirmation_ratio``); the parts that need
+timestamps (search time) or trace sets (feature coverage) are reported as
+null, and the false-positive rate stays null because it is measured against
+the known-good ACCEPT corpus by ``tools/validate-runtime-corpus.py --json``.
+
 Usage:
 
     python3 tools/kpi-backfill.py fuzz-out/kernel-20261029-092421
@@ -67,6 +75,39 @@ def compute_kpi(findings: list[dict], iters: int, surface_total: int) -> dict:
     }
 
 
+def is_funnel_summary(summary: dict) -> bool:
+    """A gap_campaign/gap_mine summary (kernel-first or legacy funnel)."""
+    return "funnel" in summary or "kernel_first" in summary
+
+
+def compute_funnel_kpi(summary: dict) -> dict:
+    """Derive the P2-2 funnel KPI from the counters already on disk.
+
+    Only the counter-derived ratios are recoverable; search time and the
+    trace-based feature coverage need artifacts that pre-P2-2 summaries did
+    not record, and the false-positive rate needs the known-good ACCEPT
+    corpus (``tools/validate-runtime-corpus.py --json``).
+    """
+    programs = int(summary.get("programs") or 0)
+    kernel_accept = int(summary.get("kernel_accept") or 0)
+    violations = int(summary.get("violations") or 0)
+    kernel_accept_violations = int(summary.get("kernel_accept_violations") or 0)
+    return {
+        "kernel_accept_yield": (kernel_accept / programs) if programs else None,
+        "runtime_violation_yield": (
+            kernel_accept_violations / kernel_accept if kernel_accept else None
+        ),
+        "feature_coverage": None,
+        "input_search_secs": None,
+        "input_search_ms_per_candidate": None,
+        "confirmation_ratio": (
+            kernel_accept_violations / violations if violations else None
+        ),
+        "false_positive_rate": None,
+        "backfilled": True,
+    }
+
+
 def read_findings(campaign: Path) -> list[dict]:
     out = []
     findings_dir = campaign / "findings"
@@ -107,10 +148,13 @@ def backfill(campaign: Path, dry_run: bool, force: bool) -> dict | None:
     summary = json.loads(summary_path.read_text())
     if "kpi" in summary and not force:
         return None
-    findings = read_findings(campaign)
-    iters = int(summary.get("iters") or 0)
-    surface_total = sum((summary.get("surface_gaps") or {}).values())
-    kpi = compute_kpi(findings, iters, surface_total)
+    if is_funnel_summary(summary):
+        kpi = compute_funnel_kpi(summary)
+    else:
+        findings = read_findings(campaign)
+        iters = int(summary.get("iters") or 0)
+        surface_total = sum((summary.get("surface_gaps") or {}).values())
+        kpi = compute_kpi(findings, iters, surface_total)
     summary["kpi"] = kpi
     if not dry_run:
         summary_path.write_text(json.dumps(summary, indent=2) + "\n")
@@ -139,6 +183,22 @@ def main() -> int:
         kpi = backfill(campaign, args.dry_run, args.force)
         if kpi is None:
             print(f"{str(campaign):<44}{'(already has kpi)':>32}")
+            continue
+        if "kernel_accept_yield" in kpi:
+            yield_text = (
+                f"{kpi['kernel_accept_yield']:.3f}"
+                if kpi["kernel_accept_yield"] is not None
+                else "n/a"
+            )
+            confirm_text = (
+                f"{kpi['confirmation_ratio']:.3f}"
+                if kpi["confirmation_ratio"] is not None
+                else "n/a"
+            )
+            print(
+                f"{str(campaign):<44}(funnel) accept_yield={yield_text} "
+                f"confirmation_ratio={confirm_text}"
+            )
             continue
         print(
             f"{str(campaign):<44}"

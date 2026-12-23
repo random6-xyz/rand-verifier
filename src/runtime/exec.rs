@@ -4,22 +4,90 @@
 //! definedness and explicit pointer provenance. Every memory access is
 //! validated before it happens; the first violation is returned with its
 //! pc, region, offset, width and value provenance.
+//!
+//! Surface notes (reviewed, deliberately not modeled here — a program that
+//! uses one of them reports [`RuntimeStatus::Unsupported`], never a
+//! guessed verdict):
+//!
+//! - `may_goto` / open-coded iterators: `BPF_JCOND` selector 0 is rejected
+//!   at decode time (`src/insn.rs`), so no runtime representation exists.
+//!   Open-coded iterator kfuncs (`bpf_iter_*`) are likewise outside the
+//!   verified kfunc table; unbounded `may_goto` loops would also need the
+//!   verifier's convergence bookkeeping the runtime does not track.
+//! - callbacks (`BPF_PSEUDO_FUNC` ldimm64 + `bpf_loop`/`bpf_for_each_map_elem`
+//!   function arguments): the decoder does not produce a function pointer
+//!   value, so callback helper ids stay unknown helpers (unsupported).
+//! - arenas (`BPF_MAP_TYPE_ARENA`, `BPF_ADDR_SPACE_CAST`): no map type or
+//!   address-space cast exists in the model.
+//! - BTF pointer field access (`check_ptr_to_btf_access`): a BTF object
+//!   pointer is only valid as a kfunc argument; dereferencing it is
+//!   unsupported (the kernel allows it only for privileged programs —
+//!   `allow_ptr_leaks`, CAP_PERFMON/CAP_SYS_ADMIN).
+//! - verifier rewrites and speculative sanitization: the runtime executes
+//!   the *pre-rewrite* program. The kernel's `bpf_obj_new`→`_impl` rewrite,
+//!   the `may_goto`/unwind bookkeeping and the ALU sanitization inserted by
+//!   `sanitize_ptr_alu()` change the executed instruction stream/values, so
+//!   a model-only violation at a sanitized pointer arithmetic site still
+//!   needs the kernel column (or `xlated_prog_insns`) for confirmation.
+//! - exceptions: the `unwind_goto`/`unwind_exit` instructions are modeled
+//!   (see `step`); `bpf_throw` is a kfunc outside the verified table, so a
+//!   throw path is unsupported rather than modeled.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::env::MapInfo;
 use crate::exec::{AluOp, AluWidth, alu_const32, alu_const64, branch_target};
-use crate::helper::{ArgType, helper_prototype};
+use crate::helper::{
+    ArgType, KfuncArgKind, KfuncOp, KfuncReturnKind, helper_prototype, kfunc_prototype,
+    kfunc_runtime_contract,
+};
 use crate::insn::{BpfInsn, Jmp32Op, MulHigh, disassemble};
+use crate::prog_type::ProgType;
 use crate::state::{MAX_CALL_FRAMES, NUM_REGS};
 
 /// Upper bound of a JIT stack frame (`MAX_BPF_STACK_JIT = 2048` on
 /// bpf-next x86_64); the active bound is `RuntimeConfig::stack_limit`.
 const MAX_STACK_SIZE: usize = 2048;
 
+/// Cap on distinct recorded values per (pc, register) to bound loops.
+const MAX_REGISTER_OBSERVATIONS: usize = 64;
+
+/// Errno values the dynptr/ringbuf helpers return (`include/uapi/asm-generic/errno-base.h`).
+const EINVAL: u64 = -22i64 as u64;
+const E2BIG: u64 = -7i64 as u64;
+
+/// Modelled ring buffer capacity: reservations above it fail like a full
+/// ring. The runtime does not know the map's real ring size.
+const RINGBUF_MODEL_CAPACITY: u64 = 1 << 20;
+
+/// `DYNPTR_MAX_SIZE` (`kernel/bpf/helpers.c`): the upper 8 bits of the
+/// dynptr size are reserved.
+const DYNPTR_MAX_SIZE: u64 = (1 << 24) - 1;
+
+/// `struct __sk_buff` packet pointer fields (`include/uapi/linux/bpf.h`).
+const SKB_DATA_OFF: i32 = 76;
+const SKB_DATA_END_OFF: i32 = 80;
+/// `struct xdp_md` packet pointer fields.
+const XDP_DATA_OFF: i32 = 0;
+const XDP_DATA_END_OFF: i32 = 4;
+
+/// Namespace tag for BTF object identities carried in the `MapObject`
+/// pointer region. `PtrRegion` is the shared report/trace vocabulary and is
+/// deliberately not extended for this runtime-only identity; real map fds
+/// are small positive integers, so the tagged range is unambiguous.
+/// Object pointers are never handed to map helpers or dereferenced (see
+/// `load_value`/`store_value`/`map_arg`), which keeps the reuse contained.
+const BTF_OBJECT_FD_TAG: u32 = 0xf000_0000;
+const BTF_OBJECT_FD_MASK: u32 = 0x0fff_ffff;
+
+/// Bound on the runtime BTF object table (each seeded kptr slot creates at
+/// most one object, so the table stays bounded by program size).
+const MAX_BTF_OBJECTS: usize = 64;
+
+use super::solve::{MAX_BRANCHES, SymState, SymVal};
 use super::{
-    GapClass, Origin, Ptr, PtrRegion, RtValue, RuntimeConfig, RuntimeInput, RuntimeOutcome,
-    RuntimeStatus, TraceSummary, Violation,
+    BranchConstraint, BranchOp, GapClass, Origin, Ptr, PtrRegion, RegObservation, RtValue,
+    RuntimeConfig, RuntimeInput, RuntimeOutcome, RuntimeStatus, TraceSummary, Violation,
 };
 
 type R<T> = Result<T, ExecError>;
@@ -71,18 +139,59 @@ struct RingSlice {
     released: bool,
 }
 
+/// A dynptr over a local memory range. `valid == false` records the empty
+/// dynptr a failed `bpf_dynptr_from_mem` leaves behind (`bpf_dynptr_set_null`):
+/// later dynptr helpers then return `-EINVAL` instead of a contract violation.
 #[derive(Clone, Copy)]
 struct DynptrSlot {
-    /// Pointer to the start of the dynptr range (a map value pointer with
-    /// its offset).
+    /// Pointer to the start of the dynptr range (a map value, map slice or
+    /// stack pointer with its offset).
     target: Ptr,
     len: u32,
+    valid: bool,
+}
+
+/// Identity of a dynptr stack slot: (call frame, r10-relative offset).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct DynptrKey {
+    frame: u8,
+    offset: i64,
+}
+
+/// Identity of an issued `bpf_dynptr_data` slice (the `MapSlice` region
+/// payload) so the slice can be invalidated with its dynptr.
+type SliceKey = (u32, u64, i64, u32);
+
+/// A referenced kernel object (`PTR_TO_BTF_ID`) tracked by the runtime
+/// kfunc contracts. `refs` counts the owning references handed out to the
+/// program or parked in a map kptr field; `0` means the object was freed.
+#[derive(Clone, Copy)]
+struct BtfObject {
+    refs: u32,
+}
+
+/// A kptr field the program exchanged through `bpf_kptr_xchg`. Maps persist
+/// across program runs, so a slot may already hold an object before the
+/// first exchange; the runtime seeds that initial state from the decision
+/// channel of the first call at the slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum KptrKey {
+    MapValue { fd: u32, index: u64, off: i64 },
+    Stack { frame: u8, off: i64 },
 }
 
 struct Memory {
     cells: BTreeMap<(u32, u64), MapCell>,
     ring: Vec<RingSlice>,
-    dynptrs: HashMap<(u8, i64), DynptrSlot>,
+    dynptrs: HashMap<DynptrKey, DynptrSlot>,
+    /// Slices issued from each dynptr slot (invalidated with the slot).
+    dynptr_slices: HashMap<DynptrKey, Vec<SliceKey>>,
+    /// Slices whose producing dynptr died (a stack overwrite or a callee
+    /// frame teardown); any access through them is a lifetime violation.
+    invalid_slices: HashSet<SliceKey>,
+    kptr_slots: HashMap<KptrKey, Option<u32>>,
+    objects: HashMap<u32, BtfObject>,
+    next_object: u32,
 }
 
 impl Memory {
@@ -91,6 +200,11 @@ impl Memory {
             cells: BTreeMap::new(),
             ring: Vec::new(),
             dynptrs: HashMap::new(),
+            dynptr_slices: HashMap::new(),
+            invalid_slices: HashSet::new(),
+            kptr_slots: HashMap::new(),
+            objects: HashMap::new(),
+            next_object: 0,
         }
     }
 }
@@ -108,12 +222,37 @@ struct Exec<'a> {
     mem: Memory,
     scalar_cursor: usize,
     decision_cursor: usize,
+    helper_scalar_ordinals: HashMap<u32, u32>,
+    decision_ordinals: HashMap<u32, u32>,
     visits: HashMap<u32, usize>,
     trace: TraceSummary,
+    sym: Option<SymState>,
+    call_sym: Option<SymVal>,
+    last_decision_sym: Option<SymVal>,
 }
 
 /// Run one deterministic execution.
 pub(super) fn run(prog: &[BpfInsn], cfg: &RuntimeConfig, input: &RuntimeInput) -> RuntimeOutcome {
+    let collect = cfg.record_branch_constraints;
+    run_inner(prog, cfg, input, collect).0
+}
+
+/// Run one execution while collecting a symbolic path trace (used by the
+/// concolic/constraint-guided search even when trace recording is off).
+pub(super) fn run_with_symbolic(
+    prog: &[BpfInsn],
+    cfg: &RuntimeConfig,
+    input: &RuntimeInput,
+) -> (RuntimeOutcome, Option<super::solve::PathTrace>) {
+    run_inner(prog, cfg, input, true)
+}
+
+fn run_inner(
+    prog: &[BpfInsn],
+    cfg: &RuntimeConfig,
+    input: &RuntimeInput,
+    collect_sym: bool,
+) -> (RuntimeOutcome, Option<super::solve::PathTrace>) {
     let mut regs = [None; NUM_REGS];
     regs[1] = Some(RtValue::Ptr(Ptr::new(PtrRegion::Ctx, 0)));
     regs[10] = Some(RtValue::Ptr(Ptr::new(PtrRegion::Stack { frame: 0 }, 0)));
@@ -130,8 +269,13 @@ pub(super) fn run(prog: &[BpfInsn], cfg: &RuntimeConfig, input: &RuntimeInput) -
         mem: Memory::new(),
         scalar_cursor: 0,
         decision_cursor: 0,
+        helper_scalar_ordinals: HashMap::new(),
+        decision_ordinals: HashMap::new(),
         visits: HashMap::new(),
         trace: TraceSummary::default(),
+        sym: collect_sym.then(SymState::new),
+        call_sym: None,
+        last_decision_sym: None,
     };
     let status = ex.execute();
     if matches!(status, RuntimeStatus::Clean) {
@@ -139,15 +283,166 @@ pub(super) fn run(prog: &[BpfInsn], cfg: &RuntimeConfig, input: &RuntimeInput) -
             ex.trace.map_writes.insert(*key, cell.bytes.clone());
         }
     }
-    RuntimeOutcome {
-        status,
-        trace: ex.trace,
+    let path = ex.sym.take().map(|sym| sym.finish());
+    (
+        RuntimeOutcome {
+            status,
+            trace: ex.trace,
+        },
+        path,
+    )
+}
+
+fn rtv_parts(value: RtValue) -> (u64, Origin) {
+    match value {
+        RtValue::Scalar { bits, origin, .. } => (bits, origin),
+        RtValue::Ptr(p) => (p.bits(), p.origin),
+    }
+}
+
+/// A BTF object pointer value: the tagged `MapObject` region carries the
+/// runtime object identity.
+fn btf_object_ptr(id: u32, origin: Origin) -> RtValue {
+    RtValue::Ptr(Ptr {
+        region: PtrRegion::MapObject {
+            fd: BTF_OBJECT_FD_TAG | (id & BTF_OBJECT_FD_MASK),
+        },
+        offset: 0,
+        origin,
+    })
+}
+
+/// Decode a runtime BTF object identity from a pointer value (`None` for
+/// every genuine map/stack/packet pointer).
+fn btf_object_id(ptr: Ptr) -> Option<u32> {
+    match ptr.region {
+        PtrRegion::MapObject { fd } if fd & BTF_OBJECT_FD_TAG == BTF_OBJECT_FD_TAG => {
+            Some(fd & BTF_OBJECT_FD_MASK)
+        }
+        _ => None,
+    }
+}
+
+/// A value produced by a kfunc (`Origin::Helper` carrying the BTF id).
+fn kfunc_value(bits: u64, btf_id: i32, pc: u32) -> RtValue {
+    RtValue::scalar(bits, Origin::Helper { id: btf_id, pc })
+}
+
+/// A genuine map object pointer (kernel CONST_PTR_TO_MAP). A BTF object
+/// identity shares the `MapObject` region for encoding reasons and is not a
+/// map.
+fn is_map_object_pointer(value: RtValue) -> bool {
+    match value {
+        RtValue::Ptr(p) => {
+            matches!(p.region, PtrRegion::MapObject { .. }) && btf_object_id(p).is_none()
+        }
+        RtValue::Scalar { .. } => false,
+    }
+}
+
+/// A writable local memory buffer for `bpf_dynptr_from_mem`
+/// (ARG_PTR_TO_UNINIT_MEM): a map value or the BPF stack.
+fn is_dynptr_buffer_pointer(value: RtValue) -> bool {
+    matches!(
+        value,
+        RtValue::Ptr(Ptr {
+            region: PtrRegion::MapValue { .. } | PtrRegion::Stack { .. },
+            ..
+        })
+    )
+}
+
+fn next_ordinal(map: &mut HashMap<u32, u32>, pc: u32) -> u32 {
+    let entry = map.entry(pc).or_insert(0);
+    let ordinal = *entry;
+    *entry += 1;
+    ordinal
+}
+
+fn ptr_region_kind(region: PtrRegion) -> &'static str {
+    match region {
+        PtrRegion::Stack { .. } => "fp",
+        PtrRegion::Ctx => "ctx",
+        PtrRegion::MapObject { fd } if fd & BTF_OBJECT_FD_TAG == BTF_OBJECT_FD_TAG => "btf_object",
+        PtrRegion::MapObject { .. } => "map_object",
+        PtrRegion::MapValue { .. } => "map_value",
+        PtrRegion::MapSlice { .. } => "map_slice",
+        PtrRegion::Packet => "pkt",
+        PtrRegion::Ringbuf { .. } => "ringbuf",
+    }
+}
+
+/// A packet pointer field of the program type's context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CtxPacketField {
+    /// `__sk_buff.data` / `xdp_md.data`: the packet start.
+    Data,
+    /// `__sk_buff.data_end` / `xdp_md.data_end`: one past the packet.
+    DataEnd,
+}
+
+/// Resolve a context read to a packet pointer field. Mirrors the kernel's
+/// `is_valid_access` rules the runtime understands:
+///
+/// - `bpf_skb_is_valid_access` (`net/core/filter.c`) for the
+///   `struct __sk_buff` types: `data`/`data_end` are only readable with
+///   their natural 4-byte width (the `size != size_default` arm rejects
+///   everything else);
+/// - `xdp_is_valid_access`: `xdp_md.data`/`data_end` are 4-byte fields.
+///
+/// `data_meta` (`__sk_buff` 140, `xdp_md` 8) and `sk` are pointer-typed as
+/// well but have no packet-range meaning the runtime could represent, so
+/// they stay unmodeled (the `ctx` table reports the surface gap).
+fn ctx_packet_field(prog_type: ProgType, off: i32, size: usize) -> Option<CtxPacketField> {
+    if size != 4 {
+        return None;
+    }
+    match prog_type {
+        ProgType::SocketFilter | ProgType::SchedCls | ProgType::SchedAct | ProgType::CgroupSkb => {
+            match off {
+                SKB_DATA_OFF => Some(CtxPacketField::Data),
+                SKB_DATA_END_OFF => Some(CtxPacketField::DataEnd),
+                _ => None,
+            }
+        }
+        ProgType::Xdp => match off {
+            XDP_DATA_OFF => Some(CtxPacketField::Data),
+            XDP_DATA_END_OFF => Some(CtxPacketField::DataEnd),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
 impl Exec<'_> {
     fn curframe(&self) -> u8 {
         (self.frames.len() - 1) as u8
+    }
+
+    /// Snapshot all initialized registers at `pc` into the trace before the
+    /// instruction executes (the verifier's pre-state for this pc).
+    fn record_register_values(&mut self, pc: u32) {
+        for reg in 0..NUM_REGS {
+            let Some(value) = self.regs[reg] else {
+                continue;
+            };
+            let obs = match value {
+                RtValue::Scalar { defined: false, .. } => RegObservation::Poison,
+                RtValue::Scalar { bits, .. } => RegObservation::Scalar(bits),
+                RtValue::Ptr(p) => RegObservation::Ptr {
+                    kind: ptr_region_kind(p.region).to_string(),
+                    offset: p.offset,
+                },
+            };
+            let set = self
+                .trace
+                .register_values
+                .entry((pc, reg as u8))
+                .or_default();
+            if set.len() < MAX_REGISTER_OBSERVATIONS || set.contains(&obs) {
+                set.insert(obs);
+            }
+        }
     }
 
     fn execute(&mut self) -> RuntimeStatus {
@@ -172,6 +467,9 @@ impl Exec<'_> {
             self.trace.pcs.insert(pc);
             if let Some(prev_pc) = prev {
                 self.trace.edges.insert((prev_pc, pc));
+            }
+            if self.cfg.record_register_values {
+                self.record_register_values(pc);
             }
             match self.step(pc, insn) {
                 Ok(Step::Next(next)) => {
@@ -290,6 +588,192 @@ impl Exec<'_> {
 
     fn write_reg(&mut self, reg: u8, value: RtValue) {
         self.regs[reg as usize] = Some(value);
+        if let Some(sym) = &mut self.sym {
+            sym.set_reg(reg, None);
+        }
+    }
+
+    fn set_sym_reg(&mut self, reg: u8, value: Option<SymVal>) {
+        if let Some(sym) = &mut self.sym {
+            sym.set_reg(reg, value);
+        }
+    }
+
+    fn sym_reg(&self, reg: u8) -> Option<SymVal> {
+        self.sym.as_ref().and_then(|sym| sym.reg(reg))
+    }
+
+    fn sym_const(&self, value: u64) -> Option<SymVal> {
+        self.sym.as_ref().map(|_| SymState::constant_value(value))
+    }
+
+    fn sym_load(
+        &mut self,
+        base: RtValue,
+        insn_off: i64,
+        size: usize,
+        sign_extend: bool,
+    ) -> Option<SymVal> {
+        self.sym.as_ref()?;
+        let RtValue::Ptr(p) = base else {
+            return None;
+        };
+        match p.region {
+            PtrRegion::Stack { frame } => {
+                let off = p.offset + insn_off;
+                let b = off + self.cfg.stack_limit as i64;
+                if b < 0 {
+                    return None;
+                }
+                self.sym
+                    .as_ref()
+                    .and_then(|sym| sym.stack_load(frame, b as usize, size, sign_extend))
+            }
+            PtrRegion::Ctx => {
+                let field_off = p.offset + insn_off;
+                if field_off < i32::MIN as i64 || field_off > i32::MAX as i64 {
+                    return None;
+                }
+                self.sym
+                    .as_mut()
+                    .map(|sym| sym.ctx_load(field_off as i32, size))
+            }
+            PtrRegion::MapValue { fd, index } => {
+                let map_off = p.offset + insn_off;
+                self.sym
+                    .as_mut()
+                    .map(|sym| sym.map_load(fd, index, map_off, size, sign_extend))
+            }
+            PtrRegion::MapSlice {
+                fd,
+                index,
+                base: slice_base,
+                ..
+            } => {
+                let map_off = slice_base + p.offset + insn_off;
+                self.sym
+                    .as_mut()
+                    .map(|sym| sym.map_load(fd, index, map_off, size, sign_extend))
+            }
+            PtrRegion::Packet => {
+                let off = p.offset + insn_off;
+                self.sym.as_mut().map(|sym| sym.packet_load(off, size))
+            }
+            PtrRegion::Ringbuf { .. } | PtrRegion::MapObject { .. } => None,
+        }
+    }
+
+    fn sym_store(&mut self, base: RtValue, insn_off: i64, size: usize, value: Option<SymVal>) {
+        if self.sym.is_none() {
+            return;
+        }
+        let RtValue::Ptr(p) = base else {
+            return;
+        };
+        match p.region {
+            PtrRegion::Stack { frame } => {
+                let off = p.offset + insn_off;
+                let b = off + self.cfg.stack_limit as i64;
+                if b >= 0
+                    && let Some(sym) = &mut self.sym
+                {
+                    sym.stack_store(frame, b as usize, size, value.as_ref());
+                }
+            }
+            PtrRegion::MapValue { fd, index } => {
+                let map_off = p.offset + insn_off;
+                if let Some(sym) = &mut self.sym {
+                    sym.map_store(fd, index, map_off, size, value.as_ref());
+                }
+            }
+            PtrRegion::MapSlice {
+                fd,
+                index,
+                base: slice_base,
+                ..
+            } => {
+                let map_off = slice_base + p.offset + insn_off;
+                if let Some(sym) = &mut self.sym {
+                    sym.map_store(fd, index, map_off, size, value.as_ref());
+                }
+            }
+            PtrRegion::Packet => {
+                let off = p.offset + insn_off;
+                if let Some(sym) = &mut self.sym {
+                    sym.packet_store(off, size, value.as_ref());
+                }
+            }
+            PtrRegion::Ctx | PtrRegion::Ringbuf { .. } | PtrRegion::MapObject { .. } => {}
+        }
+    }
+
+    fn sym_stack_value(&self, value: RtValue, size: usize) -> Option<SymVal> {
+        let sym = self.sym.as_ref()?;
+        let RtValue::Ptr(Ptr {
+            region: PtrRegion::Stack { frame },
+            offset,
+            ..
+        }) = value
+        else {
+            return None;
+        };
+        let b = offset + self.cfg.stack_limit as i64;
+        if b < 0 {
+            return None;
+        }
+        sym.stack_bytes(frame, b as usize, size)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_branch(
+        &mut self,
+        pc: u32,
+        op: BranchOp,
+        width: u32,
+        dst_reg: u8,
+        dst_value: u64,
+        dst_origin: Origin,
+        dst_sym: Option<SymVal>,
+        src_reg: Option<u8>,
+        src_value: u64,
+        src_origin: Origin,
+        src_sym: Option<SymVal>,
+        taken: bool,
+        offset: i16,
+    ) {
+        if self.sym.is_none() || self.trace.branch_constraints.len() >= MAX_BRANCHES {
+            return;
+        }
+        let target = branch_target(pc, offset);
+        let fallthrough = pc + 1;
+        let dst_inputs = match &dst_sym {
+            Some(sym) => sym.deps.clone(),
+            None => super::solve::origin_inputs(dst_origin, width),
+        };
+        let src_inputs = match &src_sym {
+            Some(sym) => sym.deps.clone(),
+            None => super::solve::origin_inputs(src_origin, width),
+        };
+        let meta = BranchConstraint {
+            pc,
+            op,
+            width,
+            dst_reg,
+            dst_value,
+            dst_origin,
+            dst_inputs,
+            src_reg,
+            src_value,
+            src_origin,
+            src_inputs,
+            taken,
+            target,
+            fallthrough,
+        };
+        self.trace.branch_constraints.push(meta.clone());
+        if let Some(sym) = self.sym.as_mut() {
+            sym.record_branch(meta, dst_sym.as_ref(), src_sym.as_ref());
+        }
     }
 
     // ── memory helpers ─────────────────────────────────────────────────────
@@ -438,6 +922,9 @@ impl Exec<'_> {
                 }
             }
         }
+        // A stack write over a dynptr slot ends that dynptr's lifetime
+        // (kernel `destroy_if_dynptr_stack_slot`).
+        self.invalidate_dynptrs_in_stack_range(frame, b, size);
         Ok(())
     }
 
@@ -487,9 +974,7 @@ impl Exec<'_> {
         // number") and yields an unknown scalar; unprivileged rejects it.
         let first = b / 8;
         let last = (b + size - 1) / 8;
-        if !self.cfg.privileged
-            && (first..=last).any(|slot| frame_mem.slot_ptrs[slot].is_some())
-        {
+        if !self.cfg.privileged && (first..=last).any(|slot| frame_mem.slot_ptrs[slot].is_some()) {
             return Err(self.viol(
                 pc,
                 insn,
@@ -583,7 +1068,13 @@ impl Exec<'_> {
         // privileged (CAP_PERFMON / allow_uninit_stack): uninitialized stack
         // bytes passed to helpers are accepted and read as residue (zero).
         let out = (b..b + size)
-            .map(|i| if frame_mem.defined[i] { frame_mem.bytes[i] } else { 0 })
+            .map(|i| {
+                if frame_mem.defined[i] {
+                    frame_mem.bytes[i]
+                } else {
+                    0
+                }
+            })
             .collect();
         Ok(out)
     }
@@ -639,6 +1130,7 @@ impl Exec<'_> {
         for slot in first..=last {
             frame_mem.slot_ptrs[slot] = None;
         }
+        self.invalidate_dynptrs_in_stack_range(frame, b, bytes.len());
         Ok(())
     }
 
@@ -660,6 +1152,29 @@ impl Exec<'_> {
                 return Err(self.unsupported(pc, "map access through a non-map pointer"));
             }
         };
+        // A slice handed out by `bpf_dynptr_data` dies with its dynptr (a
+        // stack overwrite of the slot or a callee frame teardown). The
+        // verifier rejects such a program; the runtime keeps the lifetime
+        // explicit so a model-only path does not silently succeed.
+        if let PtrRegion::MapSlice {
+            fd,
+            index,
+            base,
+            len,
+        } = ptr.region
+            && self.mem.invalid_slices.contains(&(fd, index, base, len))
+        {
+            return Err(self.viol(
+                pc,
+                insn,
+                GapClass::G4,
+                format!("map-slice[fd={fd},index={index}]"),
+                base + ptr.offset + insn_off,
+                size as u32,
+                "access through a dynptr slice whose dynptr is no longer live",
+                ptr.origin,
+            ));
+        }
         if !self.cfg.maps.contains_key(&map_fd) {
             return Err(self.unsupported(
                 pc,
@@ -804,19 +1319,28 @@ impl Exec<'_> {
         value: RtValue,
     ) -> R<()> {
         let (fd, index, map_off, _) = self.map_resolve(pc, insn, ptr, insn_off, size, true)?;
-        if let RtValue::Ptr(p) = value
-            && !self.cfg.privileged
-        {
-            return Err(self.viol(
-                pc,
-                insn,
-                GapClass::G3,
-                format!("map-value[fd={fd},index={index}]"),
-                map_off,
-                size as u32,
-                "pointer value stored into map memory (pointer leak)",
-                p.origin,
-            ));
+        if let RtValue::Ptr(p) = value {
+            if btf_object_id(p).is_some() {
+                // A BTF object reference cannot be parked in plain map
+                // memory; the kernel only allows it through a map's kptr
+                // record field (`bpf_kptr_xchg`), which is modeled there.
+                return Err(self.unsupported(
+                    pc,
+                    "store of a BTF object pointer into map value memory not modeled",
+                ));
+            }
+            if !self.cfg.privileged {
+                return Err(self.viol(
+                    pc,
+                    insn,
+                    GapClass::G3,
+                    format!("map-value[fd={fd},index={index}]"),
+                    map_off,
+                    size as u32,
+                    "pointer value stored into map memory (pointer leak)",
+                    p.origin,
+                ));
+            }
         }
         let bits = value.bits();
         let src = bits.to_le_bytes();
@@ -869,36 +1393,24 @@ impl Exec<'_> {
             ));
         }
         let field_off = field_off_i64 as i32;
-        // Packet pointer fields: the verifier turns these loads into
-        // PTR_TO_PACKET; the runtime hands out packet-relative pointers.
-        let skb = matches!(
-            self.cfg.prog_type,
-            crate::prog_type::ProgType::SocketFilter
-                | crate::prog_type::ProgType::SchedCls
-                | crate::prog_type::ProgType::SchedAct
-                | crate::prog_type::ProgType::CgroupSkb
-        );
-        if skb && size == 4 {
-            if field_off == 76 {
-                self.trace.ctx_reads.insert((field_off, size as u32));
-                return Ok(RtValue::Ptr(Ptr::new(PtrRegion::Packet, 0)));
-            }
-            if field_off == 80 {
-                self.trace.ctx_reads.insert((field_off, size as u32));
-                let end = self.packet.len() as i64;
-                return Ok(RtValue::Ptr(Ptr::new(PtrRegion::Packet, end)));
-            }
-        }
-        if matches!(self.cfg.prog_type, crate::prog_type::ProgType::Xdp) && size == 4 {
-            if field_off == 0 {
-                self.trace.ctx_reads.insert((field_off, size as u32));
-                return Ok(RtValue::Ptr(Ptr::new(PtrRegion::Packet, 0)));
-            }
-            if field_off == 4 {
-                self.trace.ctx_reads.insert((field_off, size as u32));
-                let end = self.packet.len() as i64;
-                return Ok(RtValue::Ptr(Ptr::new(PtrRegion::Packet, end)));
-            }
+        // Packet pointer fields turn into PTR_TO_PACKET register values in
+        // the kernel; the runtime hands out packet-relative pointers whose
+        // offset carries the packet-bounds meaning (`data` = 0,
+        // `data_end` = packet length) and whose provenance is the ctx read.
+        if let Some(field) = ctx_packet_field(self.cfg.prog_type, field_off, size) {
+            self.trace.ctx_reads.insert((field_off, size as u32));
+            let offset = match field {
+                CtxPacketField::Data => 0,
+                CtxPacketField::DataEnd => self.packet.len() as i64,
+            };
+            return Ok(RtValue::Ptr(Ptr {
+                region: PtrRegion::Packet,
+                offset,
+                origin: Origin::Ctx {
+                    off: field_off,
+                    size: size as u32,
+                },
+            }));
         }
         match crate::ctx::read(self.cfg.prog_type, field_off, size as u32) {
             Ok(crate::ctx::CtxAccess::Scalar) => {
@@ -1165,6 +1677,12 @@ impl Exec<'_> {
                 PtrRegion::Packet => self.packet_load(pc, insn, p, insn_off, size),
                 PtrRegion::Ringbuf { .. } => self.ring_load(pc, insn, p, insn_off, size),
                 PtrRegion::MapObject { fd } => {
+                    if btf_object_id(p).is_some() {
+                        return Err(self.unsupported(
+                            pc,
+                            "read through a BTF object pointer (field access not modeled)",
+                        ));
+                    }
                     // Privileged programs may read `struct bpf_map` fields
                     // through a map pointer (`check_ptr_to_map_access` is gated
                     // on allow_ptr_leaks and read-only). Model the field value
@@ -1236,16 +1754,24 @@ impl Exec<'_> {
                 }
                 PtrRegion::Packet => self.packet_store(pc, insn, p, insn_off, size, value),
                 PtrRegion::Ringbuf { .. } => self.ring_store(pc, insn, p, insn_off, size, value),
-                PtrRegion::MapObject { fd } => Err(self.viol(
-                    pc,
-                    insn,
-                    GapClass::G3,
-                    format!("map-object[fd={fd}]"),
-                    p.offset,
-                    size as u32,
-                    "store through a map object pointer",
-                    p.origin,
-                )),
+                PtrRegion::MapObject { fd } => {
+                    if btf_object_id(p).is_some() {
+                        return Err(self.unsupported(
+                            pc,
+                            "write through a BTF object pointer (field access not modeled)",
+                        ));
+                    }
+                    Err(self.viol(
+                        pc,
+                        insn,
+                        GapClass::G3,
+                        format!("map-object[fd={fd}]"),
+                        p.offset,
+                        size as u32,
+                        "store through a map object pointer",
+                        p.origin,
+                    ))
+                }
             },
         }
     }
@@ -1269,26 +1795,40 @@ impl Exec<'_> {
         match insn {
             BpfInsn::MovImm { dst, imm } => {
                 self.check_reg(pc, *dst)?;
-                self.write_reg(*dst, RtValue::scalar(*imm as i64 as u64, Origin::Const));
+                let bits = *imm as i64 as u64;
+                let sym = self.sym_const(bits);
+                self.write_reg(*dst, RtValue::scalar(bits, Origin::Const));
+                self.set_sym_reg(*dst, sym);
                 Ok(Step::Next(pc + 1))
             }
             BpfInsn::Mov32Imm { dst, imm } => {
                 self.check_reg(pc, *dst)?;
-                self.write_reg(*dst, RtValue::scalar(*imm as u32 as u64, Origin::Alu32));
+                let bits = *imm as u32 as u64;
+                let sym = self.sym_const(bits);
+                self.write_reg(*dst, RtValue::scalar(bits, Origin::Alu32));
+                self.set_sym_reg(*dst, sym);
                 Ok(Step::Next(pc + 1))
             }
             BpfInsn::MovReg { dst, src } => {
                 self.check_reg(pc, *dst)?;
                 let v = self.read_reg(pc, insn, *src)?;
+                let sym = self.sym_reg(*src);
                 self.write_reg(*dst, v);
+                self.set_sym_reg(*dst, sym);
                 Ok(Step::Next(pc + 1))
             }
             BpfInsn::Mov32Reg { dst, src } => {
                 self.check_reg(pc, *dst)?;
                 let v = self.read_reg(pc, insn, *src)?;
+                let src_sym = self.sym_reg(*src);
+                let sym = match (&src_sym, &self.sym) {
+                    (Some(s), Some(st)) => Some(st.mov32(s)),
+                    _ => None,
+                };
                 match v {
                     RtValue::Scalar { bits, .. } => {
                         self.write_reg(*dst, RtValue::scalar(bits as u32 as u64, Origin::Alu32));
+                        self.set_sym_reg(*dst, sym);
                         Ok(Step::Next(pc + 1))
                     }
                     RtValue::Ptr(p) => {
@@ -1299,6 +1839,7 @@ impl Exec<'_> {
                                 *dst,
                                 RtValue::scalar(p.bits() as u32 as u64, Origin::Alu32),
                             );
+                            self.set_sym_reg(*dst, sym);
                             Ok(Step::Next(pc + 1))
                         } else {
                             Err(self.viol(
@@ -1317,7 +1858,9 @@ impl Exec<'_> {
             }
             BpfInsn::LdImm64 { dst, imm } => {
                 self.check_reg(pc, *dst)?;
+                let sym = self.sym_const(*imm);
                 self.write_reg(*dst, RtValue::scalar(*imm, Origin::Const));
+                self.set_sym_reg(*dst, sym);
                 Ok(Step::Next(pc + 1))
             }
             BpfInsn::LdImm64Second { .. } => Ok(Step::Next(pc + 1)),
@@ -1352,7 +1895,9 @@ impl Exec<'_> {
                 self.check_reg(pc, *dst)?;
                 let b = self.read_reg(pc, insn, *base)?;
                 let v = self.load_value(pc, insn, b, *offset as i64, size.bytes(), *sign_extend)?;
+                let sym = self.sym_load(b, *offset as i64, size.bytes(), *sign_extend);
                 self.write_reg(*dst, v);
+                self.set_sym_reg(*dst, sym);
                 Ok(Step::Next(pc + 1))
             }
             BpfInsn::StMem {
@@ -1364,6 +1909,12 @@ impl Exec<'_> {
                 let b = self.read_reg(pc, insn, *base)?;
                 let v = self.read_reg(pc, insn, *src)?;
                 self.store_value(pc, insn, b, *offset as i64, size.bytes(), v)?;
+                let sym = if matches!(v, RtValue::Scalar { .. }) {
+                    self.sym_reg(*src)
+                } else {
+                    None
+                };
+                self.sym_store(b, *offset as i64, size.bytes(), sym);
                 Ok(Step::Next(pc + 1))
             }
             BpfInsn::StMemImm {
@@ -1373,8 +1924,11 @@ impl Exec<'_> {
                 size,
             } => {
                 let b = self.read_reg(pc, insn, *base)?;
-                let v = RtValue::scalar(*imm as i64 as u64, Origin::Const);
+                let bits = *imm as i64 as u64;
+                let v = RtValue::scalar(bits, Origin::Const);
                 self.store_value(pc, insn, b, *offset as i64, size.bytes(), v)?;
+                let sym = self.sym_const(bits);
+                self.sym_store(b, *offset as i64, size.bytes(), sym);
                 Ok(Step::Next(pc + 1))
             }
             BpfInsn::Atomic {
@@ -1464,6 +2018,7 @@ impl Exec<'_> {
                 }
                 if let Some(value) = write {
                     self.store_value(pc, insn, b, *offset as i64, size.bytes(), value)?;
+                    self.sym_store(b, *offset as i64, size.bytes(), None);
                 }
                 if *op == crate::insn::AtomicOp::Cmpxchg {
                     self.write_reg(0, old);
@@ -1478,7 +2033,12 @@ impl Exec<'_> {
             }
             BpfInsn::LdAbs { size, imm } => {
                 let v = self.legacy_packet_load(*imm as i64, size.bytes());
+                let sym = self
+                    .sym
+                    .as_mut()
+                    .map(|sym| sym.packet_load(*imm as i64, size.bytes()));
                 self.write_reg(0, v);
+                self.set_sym_reg(0, sym);
                 Ok(Step::Next(pc + 1))
             }
             BpfInsn::LdInd { src, size, imm } => {
@@ -1553,6 +2113,25 @@ impl Exec<'_> {
                 let a = self.read_bits_allow_ptr_leaks(pc, insn, *dst)?;
                 let b = self.read_bits_allow_ptr_leaks(pc, insn, *src)?;
                 let taken = (a.0 & b.0) != 0;
+                if self.sym.is_some() {
+                    let a_sym = self.sym_reg(*dst);
+                    let b_sym = self.sym_reg(*src);
+                    self.record_branch(
+                        pc,
+                        BranchOp::Set,
+                        64,
+                        *dst,
+                        a.0,
+                        a.1,
+                        a_sym,
+                        Some(*src),
+                        b.0,
+                        b.1,
+                        b_sym,
+                        taken,
+                        *offset,
+                    );
+                }
                 Ok(Step::Next(if taken {
                     branch_target(pc, *offset)
                 } else {
@@ -1561,7 +2140,27 @@ impl Exec<'_> {
             }
             BpfInsn::JsetImm { dst, imm, offset } => {
                 let a = self.read_bits_allow_ptr_leaks(pc, insn, *dst)?;
-                let taken = (a.0 & (*imm as i64 as u64)) != 0;
+                let imm_bits = *imm as i64 as u64;
+                let taken = (a.0 & imm_bits) != 0;
+                if self.sym.is_some() {
+                    let a_sym = self.sym_reg(*dst);
+                    let b_sym = self.sym_const(imm_bits);
+                    self.record_branch(
+                        pc,
+                        BranchOp::Set,
+                        64,
+                        *dst,
+                        a.0,
+                        a.1,
+                        a_sym,
+                        None,
+                        imm_bits,
+                        Origin::Const,
+                        b_sym,
+                        taken,
+                        *offset,
+                    );
+                }
                 Ok(Step::Next(if taken {
                     branch_target(pc, *offset)
                 } else {
@@ -1576,12 +2175,37 @@ impl Exec<'_> {
                 op,
             } => {
                 let a = self.read_bits_allow_ptr_leaks(pc, insn, *dst)?;
-                let b = match (src, imm) {
-                    (Some(src), _) => self.read_bits_allow_ptr_leaks(pc, insn, *src)?.0,
-                    (_, Some(imm)) => *imm as i64 as u64,
+                let (b, b_origin, b_reg) = match (src, imm) {
+                    (Some(src), _) => {
+                        let (bits, origin) = self.read_bits_allow_ptr_leaks(pc, insn, *src)?;
+                        (bits, origin, Some(*src))
+                    }
+                    (_, Some(imm)) => (*imm as i64 as u64, Origin::Const, None),
                     _ => unreachable!("Jmp32 carries one operand"),
                 };
                 let taken = eval_cmp32(*op, a.0 as u32, b as u32);
+                if self.sym.is_some() {
+                    let a_sym = self.sym_reg(*dst);
+                    let b_sym = match b_reg {
+                        Some(reg) => self.sym_reg(reg),
+                        None => self.sym_const(b),
+                    };
+                    self.record_branch(
+                        pc,
+                        jmp32_branch_op(*op),
+                        32,
+                        *dst,
+                        a.0,
+                        a.1,
+                        a_sym,
+                        b_reg,
+                        b,
+                        b_origin,
+                        b_sym,
+                        taken,
+                        *offset,
+                    );
+                }
                 Ok(Step::Next(if taken {
                     branch_target(pc, *offset)
                 } else {
@@ -1589,12 +2213,17 @@ impl Exec<'_> {
                 }))
             }
             BpfInsn::Call { imm } => {
+                self.call_sym = None;
+                self.last_decision_sym = None;
                 let result = self.do_call(pc, insn, *imm)?;
                 // argument registers are scratch
                 for reg in 1..=5 {
                     self.regs[reg] = None;
+                    self.set_sym_reg(reg as u8, None);
                 }
+                let sym = self.call_sym.take();
                 self.regs[0] = Some(result);
+                self.set_sym_reg(0, sym);
                 Ok(Step::Next(pc + 1))
             }
             BpfInsn::CallSub { offset } => {
@@ -1627,7 +2256,21 @@ impl Exec<'_> {
                 self.regs[10] = Some(RtValue::Ptr(Ptr::new(PtrRegion::Stack { frame }, 0)));
                 Ok(Step::Next(target as u32))
             }
-            BpfInsn::CallKfunc { .. } => Err(self.unsupported(pc, "kfunc call not modeled")),
+            BpfInsn::CallKfunc { btf_id } => {
+                self.call_sym = None;
+                self.last_decision_sym = None;
+                let result = self.do_kfunc(pc, insn, *btf_id)?;
+                for reg in 1..=5 {
+                    self.regs[reg] = None;
+                    self.set_sym_reg(reg as u8, None);
+                }
+                self.regs[0] = Some(result);
+                // kfunc returns are pointers/NULL only — the symbolic axis
+                // does not model them (helpers keep their scalar channels).
+                self.set_sym_reg(0, None);
+                self.last_decision_sym = None;
+                Ok(Step::Next(pc + 1))
+            }
             BpfInsn::Exit | BpfInsn::UnwindExit => self.do_exit(pc, insn),
             BpfInsn::UnwindGoto { offset } => {
                 if self.unwound {
@@ -1802,7 +2445,28 @@ impl Exec<'_> {
         let b = self.read_reg(pc, insn, src)?;
         // pointer vs scalar comparisons are modeled by their synthetic
         // addresses (the kernel restricts them per privilege rules)
-        let taken = eval_cmp64(op, a.bits(), b.bits());
+        let (a_bits, a_origin) = rtv_parts(a);
+        let (b_bits, b_origin) = rtv_parts(b);
+        let taken = eval_cmp64(op, a_bits, b_bits);
+        if self.sym.is_some() {
+            let a_sym = self.sym_reg(dst);
+            let b_sym = self.sym_reg(src);
+            self.record_branch(
+                pc,
+                op.branch_op(),
+                64,
+                dst,
+                a_bits,
+                a_origin,
+                a_sym,
+                Some(src),
+                b_bits,
+                b_origin,
+                b_sym,
+                taken,
+                offset,
+            );
+        }
         Ok(Step::Next(if taken {
             branch_target(pc, offset)
         } else {
@@ -1820,10 +2484,30 @@ impl Exec<'_> {
         op: CmpOp,
     ) -> R<Step> {
         let a = self.read_reg(pc, insn, dst)?;
+        let (a_bits, a_origin) = rtv_parts(a);
         let b = imm as i64 as u64;
         // pointer vs 0 is a null check; other pointer/immediate compares
         // use the synthetic address
-        let taken = eval_cmp64(op, a.bits(), b);
+        let taken = eval_cmp64(op, a_bits, b);
+        if self.sym.is_some() {
+            let a_sym = self.sym_reg(dst);
+            let b_sym = self.sym_const(b);
+            self.record_branch(
+                pc,
+                op.branch_op(),
+                64,
+                dst,
+                a_bits,
+                a_origin,
+                a_sym,
+                None,
+                b,
+                Origin::Const,
+                b_sym,
+                taken,
+                offset,
+            );
+        }
         Ok(Step::Next(if taken {
             branch_target(pc, offset)
         } else {
@@ -1853,7 +2537,11 @@ impl Exec<'_> {
             }
             let ret = self.regs[0];
             let ret_pc = self.ret_pc;
+            let callee = self.curframe();
             let saved = self.saved.pop().expect("call depth tracked by frames");
+            // the callee's dynptrs and slices die with its frame (same
+            // rule as `return_from_subprog`)
+            self.invalidate_frame_dynptrs(callee);
             self.frames.pop();
             self.regs = saved.regs;
             self.ret_pc = saved.ret_pc;
@@ -1888,7 +2576,12 @@ impl Exec<'_> {
 
     fn return_from_subprog(&mut self) {
         let ret = self.regs[0];
+        let callee = self.curframe();
         let saved = self.saved.pop().expect("call depth tracked by frames");
+        // A callee's dynptrs and the slices they issued die with the frame
+        // (kernel: "Invalidate callee-local dynptrs and their slices before
+        // the frame goes away").
+        self.invalidate_frame_dynptrs(callee);
         self.frames.pop();
         self.regs = saved.regs;
         self.ret_pc = saved.ret_pc;
@@ -1910,15 +2603,25 @@ impl Exec<'_> {
     ) -> R<Step> {
         self.check_reg(pc, dst)?;
         let v = self.read_reg(pc, insn, dst)?;
+        let old_sym = self.sym_reg(dst);
         match v {
             RtValue::Scalar { bits, origin, .. } => {
-                let result = alu_value(op, width, bits, imm as i64 as u64);
+                let imm_bits = imm as i64 as u64;
+                let result = alu_value(op, width, bits, imm_bits);
                 let new_origin = if width == AluWidth::W32 {
                     Origin::Alu32
                 } else {
                     origin
                 };
+                let sym = match (&old_sym, &self.sym) {
+                    (Some(a), Some(st)) => {
+                        let b = SymState::constant_value(imm_bits);
+                        Some(st.alu(op, width, a, &b))
+                    }
+                    _ => None,
+                };
                 self.write_reg(dst, RtValue::scalar(result, new_origin));
+                self.set_sym_reg(dst, sym);
                 Ok(Step::Next(pc + 1))
             }
             RtValue::Ptr(p) => {
@@ -1970,6 +2673,8 @@ impl Exec<'_> {
         self.check_reg(pc, dst)?;
         let d = self.read_reg(pc, insn, dst)?;
         let s = self.read_reg(pc, insn, src)?;
+        let d_sym = self.sym_reg(dst);
+        let s_sym = self.sym_reg(src);
         match (d, s) {
             (
                 RtValue::Scalar {
@@ -1991,7 +2696,12 @@ impl Exec<'_> {
                 } else {
                     do_origin
                 };
+                let sym = match (&d_sym, &s_sym, &self.sym) {
+                    (Some(a), Some(b), Some(st)) => Some(st.alu(op, width, a, b)),
+                    _ => None,
+                };
                 self.write_reg(dst, RtValue::scalar(result, new_origin));
+                self.set_sym_reg(dst, sym);
                 Ok(Step::Next(pc + 1))
             }
             (RtValue::Ptr(p), RtValue::Scalar { bits, origin, .. }) => {
@@ -2110,6 +2820,7 @@ impl Exec<'_> {
     fn alu_neg(&mut self, pc: u32, insn: &BpfInsn, dst: u8, width: AluWidth) -> R<Step> {
         self.check_reg(pc, dst)?;
         let v = self.read_reg(pc, insn, dst)?;
+        let old_sym = self.sym_reg(dst);
         match v {
             RtValue::Scalar { bits, .. } => {
                 let result = alu_value(AluOp::Neg, width, bits, 0);
@@ -2118,7 +2829,15 @@ impl Exec<'_> {
                 } else {
                     Origin::Unknown
                 };
+                let sym = match (&old_sym, &self.sym) {
+                    (Some(a), Some(st)) => {
+                        let zero = SymState::constant_value(0);
+                        Some(st.alu(AluOp::Neg, width, a, &zero))
+                    }
+                    _ => None,
+                };
                 self.write_reg(dst, RtValue::scalar(result, origin));
+                self.set_sym_reg(dst, sym);
                 Ok(Step::Next(pc + 1))
             }
             RtValue::Ptr(p) => {
@@ -2156,6 +2875,12 @@ impl Exec<'_> {
         high: MulHigh,
     ) -> R<Step> {
         self.check_reg(pc, dst)?;
+        let a_sym = self.sym_reg(dst);
+        let b_sym = match (imm, src) {
+            (Some(imm), _) => self.sym_const(imm as i64 as u64),
+            (_, Some(src)) => self.sym_reg(src),
+            _ => None,
+        };
         let (a, a_origin) = self.read_bits_allow_ptr_leaks(pc, insn, dst)?;
         let (b, b_origin) = match (imm, src) {
             (Some(imm), _) => (imm as i64 as u64, Origin::Const),
@@ -2172,44 +2897,60 @@ impl Exec<'_> {
         } else {
             a_origin
         };
+        let sym = match (&a_sym, &b_sym, &self.sym) {
+            (Some(x), Some(y), Some(st)) => {
+                if high == MulHigh::Low {
+                    Some(st.alu(AluOp::Mul, AluWidth::W64, x, y))
+                } else {
+                    Some(st.mul_high_deps(x, y))
+                }
+            }
+            _ => None,
+        };
         self.write_reg(dst, RtValue::scalar(result, origin));
+        self.set_sym_reg(dst, sym);
         Ok(Step::Next(pc + 1))
     }
 
     // ── helper dispatch ────────────────────────────────────────────────────
 
     fn next_helper_scalar(&mut self, id: i32, pc: u32) -> RtValue {
-        let idx = self.scalar_cursor;
+        let legacy_idx = self.scalar_cursor;
         self.scalar_cursor += 1;
+        let ordinal = next_ordinal(&mut self.helper_scalar_ordinals, pc);
         let v = self
             .input
-            .helper_scalars
-            .get(idx)
-            .copied()
-            .unwrap_or(match idx % 3 {
+            .resolve_helper_scalar(pc, ordinal, legacy_idx)
+            .map(|resolved| resolved.value)
+            .unwrap_or(match legacy_idx % 3 {
                 0 => 0,
                 1 => 1,
                 _ => u64::MAX,
             });
+        if let Some(sym) = self.sym.as_mut() {
+            let sym_val = sym.helper_scalar(pc, ordinal);
+            self.call_sym = Some(sym_val);
+        }
         RtValue::scalar(v, Origin::Helper { id, pc })
     }
 
-    fn next_decision(&mut self) -> u64 {
-        let idx = self.decision_cursor;
+    fn next_decision(&mut self, pc: u32) -> u64 {
+        let legacy_idx = self.decision_cursor;
         self.decision_cursor += 1;
-        self.input.decisions.get(idx).copied().unwrap_or(0)
+        let ordinal = next_ordinal(&mut self.decision_ordinals, pc);
+        let v = self
+            .input
+            .resolve_decision(pc, ordinal, legacy_idx)
+            .map(|resolved| resolved.value)
+            .unwrap_or(0);
+        self.last_decision_sym = self.sym.as_mut().map(|sym| sym.decision(pc, ordinal));
+        v
     }
 
     fn check_arg(&mut self, pc: u32, insn: &BpfInsn, id: i32, expected: ArgType, reg: u8) -> R<()> {
         let v = self.read_reg(pc, insn, reg)?;
         let ok = match expected {
-            ArgType::PtrToMap => matches!(
-                v,
-                RtValue::Ptr(Ptr {
-                    region: PtrRegion::MapObject { .. },
-                    ..
-                })
-            ),
+            ArgType::PtrToMap => is_map_object_pointer(v),
             ArgType::PtrToStack => matches!(
                 v,
                 RtValue::Ptr(Ptr {
@@ -2217,13 +2958,18 @@ impl Exec<'_> {
                     ..
                 })
             ),
-            ArgType::PtrToMapValue => matches!(
-                v,
-                RtValue::Ptr(Ptr {
-                    region: PtrRegion::MapValue { .. },
-                    ..
-                })
-            ),
+            ArgType::PtrToMapValue => {
+                matches!(
+                    v,
+                    RtValue::Ptr(Ptr {
+                        region: PtrRegion::MapValue { .. },
+                        ..
+                    })
+                ) || (id == 197 && is_dynptr_buffer_pointer(v))
+            }
+            // The kernel's ARG_PTR_TO_MEM family accepts a map value as
+            // well; `bpf_dynptr_from_mem` also accepts BPF stack memory
+            // (ARG_PTR_TO_UNINIT_MEM, e.g. a stack buffer dynptr).
             ArgType::PtrToMem => matches!(
                 v,
                 RtValue::Ptr(Ptr {
@@ -2240,7 +2986,8 @@ impl Exec<'_> {
                     // dynptr_from_mem (197) takes the uninitialized output
                     // slot in R4; the other dynptr helpers require an
                     // already initialized slot
-                    (id == 197 && reg == 4) || self.mem.dynptrs.contains_key(&(frame, offset))
+                    (id == 197 && reg == 4)
+                        || self.mem.dynptrs.contains_key(&DynptrKey { frame, offset })
                 }
                 _ => false,
             },
@@ -2271,10 +3018,12 @@ impl Exec<'_> {
 
     fn map_arg(&mut self, pc: u32, insn: &BpfInsn, id: i32, reg: u8) -> R<(u32, MapInfo)> {
         let v = self.read_reg(pc, insn, reg)?;
-        let RtValue::Ptr(Ptr {
-            region: PtrRegion::MapObject { fd },
-            ..
-        }) = v
+        let RtValue::Ptr(
+            p @ Ptr {
+                region: PtrRegion::MapObject { fd },
+                ..
+            },
+        ) = v
         else {
             return Err(self.viol(
                 pc,
@@ -2287,6 +3036,18 @@ impl Exec<'_> {
                 Origin::Unknown,
             ));
         };
+        if btf_object_id(p).is_some() {
+            return Err(self.viol(
+                pc,
+                insn,
+                GapClass::G4,
+                "helper-arg",
+                reg as i64,
+                8,
+                format!("helper {id} argument r{reg} is a BTF object pointer, not a map"),
+                p.origin,
+            ));
+        }
         let Some(info) = self.cfg.maps.get(&fd).copied() else {
             return Err(self.unsupported(pc, format!("unknown map fd {fd}")));
         };
@@ -2300,10 +3061,11 @@ impl Exec<'_> {
         proto: &crate::helper::HelperPrototype,
     ) -> R<RtValue> {
         match proto.return_type {
-            crate::state::RegState::Scalar(bounds) if bounds.is_constant() => Ok(RtValue::scalar(
-                bounds.smin as u64,
-                Origin::Helper { id, pc },
-            )),
+            crate::state::RegState::Scalar(bounds) if bounds.is_constant() => {
+                let value = bounds.smin as u64;
+                self.call_sym = self.sym_const(value);
+                Ok(RtValue::scalar(value, Origin::Helper { id, pc }))
+            }
             crate::state::RegState::Scalar(_) => Ok(self.next_helper_scalar(id, pc)),
             _ => Err(self.unsupported(pc, format!("helper {id} pointer return not modeled"))),
         }
@@ -2332,13 +3094,325 @@ impl Exec<'_> {
         }
     }
 
+    // ── kfunc dispatch (BTF-signature contracts) ───────────────────────────
+
+    /// Execute a `BPF_PSEUDO_KFUNC_CALL` through the runtime contract table.
+    /// The model covers the reference graph (`bpf_obj_drop`,
+    /// `bpf_refcount_acquire`, `bpf_kptr_xchg`) and rejects every other
+    /// BTF id as an unsupported surface — the kernel has no way to call an
+    /// unverified kfunc either, so this is never a guessed verdict.
+    fn do_kfunc(&mut self, pc: u32, insn: &BpfInsn, btf_id: i32) -> R<RtValue> {
+        let Some(contract) = kfunc_runtime_contract(btf_id) else {
+            return Err(self.unsupported(
+                pc,
+                format!("kfunc {btf_id} not modeled (no runtime contract)"),
+            ));
+        };
+        if kfunc_prototype(btf_id).is_none() {
+            return Err(self.unsupported(
+                pc,
+                format!("kfunc {btf_id} not modeled (no mini prototype)"),
+            ));
+        }
+        let mut objects: [Option<u32>; 5] = [None; 5];
+        let mut dest: Option<KptrKey> = None;
+        for (i, kind) in contract.args.iter().enumerate() {
+            let reg = (i + 1) as u8;
+            match kind {
+                KfuncArgKind::BtfObject => {
+                    objects[i] = Some(
+                        self.kfunc_object_arg(pc, insn, btf_id, reg, false)?
+                            .expect("non-null BTF object argument"),
+                    )
+                }
+                KfuncArgKind::BtfObjectOrNull => {
+                    objects[i] = self.kfunc_object_arg(pc, insn, btf_id, reg, true)?;
+                }
+                KfuncArgKind::KptrDest => dest = Some(self.kfunc_kptr_dest(pc, insn, btf_id, reg)?),
+            }
+        }
+        match contract.op {
+            KfuncOp::RefDrop => {
+                let id = objects[0].expect("the contract checked argument 1");
+                self.btf_drop(pc, insn, btf_id, id)?;
+                match contract.ret {
+                    // RET_VOID: R0 is not initialized (kernel `NOT_INIT`).
+                    KfuncReturnKind::Void => Ok(RtValue::Scalar {
+                        bits: 0,
+                        defined: false,
+                        origin: Origin::Helper { id: btf_id, pc },
+                    }),
+                    KfuncReturnKind::BtfObjectOrNull => {
+                        Err(self.unsupported(pc, format!("kfunc {btf_id} return kind not modeled")))
+                    }
+                }
+            }
+            KfuncOp::RefAcquire => {
+                let id = objects[0].expect("the contract checked argument 1");
+                self.btf_acquire(pc, insn, btf_id, id)?;
+                Ok(btf_object_ptr(id, Origin::Helper { id: btf_id, pc }))
+            }
+            KfuncOp::KptrXchg => {
+                let dest = dest.expect("the contract checked the destination");
+                let previous = self.kptr_xchg(pc, dest, objects[1])?;
+                Ok(match previous {
+                    Some(id) => btf_object_ptr(id, Origin::Helper { id: btf_id, pc }),
+                    None => kfunc_value(0, btf_id, pc),
+                })
+            }
+        }
+    }
+
+    /// Read one BTF object argument. `nullable` allows the NULL constant
+    /// (kernel `ARG_PTR_TO_BTF_ID_OR_NULL`). A released object is a lifetime
+    /// violation, not a surface gap: the kernel's verifier tracks the same
+    /// reference and rejects such a program upstream.
+    fn kfunc_object_arg(
+        &self,
+        pc: u32,
+        insn: &BpfInsn,
+        btf_id: i32,
+        reg: u8,
+        nullable: bool,
+    ) -> R<Option<u32>> {
+        let v = self.read_reg(pc, insn, reg)?;
+        if let RtValue::Scalar { bits: 0, .. } = v
+            && nullable
+        {
+            return Ok(None);
+        }
+        let RtValue::Ptr(p) = v else {
+            return Err(self.viol(
+                pc,
+                insn,
+                GapClass::G4,
+                "kfunc-arg",
+                reg as i64,
+                8,
+                format!("kfunc {btf_id} argument r{reg} is not a BTF object pointer"),
+                Origin::Unknown,
+            ));
+        };
+        let Some(id) = btf_object_id(p) else {
+            return Err(self.viol(
+                pc,
+                insn,
+                GapClass::G4,
+                "kfunc-arg",
+                reg as i64,
+                8,
+                format!("kfunc {btf_id} argument r{reg} is not a BTF object pointer"),
+                p.origin,
+            ));
+        };
+        let Some(object) = self.mem.objects.get(&id) else {
+            return Err(
+                self.unsupported(pc, format!("BTF object {id} is not in the runtime table"))
+            );
+        };
+        if object.refs == 0 {
+            return Err(self.viol(
+                pc,
+                insn,
+                GapClass::G4,
+                format!("btf-object[{id}]"),
+                0,
+                8,
+                format!(
+                    "kfunc {btf_id} argument r{reg} uses a BTF object after its last reference was released"
+                ),
+                Origin::Helper { id: btf_id, pc },
+            ));
+        }
+        Ok(Some(id))
+    }
+
+    /// Validate `bpf_kptr_xchg`'s destination: the pointer to the kptr field
+    /// (kernel `ARG_KPTR_XCHG_DEST`), i.e. an aligned 8-byte slot inside a
+    /// map value or the BPF stack.
+    fn kfunc_kptr_dest(&mut self, pc: u32, insn: &BpfInsn, btf_id: i32, reg: u8) -> R<KptrKey> {
+        let v = self.read_reg(pc, insn, reg)?;
+        let RtValue::Ptr(p) = v else {
+            return Err(self.viol(
+                pc,
+                insn,
+                GapClass::G4,
+                "kfunc-arg",
+                reg as i64,
+                8,
+                format!("kfunc {btf_id} destination r{reg} is not a pointer to a kptr field"),
+                Origin::Unknown,
+            ));
+        };
+        let aligned = p.offset.rem_euclid(8) == 0;
+        match p.region {
+            PtrRegion::MapValue { fd, index } => {
+                let Some(info) = self.cfg.maps.get(&fd).copied() else {
+                    return Err(self.unsupported(pc, format!("unknown map fd {fd}")));
+                };
+                if !aligned || p.offset < 0 || p.offset + 8 > info.value_size as i64 {
+                    return Err(self.viol(
+                        pc,
+                        insn,
+                        GapClass::G4,
+                        format!("map-value[fd={fd},index={index}]@{}", p.offset),
+                        p.offset,
+                        8,
+                        format!("kfunc {btf_id} kptr destination is not an aligned 8-byte map value slot"),
+                        p.origin,
+                    ));
+                }
+                Ok(KptrKey::MapValue {
+                    fd,
+                    index,
+                    off: p.offset,
+                })
+            }
+            PtrRegion::Stack { frame } => {
+                let limit = self.cfg.stack_limit as i64;
+                if !aligned || p.offset > -8 || p.offset < -limit {
+                    return Err(self.viol(
+                        pc,
+                        insn,
+                        GapClass::G4,
+                        format!("stack[frame={frame}]@{}", p.offset),
+                        p.offset,
+                        8,
+                        format!(
+                            "kfunc {btf_id} kptr destination is not an aligned 8-byte stack slot"
+                        ),
+                        p.origin,
+                    ));
+                }
+                Ok(KptrKey::Stack {
+                    frame,
+                    off: p.offset,
+                })
+            }
+            _ => Err(self.viol(
+                pc,
+                insn,
+                GapClass::G4,
+                p.region_name(),
+                p.offset,
+                8,
+                format!(
+                    "kfunc {btf_id} kptr destination must point into a map value or the BPF stack"
+                ),
+                p.origin,
+            )),
+        }
+    }
+
+    /// `bpf_obj_drop`: consume one owning reference and free the object when
+    /// the last one goes away. A second drop (or any later use) sees zero
+    /// live references and is reported by [`Self::kfunc_object_arg`].
+    fn btf_drop(&mut self, pc: u32, insn: &BpfInsn, btf_id: i32, id: u32) -> R<()> {
+        let Some(object) = self.mem.objects.get_mut(&id) else {
+            return Err(
+                self.unsupported(pc, format!("BTF object {id} is not in the runtime table"))
+            );
+        };
+        // [`Self::kfunc_object_arg`] already rejects released objects; keep
+        // the guard so the refcount itself stays the invariant owner.
+        if object.refs == 0 {
+            return Err(self.viol(
+                pc,
+                insn,
+                GapClass::G4,
+                format!("btf-object[{id}]"),
+                0,
+                8,
+                format!("kfunc {btf_id} drops a BTF object with no live reference (double drop)"),
+                Origin::Helper { id: btf_id, pc },
+            ));
+        }
+        object.refs -= 1;
+        Ok(())
+    }
+
+    /// `bpf_refcount_acquire`: add one owning reference to the object.
+    fn btf_acquire(&mut self, pc: u32, insn: &BpfInsn, btf_id: i32, id: u32) -> R<()> {
+        let Some(object) = self.mem.objects.get_mut(&id) else {
+            return Err(
+                self.unsupported(pc, format!("BTF object {id} is not in the runtime table"))
+            );
+        };
+        if object.refs == 0 {
+            return Err(self.viol(
+                pc,
+                insn,
+                GapClass::G4,
+                format!("btf-object[{id}]"),
+                0,
+                8,
+                format!(
+                    "kfunc {btf_id} acquires a BTF object after its last reference was released"
+                ),
+                Origin::Helper { id: btf_id, pc },
+            ));
+        }
+        object.refs = object.refs.saturating_add(1);
+        Ok(())
+    }
+
+    /// Create a referenced runtime BTF object (`bpf_obj_new` is outside the
+    /// verified kfunc table; a map kptr field left populated by a previous
+    /// program run is the program-visible source).
+    fn new_btf_object(&mut self, pc: u32) -> R<u32> {
+        if self.mem.objects.len() >= MAX_BTF_OBJECTS {
+            return Err(self.unsupported(
+                pc,
+                format!("more than {MAX_BTF_OBJECTS} BTF objects in one execution"),
+            ));
+        }
+        let id = self.mem.next_object;
+        self.mem.next_object += 1;
+        self.mem.objects.insert(id, BtfObject { refs: 1 });
+        Ok(id)
+    }
+
+    /// `bpf_kptr_xchg`: move the argument reference into the kptr slot and
+    /// return the object that was stored there (an owning reference handed
+    /// back to the program) or NULL. The first exchange at a slot seeds the
+    /// slot's initial state from the decision channel (bit 0: the map already
+    /// holds a kptr from a previous run), which makes the lifecycle paths
+    /// program-visible without inventing a kfunc id.
+    fn kptr_xchg(&mut self, pc: u32, key: KptrKey, new_obj: Option<u32>) -> R<Option<u32>> {
+        if !self.mem.kptr_slots.contains_key(&key) {
+            let decision = self.next_decision(pc);
+            let seeded = if decision & 1 != 0 {
+                Some(self.new_btf_object(pc)?)
+            } else {
+                None
+            };
+            self.mem.kptr_slots.insert(key, seeded);
+        }
+        Ok(self.mem.kptr_slots.insert(key, new_obj).flatten())
+    }
+
     fn helper_map_lookup(&mut self, pc: u32, insn: &BpfInsn) -> R<RtValue> {
         let (fd, info) = self.map_arg(pc, insn, 1, 1)?;
         let key_val = self.read_reg(pc, insn, 2)?;
         let key_bytes =
             self.read_stack_bytes(pc, insn, key_val, info.key_size as usize, "map key")?;
         let index = bytes_to_u64(&key_bytes);
-        let decision = self.next_decision();
+        let key_sym = self.sym_stack_value(key_val, info.key_size as usize);
+        let decision = self.next_decision(pc);
+        let dsym = self.last_decision_sym.take();
+        let nonzero_bits = Ptr::new(PtrRegion::MapValue { fd, index }, 0).bits();
+        if let Some(sym) = self.sym.as_mut()
+            && let Some(d) = dsym.as_ref()
+        {
+            let result = sym.map_lookup_result(
+                d,
+                index,
+                key_sym.as_ref(),
+                info.max_entries as u64,
+                nonzero_bits,
+            );
+            self.call_sym = Some(result);
+        }
         let miss = decision & 1 != 0;
         if miss || index >= info.max_entries as u64 {
             Ok(RtValue::scalar(0, Origin::Helper { id: 1, pc }))
@@ -2355,22 +3429,44 @@ impl Exec<'_> {
         let key_bytes =
             self.read_stack_bytes(pc, insn, key_val, info.key_size as usize, "map key")?;
         let index = bytes_to_u64(&key_bytes);
+        let key_sym = self.sym_stack_value(key_val, info.key_size as usize);
         let value_val = self.read_reg(pc, insn, 3)?;
         let value_bytes =
             self.read_stack_bytes(pc, insn, value_val, info.value_size as usize, "map value")?;
+        let value_sym = self.sym_stack_value(value_val, info.value_size as usize);
         let _flags = self.read_bits_allow_ptr_leaks(pc, insn, 4)?;
-        let decision = self.next_decision();
+        let decision = self.next_decision(pc);
+        let dsym = self.last_decision_sym.take();
+        if let Some(sym) = self.sym.as_mut()
+            && let Some(d) = dsym.as_ref()
+        {
+            let result = sym.map_update_result(
+                d,
+                index,
+                key_sym.as_ref(),
+                info.max_entries as u64,
+                (-22i64) as u64,
+            );
+            self.call_sym = Some(result);
+        }
         if decision & 1 != 0 || index >= info.max_entries as u64 {
             return Ok(RtValue::scalar(
                 (-22i64) as u64,
                 Origin::Helper { id: 2, pc },
             ));
         }
-        let cell = self.ensure_cell(fd, index);
-        let n = value_bytes.len().min(cell.bytes.len());
-        cell.bytes[..n].copy_from_slice(&value_bytes[..n]);
-        for d in &mut cell.defined[..n] {
-            *d = true;
+        let (n, copied) = {
+            let cell = self.ensure_cell(fd, index);
+            let n = value_bytes.len().min(cell.bytes.len());
+            cell.bytes[..n].copy_from_slice(&value_bytes[..n]);
+            for d in &mut cell.defined[..n] {
+                *d = true;
+            }
+            (n, cell.bytes.len())
+        };
+        let _ = copied;
+        if let Some(sym) = self.sym.as_mut() {
+            sym.map_store(fd, index, 0, n, value_sym.as_ref());
         }
         Ok(RtValue::scalar(0, Origin::Helper { id: 2, pc }))
     }
@@ -2380,7 +3476,8 @@ impl Exec<'_> {
         let key_val = self.read_reg(pc, insn, 2)?;
         let _key_bytes =
             self.read_stack_bytes(pc, insn, key_val, info.key_size as usize, "map key")?;
-        let _ = self.next_decision();
+        let _ = self.next_decision(pc);
+        self.last_decision_sym = None;
         Ok(self.next_helper_scalar(3, pc))
     }
 
@@ -2398,10 +3495,23 @@ impl Exec<'_> {
                 Origin::Helper { id: 131, pc },
             ));
         }
+        let size_sym = self.sym_reg(2);
         let (size, _) = self.read_bits_allow_ptr_leaks(pc, insn, 2)?;
-        let _flags = self.read_bits_allow_ptr_leaks(pc, insn, 3)?;
-        let decision = self.next_decision();
-        if decision & 1 != 0 || size == 0 || size > (1 << 20) {
+        // `bpf_ringbuf_reserve` (`kernel/bpf/ringbuf.c`): a non-zero flags
+        // value returns NULL before any size check.
+        let (flags, _) = self.read_bits_allow_ptr_leaks(pc, insn, 3)?;
+        let decision = self.next_decision(pc);
+        let dsym = self.last_decision_sym.take();
+        let nonzero_bits = Ptr::new(PtrRegion::Ringbuf { id: 0 }, 0).bits();
+        if let Some(sym) = self.sym.as_mut()
+            && let Some(d) = dsym.as_ref()
+        {
+            let result = sym.ringbuf_reserve_result(d, size, size_sym.as_ref(), nonzero_bits);
+            self.call_sym = Some(result);
+        }
+        // Size 0 is a legal (empty) reservation; only a full ring (modeled
+        // by a fixed capacity) or explicit failure yields NULL.
+        if decision & 1 != 0 || flags != 0 || size > RINGBUF_MODEL_CAPACITY {
             return Ok(RtValue::scalar(0, Origin::Helper { id: 131, pc }));
         }
         let len = size as usize;
@@ -2425,6 +3535,8 @@ impl Exec<'_> {
             ..
         }) = v
         else {
+            // A dynptr slice (MapSlice) or any other memory pointer is not
+            // the reservation handle the release helper expects.
             return Err(self.viol(
                 pc,
                 insn,
@@ -2452,10 +3564,18 @@ impl Exec<'_> {
             ));
         }
         slice.released = true;
+        // RET_VOID: the model keeps the historical zero result (a program
+        // that reads R0 afterwards is rejected by the kernel at load time).
         Ok(RtValue::scalar(0, Origin::Helper { id, pc }))
     }
 
-    fn dynptr_slot(&self, pc: u32, insn: &BpfInsn, reg: u8) -> R<DynptrSlot> {
+    // ── dynptr state ───────────────────────────────────────────────────────
+
+    /// Resolve the dynptr stack slot in `reg`. A slot without a live dynptr
+    /// is a helper-contract violation; a slot holding the empty dynptr of a
+    /// failed `bpf_dynptr_from_mem` resolves with `valid == false` and the
+    /// helpers return `-EINVAL` (kernel `bpf_dynptr_set_null`).
+    fn dynptr_slot(&self, pc: u32, insn: &BpfInsn, reg: u8) -> R<(DynptrKey, DynptrSlot)> {
         let v = self.read_reg(pc, insn, reg)?;
         let RtValue::Ptr(Ptr {
             region: PtrRegion::Stack { frame },
@@ -2474,8 +3594,9 @@ impl Exec<'_> {
                 Origin::Unknown,
             ));
         };
-        match self.mem.dynptrs.get(&(frame, offset)) {
-            Some(slot) => Ok(*slot),
+        let key = DynptrKey { frame, offset };
+        match self.mem.dynptrs.get(&key) {
+            Some(slot) => Ok((key, *slot)),
             None => Err(self.viol(
                 pc,
                 insn,
@@ -2489,13 +3610,386 @@ impl Exec<'_> {
         }
     }
 
+    /// Bytes available from a dynptr's start pointer to the end of its
+    /// backing region (`ARG_PTR_TO_UNINIT_MEM` bounds).
+    fn dynptr_target_capacity(&self, pc: u32, insn: &BpfInsn, target: Ptr) -> R<u64> {
+        match target.region {
+            PtrRegion::MapValue { fd, index } => {
+                let Some(info) = self.cfg.maps.get(&fd).copied() else {
+                    return Err(self.unsupported(
+                        pc,
+                        format!("map fd {fd} has no map metadata in this environment"),
+                    ));
+                };
+                if target.offset < 0 || target.offset > info.value_size as i64 {
+                    return Err(self.viol(
+                        pc,
+                        insn,
+                        GapClass::G2,
+                        format!("map-value[fd={fd},index={index}]"),
+                        target.offset,
+                        0,
+                        "dynptr_from_mem data pointer outside map value",
+                        target.origin,
+                    ));
+                }
+                Ok(info.value_size as u64 - target.offset as u64)
+            }
+            PtrRegion::Stack { frame } => {
+                let limit = self.cfg.stack_limit as i64;
+                if target.offset > 0 || target.offset < -limit {
+                    return Err(self.viol(
+                        pc,
+                        insn,
+                        GapClass::G2,
+                        format!("stack[frame={frame}]"),
+                        target.offset,
+                        0,
+                        "dynptr_from_mem data pointer outside the stack frame",
+                        target.origin,
+                    ));
+                }
+                Ok((-target.offset) as u64)
+            }
+            _ => Err(self.unsupported(pc, "dynptr_from_mem target region not modeled")),
+        }
+    }
+
+    /// Copy `len` bytes out of the dynptr's backing memory. A stack buffer
+    /// handed to `bpf_dynptr_from_mem` may be uninitialized
+    /// (`ARG_PTR_TO_UNINIT_MEM`); the helper copies the residue, so undefined
+    /// bytes read as zero exactly like the privileged concrete model.
+    fn dynptr_read_bytes(
+        &mut self,
+        pc: u32,
+        _insn: &BpfInsn,
+        target: Ptr,
+        dyn_off: u64,
+        len: usize,
+    ) -> R<Vec<u8>> {
+        match target.region {
+            PtrRegion::MapValue { fd, index } => {
+                let start = target.offset + dyn_off as i64;
+                let cell = self.ensure_cell(fd, index);
+                if start < 0 || start as usize + len > cell.bytes.len() {
+                    return Err(self.unsupported(pc, "dynptr target range outside the map value"));
+                }
+                let start = start as usize;
+                Ok(cell.bytes[start..start + len].to_vec())
+            }
+            PtrRegion::Stack { frame } => {
+                let start = target.offset + self.cfg.stack_limit as i64 + dyn_off as i64;
+                if start < 0 || start as usize + len > MAX_STACK_SIZE {
+                    return Err(self.unsupported(pc, "dynptr target range outside the stack frame"));
+                }
+                let start = start as usize;
+                let frame_mem = &self.frames[frame as usize];
+                Ok((start..start + len)
+                    .map(|i| {
+                        if frame_mem.defined[i] {
+                            frame_mem.bytes[i]
+                        } else {
+                            0
+                        }
+                    })
+                    .collect())
+            }
+            _ => Err(self.unsupported(pc, "dynptr target region not modeled")),
+        }
+    }
+
+    /// Copy `bytes` into the dynptr's backing memory.
+    fn dynptr_target_store(
+        &mut self,
+        pc: u32,
+        insn: &BpfInsn,
+        target: Ptr,
+        dyn_off: u64,
+        bytes: &[u8],
+    ) -> R<()> {
+        match target.region {
+            PtrRegion::MapValue { fd, index } => {
+                let start = target.offset + dyn_off as i64;
+                let cell = self.ensure_cell(fd, index);
+                if start < 0 || start as usize + bytes.len() > cell.bytes.len() {
+                    return Err(self.unsupported(pc, "dynptr target range outside the map value"));
+                }
+                let start = start as usize;
+                cell.bytes[start..start + bytes.len()].copy_from_slice(bytes);
+                for d in &mut cell.defined[start..start + bytes.len()] {
+                    *d = true;
+                }
+                Ok(())
+            }
+            PtrRegion::Stack { frame } => {
+                let slot = RtValue::Ptr(Ptr {
+                    region: PtrRegion::Stack { frame },
+                    offset: target.offset + dyn_off as i64,
+                    origin: target.origin,
+                });
+                self.write_stack_bytes(pc, insn, slot, bytes)
+            }
+            _ => Err(self.unsupported(pc, "dynptr target region not modeled")),
+        }
+    }
+
+    /// Read a helper memory argument (kernel `ARG_PTR_TO_MEM`): a map value,
+    /// a dynptr slice or a stack buffer.
+    fn read_helper_mem(
+        &mut self,
+        pc: u32,
+        insn: &BpfInsn,
+        value: RtValue,
+        size: usize,
+        what: &str,
+    ) -> R<Vec<u8>> {
+        let RtValue::Ptr(p) = value else {
+            return Err(self.viol(
+                pc,
+                insn,
+                GapClass::G4,
+                "helper-arg",
+                0,
+                size as u32,
+                format!("{what}: expected a memory buffer"),
+                Origin::Unknown,
+            ));
+        };
+        match p.region {
+            PtrRegion::Stack { .. } => self.read_stack_bytes(pc, insn, value, size, what),
+            PtrRegion::MapValue { fd, index } => {
+                let Some(info) = self.cfg.maps.get(&fd).copied() else {
+                    return Err(self.unsupported(
+                        pc,
+                        format!("map fd {fd} has no map metadata in this environment"),
+                    ));
+                };
+                if p.offset < 0 || p.offset + size as i64 > info.value_size as i64 {
+                    return Err(self.viol(
+                        pc,
+                        insn,
+                        GapClass::G2,
+                        format!("map-value[fd={fd},index={index}]"),
+                        p.offset,
+                        size as u32,
+                        format!("{what}: buffer access outside the map value"),
+                        p.origin,
+                    ));
+                }
+                let start = p.offset as usize;
+                let privileged = self.cfg.privileged;
+                let cell = self.ensure_cell(fd, index);
+                for i in start..start + size {
+                    if !cell.defined[i] && !privileged {
+                        return Err(self.viol(
+                            pc,
+                            insn,
+                            GapClass::G5,
+                            format!("map-value[fd={fd},index={index}]"),
+                            i as i64,
+                            1,
+                            format!("{what}: read of undefined map value byte"),
+                            Origin::Map {
+                                fd,
+                                index,
+                                off: i as i64,
+                            },
+                        ));
+                    }
+                }
+                Ok((start..start + size)
+                    .map(|i| if cell.defined[i] { cell.bytes[i] } else { 0 })
+                    .collect())
+            }
+            PtrRegion::MapSlice {
+                fd,
+                index,
+                base,
+                len,
+            } => {
+                if p.offset < 0 || p.offset + size as i64 > len as i64 {
+                    return Err(self.viol(
+                        pc,
+                        insn,
+                        GapClass::G2,
+                        format!("map-slice[fd={fd},index={index}]"),
+                        p.offset,
+                        size as u32,
+                        format!("{what}: buffer access outside the dynptr slice"),
+                        p.origin,
+                    ));
+                }
+                let start = (base + p.offset) as usize;
+                let cell = self.ensure_cell(fd, index);
+                Ok((start..start + size).map(|i| cell.bytes[i]).collect())
+            }
+            _ => Err(self.viol(
+                pc,
+                insn,
+                GapClass::G4,
+                p.region_name(),
+                p.offset,
+                size as u32,
+                format!("{what}: expected a map value, dynptr slice or stack buffer"),
+                p.origin,
+            )),
+        }
+    }
+
+    /// Write a helper memory argument (kernel `ARG_PTR_TO_UNINIT_MEM`).
+    fn write_helper_mem(
+        &mut self,
+        pc: u32,
+        insn: &BpfInsn,
+        value: RtValue,
+        bytes: &[u8],
+        what: &str,
+    ) -> R<()> {
+        let RtValue::Ptr(p) = value else {
+            return Err(self.viol(
+                pc,
+                insn,
+                GapClass::G4,
+                "helper-arg",
+                0,
+                bytes.len() as u32,
+                format!("{what}: expected a writable memory buffer"),
+                Origin::Unknown,
+            ));
+        };
+        match p.region {
+            PtrRegion::Stack { .. } => self.write_stack_bytes(pc, insn, value, bytes),
+            PtrRegion::MapValue { fd, index } => {
+                let Some(info) = self.cfg.maps.get(&fd).copied() else {
+                    return Err(self.unsupported(
+                        pc,
+                        format!("map fd {fd} has no map metadata in this environment"),
+                    ));
+                };
+                if p.offset < 0 || p.offset + bytes.len() as i64 > info.value_size as i64 {
+                    return Err(self.viol(
+                        pc,
+                        insn,
+                        GapClass::G1,
+                        format!("map-value[fd={fd},index={index}]"),
+                        p.offset,
+                        bytes.len() as u32,
+                        format!("{what}: write outside the map value"),
+                        p.origin,
+                    ));
+                }
+                let start = p.offset as usize;
+                let cell = self.ensure_cell(fd, index);
+                cell.bytes[start..start + bytes.len()].copy_from_slice(bytes);
+                for d in &mut cell.defined[start..start + bytes.len()] {
+                    *d = true;
+                }
+                Ok(())
+            }
+            PtrRegion::MapSlice {
+                fd,
+                index,
+                base,
+                len,
+            } => {
+                if p.offset < 0 || p.offset + bytes.len() as i64 > len as i64 {
+                    return Err(self.viol(
+                        pc,
+                        insn,
+                        GapClass::G1,
+                        format!("map-slice[fd={fd},index={index}]"),
+                        p.offset,
+                        bytes.len() as u32,
+                        format!("{what}: write outside the dynptr slice"),
+                        p.origin,
+                    ));
+                }
+                let start = (base + p.offset) as usize;
+                let cell = self.ensure_cell(fd, index);
+                cell.bytes[start..start + bytes.len()].copy_from_slice(bytes);
+                for d in &mut cell.defined[start..start + bytes.len()] {
+                    *d = true;
+                }
+                Ok(())
+            }
+            _ => Err(self.viol(
+                pc,
+                insn,
+                GapClass::G4,
+                p.region_name(),
+                p.offset,
+                bytes.len() as u32,
+                format!("{what}: expected a map value, dynptr slice or stack buffer"),
+                p.origin,
+            )),
+        }
+    }
+
+    /// Invalidate every dynptr whose two 16-byte stack slots overlap
+    /// `[start, start + size)` of `frame`, and the slices it issued. Mirrors
+    /// `destroy_if_dynptr_stack_slot` (`kernel/bpf/verifier.c`): any stack
+    /// write over a dynptr slot ends the dynptr's life.
+    fn invalidate_dynptrs_in_stack_range(&mut self, frame: u8, start: usize, size: usize) {
+        let limit = self.cfg.stack_limit as i64;
+        let end = start + size;
+        let keys: Vec<DynptrKey> = self
+            .mem
+            .dynptrs
+            .keys()
+            .copied()
+            .filter(|key| key.frame == frame)
+            .filter(|key| {
+                let slot_start = (key.offset + limit).max(0) as usize;
+                let slot_end = slot_start + 16;
+                slot_start < end && slot_end > start
+            })
+            .collect();
+        for key in keys {
+            self.invalidate_dynptr(key);
+        }
+    }
+
+    /// Invalidate the dynptrs of a callee frame whose lifetime ended
+    /// (`kernel/bpf/verifier.c`: "Invalidate callee-local dynptrs and their
+    /// slices before the frame goes away").
+    fn invalidate_frame_dynptrs(&mut self, frame: u8) {
+        let keys: Vec<DynptrKey> = self
+            .mem
+            .dynptrs
+            .keys()
+            .copied()
+            .filter(|key| key.frame == frame)
+            .collect();
+        for key in keys {
+            self.invalidate_dynptr(key);
+        }
+    }
+
+    fn invalidate_dynptr(&mut self, key: DynptrKey) {
+        self.mem.dynptrs.remove(&key);
+        if let Some(slices) = self.mem.dynptr_slices.remove(&key) {
+            for slice in slices {
+                self.mem.invalid_slices.insert(slice);
+            }
+        }
+    }
+
     fn helper_dynptr_from_mem(&mut self, pc: u32, insn: &BpfInsn) -> R<RtValue> {
         let data_val = self.read_reg(pc, insn, 1)?;
         let RtValue::Ptr(data) = data_val else {
-            return Err(self.unsupported(pc, "dynptr_from_mem data is not a pointer"));
+            return Err(self.viol(
+                pc,
+                insn,
+                GapClass::G4,
+                "helper-arg",
+                1,
+                8,
+                "dynptr_from_mem expects a memory buffer",
+                Origin::Unknown,
+            ));
         };
         let (size, _) = self.read_bits_allow_ptr_leaks(pc, insn, 2)?;
-        let _flags = self.read_bits_allow_ptr_leaks(pc, insn, 3)?;
+        let (flags, _) = self.read_bits_allow_ptr_leaks(pc, insn, 3)?;
         let slot_val = self.read_reg(pc, insn, 4)?;
         let RtValue::Ptr(Ptr {
             region: PtrRegion::Stack { frame },
@@ -2514,147 +4008,131 @@ impl Exec<'_> {
                 Origin::Unknown,
             ));
         };
-        let (fd, index) = match data.region {
-            PtrRegion::MapValue { fd, index } => (fd, index),
-            _ => return Err(self.unsupported(pc, "dynptr_from_mem target region not modeled")),
-        };
-        let value_size = self
-            .cfg
-            .maps
-            .get(&fd)
-            .map(|m| m.value_size as i64)
-            .unwrap_or(0);
-        if data.offset < 0 || data.offset > value_size {
+        // The kernel resolves the slot through `dynptr_get_spi`: two stack
+        // slots (16 bytes) starting at an aligned offset inside the frame.
+        let limit = self.cfg.stack_limit as i64;
+        if offset.rem_euclid(16) != 0 || offset > -16 || offset < -limit {
             return Err(self.viol(
                 pc,
                 insn,
-                GapClass::G2,
-                format!("map-value[fd={fd},index={index}]"),
-                data.offset,
-                0,
-                "dynptr_from_mem data pointer outside map value",
-                data.origin,
+                GapClass::G4,
+                format!("stack[frame={frame}]"),
+                offset,
+                16,
+                "dynptr_from_mem arg #4 is not an aligned 16-byte stack slot",
+                Origin::Unknown,
             ));
         }
-        let available = (value_size - data.offset) as u64;
-        if size > available || size > u32::MAX as u64 {
-            // the helper fails with -EINVAL at runtime
-            return Ok(RtValue::scalar(
-                (-22i64) as u64,
-                Origin::Helper { id: 197, pc },
-            ));
-        }
+        let key = DynptrKey { frame, offset };
+        // The helper always writes the 16-byte dynptr (zero on the error
+        // path: `bpf_dynptr_set_null`), which also invalidates a dynptr that
+        // previously lived in this slot.
         let slot_ptr = RtValue::Ptr(Ptr::new(PtrRegion::Stack { frame }, offset));
         self.write_stack_bytes(pc, insn, slot_ptr, &[0u8; 16])?;
-        self.mem.dynptrs.insert(
-            (frame, offset),
-            DynptrSlot {
-                target: data,
-                len: size as u32,
-            },
-        );
+        let empty = |mem: &mut Memory, valid: bool, target: Ptr, len: u32| {
+            mem.dynptrs.insert(key, DynptrSlot { target, len, valid });
+        };
+        if size > DYNPTR_MAX_SIZE {
+            empty(&mut self.mem, false, data, 0);
+            return Ok(RtValue::scalar(E2BIG, Origin::Helper { id: 197, pc }));
+        }
+        // `flags` is unsupported by the helper: -EINVAL, empty dynptr.
+        if flags != 0 {
+            empty(&mut self.mem, false, data, 0);
+            return Ok(RtValue::scalar(EINVAL, Origin::Helper { id: 197, pc }));
+        }
+        let capacity = self.dynptr_target_capacity(pc, insn, data)?;
+        if size > capacity {
+            // The kernel verifier enforces `size <= region` before the call;
+            // a concrete overrun is a model-level divergence, handled like
+            // the helper's error path (empty dynptr).
+            empty(&mut self.mem, false, data, 0);
+            return Ok(RtValue::scalar(EINVAL, Origin::Helper { id: 197, pc }));
+        }
+        empty(&mut self.mem, true, data, size as u32);
         Ok(RtValue::scalar(0, Origin::Helper { id: 197, pc }))
     }
 
     fn helper_dynptr_read(&mut self, pc: u32, insn: &BpfInsn) -> R<RtValue> {
         let dst_val = self.read_reg(pc, insn, 1)?;
         let (len, _) = self.read_bits_allow_ptr_leaks(pc, insn, 2)?;
-        let slot = self.dynptr_slot(pc, insn, 3)?;
+        let (_key, slot) = self.dynptr_slot(pc, insn, 3)?;
         let (offset, _) = self.read_bits_allow_ptr_leaks(pc, insn, 4)?;
-        let _flags = self.read_bits_allow_ptr_leaks(pc, insn, 5)?;
-        if offset
-            .checked_add(len)
-            .is_none_or(|end| end > slot.len as u64)
-        {
-            return Ok(RtValue::scalar(
-                (-22i64) as u64,
-                Origin::Helper { id: 201, pc },
-            ));
+        let (flags, _) = self.read_bits_allow_ptr_leaks(pc, insn, 5)?;
+        // `__bpf_dynptr_read`: `!src->data || flags` is -EINVAL, the
+        // offset/length check is -E2BIG.
+        if !slot.valid || flags != 0 {
+            return Ok(RtValue::scalar(EINVAL, Origin::Helper { id: 201, pc }));
         }
-        let len_usize = len as usize;
-        let mut bytes = vec![0u8; len_usize];
-        let Ptr {
-            region,
-            offset: target_off,
-            ..
-        } = slot.target;
-        match region {
-            PtrRegion::MapValue { fd, index } => {
-                let map_off = target_off + offset as i64;
-                let cell = self.ensure_cell(fd, index);
-                for i in 0..len_usize {
-                    bytes[i] = cell.bytes[(map_off as usize) + i];
-                }
-            }
-            _ => return Err(self.unsupported(pc, "dynptr target region not modeled")),
+        if !Self::dynptr_off_len_ok(offset, len, slot.len) {
+            return Ok(RtValue::scalar(E2BIG, Origin::Helper { id: 201, pc }));
         }
-        self.write_stack_bytes(pc, insn, dst_val, &bytes)?;
+        let bytes = self.dynptr_read_bytes(pc, insn, slot.target, offset, len as usize)?;
+        self.write_helper_mem(pc, insn, dst_val, &bytes, "dynptr_read dst")?;
         Ok(RtValue::scalar(0, Origin::Helper { id: 201, pc }))
     }
 
     fn helper_dynptr_write(&mut self, pc: u32, insn: &BpfInsn) -> R<RtValue> {
-        let slot = self.dynptr_slot(pc, insn, 1)?;
+        let (_key, slot) = self.dynptr_slot(pc, insn, 1)?;
         let (offset, _) = self.read_bits_allow_ptr_leaks(pc, insn, 2)?;
         let src_val = self.read_reg(pc, insn, 3)?;
         let (len, _) = self.read_bits_allow_ptr_leaks(pc, insn, 4)?;
-        let _flags = self.read_bits_allow_ptr_leaks(pc, insn, 5)?;
-        if offset
-            .checked_add(len)
-            .is_none_or(|end| end > slot.len as u64)
-        {
-            return Ok(RtValue::scalar(
-                (-22i64) as u64,
-                Origin::Helper { id: 202, pc },
-            ));
+        let (flags, _) = self.read_bits_allow_ptr_leaks(pc, insn, 5)?;
+        // `__bpf_dynptr_write`: `!dst->data || rdonly` is -EINVAL, a
+        // non-zero flags for the LOCAL type is -EINVAL as well.
+        if !slot.valid || flags != 0 {
+            return Ok(RtValue::scalar(EINVAL, Origin::Helper { id: 202, pc }));
         }
-        let bytes = self.read_stack_bytes(pc, insn, src_val, len as usize, "dynptr_write src")?;
-        let Ptr {
-            region,
-            offset: target_off,
-            ..
-        } = slot.target;
-        match region {
-            PtrRegion::MapValue { fd, index } => {
-                let map_off = (target_off + offset as i64) as usize;
-                let cell = self.ensure_cell(fd, index);
-                cell.bytes[map_off..map_off + bytes.len()].copy_from_slice(&bytes);
-                for d in &mut cell.defined[map_off..map_off + bytes.len()] {
-                    *d = true;
-                }
-            }
-            _ => return Err(self.unsupported(pc, "dynptr target region not modeled")),
+        if !Self::dynptr_off_len_ok(offset, len, slot.len) {
+            return Ok(RtValue::scalar(E2BIG, Origin::Helper { id: 202, pc }));
         }
+        let bytes = self.read_helper_mem(pc, insn, src_val, len as usize, "dynptr_write src")?;
+        self.dynptr_target_store(pc, insn, slot.target, offset, &bytes)?;
         Ok(RtValue::scalar(0, Origin::Helper { id: 202, pc }))
     }
 
     fn helper_dynptr_data(&mut self, pc: u32, insn: &BpfInsn) -> R<RtValue> {
-        let slot = self.dynptr_slot(pc, insn, 1)?;
+        let (key, slot) = self.dynptr_slot(pc, insn, 1)?;
         let (offset, _) = self.read_bits_allow_ptr_leaks(pc, insn, 2)?;
         let (len, _) = self.read_bits_allow_ptr_leaks(pc, insn, 3)?;
-        if offset
-            .checked_add(len)
-            .is_none_or(|end| end > slot.len as u64)
-            || len > u32::MAX as u64
-        {
+        // `bpf_dynptr_data`: a null/invalid dynptr, an out-of-range request
+        // and a read-only dynptr all return NULL.
+        if !slot.valid || !Self::dynptr_off_len_ok(offset, len, slot.len) {
             return Ok(RtValue::scalar(0, Origin::Helper { id: 203, pc }));
         }
-        let Ptr {
-            region,
-            offset: target_off,
-            ..
-        } = slot.target;
-        match region {
-            PtrRegion::MapValue { fd, index } => Ok(RtValue::Ptr(Ptr::new(
-                PtrRegion::MapSlice {
-                    fd,
-                    index,
-                    base: target_off + offset as i64,
-                    len: len as u32,
-                },
-                0,
-            ))),
-            _ => Err(self.unsupported(pc, "dynptr_data target region not modeled")),
+        if len > u32::MAX as u64 {
+            return Err(self.unsupported(
+                pc,
+                "dynptr_data length exceeds the modeled 32-bit slice width",
+            ));
         }
+        match slot.target.region {
+            PtrRegion::MapValue { fd, index } => {
+                let slice = (fd, index, slot.target.offset + offset as i64, len as u32);
+                self.mem.dynptr_slices.entry(key).or_default().push(slice);
+                Ok(RtValue::Ptr(Ptr {
+                    region: PtrRegion::MapSlice {
+                        fd,
+                        index,
+                        base: slice.2,
+                        len: slice.3,
+                    },
+                    offset: 0,
+                    origin: Origin::Helper { id: 203, pc },
+                }))
+            }
+            // The slice lifetime of a stack-backed dynptr cannot be encoded
+            // in the shared pointer regions; report the surface instead of
+            // handing out an unbounded stack pointer.
+            _ => Err(self.unsupported(pc, "dynptr_data over a non-map-value dynptr not modeled")),
+        }
+    }
+
+    /// The kernel's `bpf_dynptr_check_off_len`
+    /// (`include/linux/bpf.h`): `len <= size && offset <= size - len`.
+    fn dynptr_off_len_ok(offset: u64, len: u64, size: u32) -> bool {
+        let size = size as u64;
+        len <= size && offset <= size - len
     }
 }
 
@@ -2670,6 +4148,38 @@ enum CmpOp {
     Sge,
     Slt,
     Sle,
+}
+
+impl CmpOp {
+    fn branch_op(self) -> BranchOp {
+        match self {
+            CmpOp::Eq => BranchOp::Eq,
+            CmpOp::Ne => BranchOp::Ne,
+            CmpOp::Ugt => BranchOp::Gt,
+            CmpOp::Uge => BranchOp::Ge,
+            CmpOp::Ult => BranchOp::Lt,
+            CmpOp::Ule => BranchOp::Le,
+            CmpOp::Sgt => BranchOp::Sgt,
+            CmpOp::Sge => BranchOp::Sge,
+            CmpOp::Slt => BranchOp::Slt,
+            CmpOp::Sle => BranchOp::Sle,
+        }
+    }
+}
+
+fn jmp32_branch_op(op: Jmp32Op) -> BranchOp {
+    match op {
+        Jmp32Op::Eq => BranchOp::Eq,
+        Jmp32Op::Ne => BranchOp::Ne,
+        Jmp32Op::Gt => BranchOp::Gt,
+        Jmp32Op::Ge => BranchOp::Ge,
+        Jmp32Op::Lt => BranchOp::Lt,
+        Jmp32Op::Le => BranchOp::Le,
+        Jmp32Op::Sgt => BranchOp::Sgt,
+        Jmp32Op::Sge => BranchOp::Sge,
+        Jmp32Op::Slt => BranchOp::Slt,
+        Jmp32Op::Sle => BranchOp::Sle,
+    }
 }
 
 fn eval_cmp64(op: CmpOp, a: u64, b: u64) -> bool {
@@ -2715,4 +4225,1039 @@ fn bytes_to_u64(bytes: &[u8]) -> u64 {
         raw |= (*b as u64) << (8 * i);
     }
     raw
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::env::{MapInfo, MapType};
+    use crate::insn::MemSize;
+    use crate::prog_type::ProgType;
+    use crate::runtime::{RuntimeInput, RuntimeOutcome, run_runtime};
+    use std::collections::HashMap;
+
+    fn kfunc_cfg() -> RuntimeConfig {
+        let mut maps = HashMap::new();
+        maps.insert(
+            1,
+            MapInfo {
+                map_type: MapType::Array,
+                key_size: 4,
+                value_size: 16,
+                max_entries: 1,
+            },
+        );
+        RuntimeConfig {
+            maps,
+            ..RuntimeConfig::default()
+        }
+    }
+
+    fn helper_cfg() -> RuntimeConfig {
+        let mut maps = HashMap::new();
+        maps.insert(
+            1,
+            MapInfo {
+                map_type: MapType::Array,
+                key_size: 4,
+                value_size: 8,
+                max_entries: 1,
+            },
+        );
+        maps.insert(
+            2,
+            MapInfo {
+                map_type: MapType::Ringbuf,
+                key_size: 4,
+                value_size: 8,
+                max_entries: 1,
+            },
+        );
+        RuntimeConfig {
+            maps,
+            ..RuntimeConfig::default()
+        }
+    }
+
+    fn base(cfg: &RuntimeConfig) -> RuntimeInput {
+        RuntimeInput::baseline(cfg)
+    }
+
+    fn map_value(dst: u8, offset: u32) -> BpfInsn {
+        BpfInsn::LdMapValue {
+            dst,
+            fd: 1,
+            offset,
+            key_size: 4,
+            value_size: 8,
+        }
+    }
+
+    fn call(imm: i32) -> BpfInsn {
+        BpfInsn::Call { imm }
+    }
+
+    fn kfunc(btf_id: i32) -> BpfInsn {
+        BpfInsn::CallKfunc { btf_id }
+    }
+
+    fn exit() -> BpfInsn {
+        BpfInsn::Exit
+    }
+
+    fn run(prog: &[BpfInsn], cfg: &RuntimeConfig, input: &RuntimeInput) -> RuntimeOutcome {
+        run_runtime(prog, cfg, input)
+    }
+
+    fn violation(out: &RuntimeOutcome) -> &Violation {
+        out.violation()
+            .unwrap_or_else(|| panic!("expected a violation, got {:?}", out.status))
+    }
+
+    fn unsupported_reason(out: &RuntimeOutcome) -> &str {
+        match &out.status {
+            RuntimeStatus::Unsupported { reason, .. } => reason,
+            other => panic!("expected unsupported, got {other:?}"),
+        }
+    }
+
+    // ── kfunc contracts ────────────────────────────────────────────────────
+
+    #[test]
+    fn kfunc_unknown_btf_id_is_unsupported_not_a_verdict() {
+        let cfg = kfunc_cfg();
+        let prog = vec![kfunc(12345), exit()];
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(
+            unsupported_reason(&out).contains("no runtime contract"),
+            "{:?}",
+            out.status
+        );
+    }
+
+    #[test]
+    fn kfunc_object_arguments_must_be_btf_pointers() {
+        let cfg = kfunc_cfg();
+        // bpf_obj_drop(scalar)
+        let prog = vec![BpfInsn::MovImm { dst: 1, imm: 1 }, kfunc(94599), exit()];
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert_eq!(violation(&out).class, GapClass::G4);
+
+        // bpf_obj_drop(NULL)
+        let prog = vec![BpfInsn::MovImm { dst: 1, imm: 0 }, kfunc(94599), exit()];
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert_eq!(violation(&out).class, GapClass::G4);
+
+        // bpf_refcount_acquire(NULL)
+        let prog = vec![BpfInsn::MovImm { dst: 1, imm: 0 }, kfunc(94881), exit()];
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert_eq!(violation(&out).class, GapClass::G4);
+
+        // a map value pointer is not a BTF object either
+        let prog = vec![map_value(1, 0), kfunc(94599), exit()];
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert_eq!(violation(&out).class, GapClass::G4);
+    }
+
+    #[test]
+    fn kptr_xchg_destination_must_be_a_kptr_slot() {
+        let cfg = kfunc_cfg();
+        // scalar destination
+        let prog = vec![
+            BpfInsn::MovImm { dst: 1, imm: 7 },
+            BpfInsn::MovImm { dst: 2, imm: 0 },
+            kfunc(94041),
+            exit(),
+        ];
+        let out = run(&prog, &cfg, &base(&cfg));
+        let v = violation(&out);
+        assert_eq!(v.class, GapClass::G4);
+        assert!(v.detail.contains("destination"), "{}", v.detail);
+
+        // an unaligned map value slot
+        let prog = vec![
+            map_value(1, 4),
+            BpfInsn::MovImm { dst: 2, imm: 0 },
+            kfunc(94041),
+            exit(),
+        ];
+        let out = run(&prog, &cfg, &base(&cfg));
+        let v = violation(&out);
+        assert_eq!(v.class, GapClass::G4);
+        assert!(
+            v.detail.contains("destination") || v.detail.contains("aligned 8-byte"),
+            "{}",
+            v.detail
+        );
+    }
+
+    #[test]
+    fn kptr_xchg_empty_slot_returns_null_and_stores_nothing() {
+        let cfg = kfunc_cfg();
+        let prog = vec![
+            map_value(1, 0),
+            BpfInsn::MovImm { dst: 2, imm: 0 },
+            kfunc(94041),
+            exit(),
+        ];
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        assert_eq!(out.trace.retval, Some(0));
+    }
+
+    /// `bpf_kptr_xchg(dst, NULL)` with a map kptr field seeded from a
+    /// previous program run (decision bit 0) hands the program an owning
+    /// reference; the full acquire/drop lifecycle then runs on it.
+    fn seeded_object_prog() -> Vec<BpfInsn> {
+        vec![
+            map_value(6, 0),                    // pc 0: r6 = &map->kptr
+            BpfInsn::MovReg { dst: 1, src: 6 }, // pc 1
+            BpfInsn::MovImm { dst: 2, imm: 0 }, // pc 2
+            kfunc(94041),                       // pc 3: r0 = old kptr (or NULL)
+            BpfInsn::JeqImm {
+                dst: 0,
+                imm: 0,
+                offset: 11,
+            }, // pc 4: NULL -> exit(0) at pc 16
+            BpfInsn::MovReg { dst: 7, src: 0 }, // pc 5: r7 = object
+            BpfInsn::MovReg { dst: 1, src: 7 }, // pc 6
+            kfunc(94881),                       // pc 7: acquire -> refs 2
+            BpfInsn::MovReg { dst: 1, src: 7 }, // pc 8
+            kfunc(94599),                       // pc 9: drop -> refs 1
+            BpfInsn::MovReg { dst: 1, src: 7 }, // pc 10
+            kfunc(94599),                       // pc 11: drop -> freed
+            BpfInsn::MovReg { dst: 1, src: 7 }, // pc 12
+            kfunc(94599),                       // pc 13: double drop -> G4
+            BpfInsn::MovImm { dst: 0, imm: 0 }, // pc 14
+            exit(),                             // pc 15
+            exit(),                             // pc 16 (NULL path)
+        ]
+    }
+
+    #[test]
+    fn kptr_seeded_object_lifecycle_and_double_drop() {
+        let cfg = kfunc_cfg();
+        let normal = vec![
+            map_value(6, 0),
+            BpfInsn::MovReg { dst: 1, src: 6 },
+            BpfInsn::MovImm { dst: 2, imm: 0 },
+            kfunc(94041),
+            BpfInsn::JeqImm {
+                dst: 0,
+                imm: 0,
+                offset: 3,
+            },
+            BpfInsn::MovReg { dst: 7, src: 0 },
+            BpfInsn::MovImm { dst: 0, imm: 0 },
+            exit(),
+            exit(),
+        ];
+        // without a seeded slot the exchange returns NULL and the guard exits
+        let out = run(&normal, &cfg, &base(&cfg));
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        assert_eq!(out.trace.retval, Some(0));
+
+        // a seeded slot returns a live object: two drops are fine, the
+        // third is a double drop
+        let mut input = base(&cfg);
+        input.decisions = vec![1];
+        let out = run(&seeded_object_prog(), &cfg, &input);
+        let v = violation(&out);
+        assert_eq!(v.class, GapClass::G4);
+        assert!(
+            v.detail.contains("double drop")
+                || v.detail.contains("after its last reference was released"),
+            "{}",
+            v.detail
+        );
+    }
+
+    #[test]
+    fn kptr_acquire_after_release_is_a_lifetime_violation() {
+        let cfg = kfunc_cfg();
+        let prog = vec![
+            map_value(6, 0),
+            BpfInsn::MovReg { dst: 1, src: 6 },
+            BpfInsn::MovImm { dst: 2, imm: 0 },
+            kfunc(94041),
+            BpfInsn::JeqImm {
+                dst: 0,
+                imm: 0,
+                offset: 6,
+            },
+            BpfInsn::MovReg { dst: 7, src: 0 },
+            BpfInsn::MovReg { dst: 1, src: 7 },
+            kfunc(94599), // refs 1 -> freed
+            BpfInsn::MovReg { dst: 1, src: 7 },
+            kfunc(94881), // acquire after release -> G4
+            BpfInsn::MovImm { dst: 0, imm: 0 },
+            exit(),
+            exit(),
+        ];
+        let mut input = base(&cfg);
+        input.decisions = vec![1];
+        let out = run(&prog, &cfg, &input);
+        let v = violation(&out);
+        assert_eq!(v.class, GapClass::G4);
+        assert!(
+            v.detail.contains("after its last reference was released"),
+            "{}",
+            v.detail
+        );
+    }
+
+    #[test]
+    fn kptr_xchg_transfers_the_object_between_slots() {
+        let cfg = kfunc_cfg();
+        let prog = vec![
+            map_value(6, 0),                    // pc 0: r6 = slot A
+            BpfInsn::MovReg { dst: 1, src: 6 }, // pc 1
+            BpfInsn::MovImm { dst: 2, imm: 0 }, // pc 2
+            kfunc(94041),                       // pc 3: r0 = seeded A (or NULL)
+            BpfInsn::JeqImm {
+                dst: 0,
+                imm: 0,
+                offset: 12,
+            }, // pc 4
+            BpfInsn::MovReg { dst: 7, src: 0 }, // pc 5: r7 = object
+            map_value(1, 8),                    // pc 6: r1 = slot B
+            BpfInsn::MovReg { dst: 2, src: 7 }, // pc 7
+            kfunc(94041),                       // pc 8: slot B <- object, r0 = NULL
+            BpfInsn::JeqImm {
+                dst: 0,
+                imm: 0,
+                offset: 1,
+            }, // pc 9: r0 must be NULL
+            exit(),                             // pc 10 (bad path)
+            map_value(1, 8),                    // pc 11: r1 = slot B again
+            BpfInsn::MovImm { dst: 2, imm: 0 }, // pc 12
+            kfunc(94041),                       // pc 13: r0 = the object back
+            BpfInsn::MovReg { dst: 1, src: 0 }, // pc 14
+            kfunc(94599),                       // pc 15: drop the last ref
+            BpfInsn::MovImm { dst: 0, imm: 0 }, // pc 16
+            exit(),                             // pc 17
+            exit(),                             // pc 18
+        ];
+        let mut input = base(&cfg);
+        input.decisions = vec![1];
+        let out = run(&prog, &cfg, &input);
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+    }
+
+    #[test]
+    fn kptr_object_survives_a_stack_spill() {
+        let cfg = kfunc_cfg();
+        let prog = vec![
+            map_value(6, 0),
+            BpfInsn::MovReg { dst: 1, src: 6 },
+            BpfInsn::MovImm { dst: 2, imm: 0 },
+            kfunc(94041),
+            BpfInsn::JeqImm {
+                dst: 0,
+                imm: 0,
+                offset: 5,
+            },
+            BpfInsn::StMem {
+                src: 0,
+                base: 10,
+                offset: -8,
+                size: MemSize::DW,
+            },
+            BpfInsn::LdMem {
+                dst: 1,
+                base: 10,
+                offset: -8,
+                size: MemSize::DW,
+                sign_extend: false,
+            },
+            kfunc(94599),
+            BpfInsn::MovImm { dst: 0, imm: 0 },
+            exit(),
+            exit(),
+        ];
+        let mut input = base(&cfg);
+        input.decisions = vec![1];
+        let out = run(&prog, &cfg, &input);
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+    }
+
+    #[test]
+    fn btf_object_pointer_cannot_be_used_as_a_map_or_dereferenced() {
+        let cfg = kfunc_cfg();
+        // r1 = object; map_lookup expects a map pointer -> G4
+        let prog = vec![
+            map_value(6, 0),
+            BpfInsn::MovReg { dst: 1, src: 6 },
+            BpfInsn::MovImm { dst: 2, imm: 0 },
+            kfunc(94041),
+            BpfInsn::JeqImm {
+                dst: 0,
+                imm: 0,
+                offset: 4,
+            },
+            BpfInsn::MovReg { dst: 1, src: 0 },
+            BpfInsn::MovReg { dst: 2, src: 10 },
+            BpfInsn::AddImm { dst: 2, imm: -4 },
+            call(1),
+            exit(),
+            exit(),
+        ];
+        let mut input = base(&cfg);
+        input.decisions = vec![1];
+        let out = run(&prog, &cfg, &input);
+        assert_eq!(violation(&out).class, GapClass::G4);
+
+        // dereferencing a BTF object pointer is an unmodeled surface
+        let prog = vec![
+            map_value(6, 0),
+            BpfInsn::MovReg { dst: 1, src: 6 },
+            BpfInsn::MovImm { dst: 2, imm: 0 },
+            kfunc(94041),
+            BpfInsn::JeqImm {
+                dst: 0,
+                imm: 0,
+                offset: 2,
+            },
+            BpfInsn::LdMem {
+                dst: 0,
+                base: 0,
+                offset: 0,
+                size: MemSize::DW,
+                sign_extend: false,
+            },
+            exit(),
+            exit(),
+        ];
+        let out = run(&prog, &cfg, &input);
+        assert!(
+            unsupported_reason(&out).contains("BTF object pointer"),
+            "{:?}",
+            out.status
+        );
+    }
+
+    // ── context packet pointer fields ──────────────────────────────────────
+
+    fn skb_bounds_prog() -> Vec<BpfInsn> {
+        // r2 = data; r2 += 8; if r2 > data_end goto exit; r0 = *(u8*)r2
+        // (offset 76 = data, 80 = data_end)
+        vec![
+            BpfInsn::MovReg { dst: 6, src: 1 },
+            BpfInsn::LdMem {
+                dst: 2,
+                base: 6,
+                offset: 76,
+                size: MemSize::W,
+                sign_extend: false,
+            },
+            BpfInsn::LdMem {
+                dst: 3,
+                base: 6,
+                offset: 80,
+                size: MemSize::W,
+                sign_extend: false,
+            },
+            BpfInsn::AddImm { dst: 2, imm: 8 },
+            BpfInsn::Jge {
+                dst: 2,
+                src: 3,
+                offset: 2,
+            },
+            BpfInsn::LdMem {
+                dst: 0,
+                base: 2,
+                offset: 0,
+                size: MemSize::B,
+                sign_extend: false,
+            },
+            exit(),
+            BpfInsn::MovImm { dst: 0, imm: 0 },
+            exit(),
+        ]
+    }
+
+    #[test]
+    fn skb_packet_pointers_carry_packet_bounds_for_every_skb_type() {
+        for prog_type in [
+            ProgType::SocketFilter,
+            ProgType::SchedCls,
+            ProgType::SchedAct,
+            ProgType::CgroupSkb,
+        ] {
+            let mut cfg = helper_cfg();
+            cfg.prog_type = prog_type;
+            let mut input = base(&cfg);
+            input.packet = vec![0x11; 8];
+            let out = run(&skb_bounds_prog(), &cfg, &input);
+            assert!(
+                matches!(out.status, RuntimeStatus::Clean),
+                "{prog_type}: {:?}",
+                out.status
+            );
+            // the bounds check prunes the byte load at offset 8
+            assert_eq!(out.trace.retval, Some(0), "{prog_type}");
+            assert!(out.trace.ctx_reads.contains(&(76, 4)), "{prog_type}");
+            assert!(out.trace.ctx_reads.contains(&(80, 4)), "{prog_type}");
+
+            // a wider packet reaches the same load; provenance is the ctx read
+            let mut input = base(&cfg);
+            input.packet = vec![0x2a; 9];
+            let out = run(&skb_bounds_prog(), &cfg, &input);
+            assert!(
+                matches!(out.status, RuntimeStatus::Clean),
+                "{prog_type}: {:?}",
+                out.status
+            );
+            assert_eq!(out.trace.retval, Some(0x2a), "{prog_type}");
+        }
+    }
+
+    #[test]
+    fn packet_oob_read_reports_the_ctx_field_provenance() {
+        let mut cfg = helper_cfg();
+        cfg.prog_type = ProgType::SchedCls;
+        // r2 = *(u32 *)(r1 + 76); r0 = *(u8 *)(r2 + 64)
+        let prog = vec![
+            BpfInsn::LdMem {
+                dst: 2,
+                base: 1,
+                offset: 76,
+                size: MemSize::W,
+                sign_extend: false,
+            },
+            BpfInsn::LdMem {
+                dst: 0,
+                base: 2,
+                offset: 64,
+                size: MemSize::B,
+                sign_extend: false,
+            },
+            exit(),
+        ];
+        let out = run(&prog, &cfg, &base(&cfg));
+        let v = violation(&out);
+        assert_eq!(v.class, GapClass::G2);
+        assert_eq!(v.region, "packet");
+        assert_eq!(v.origin, Origin::Ctx { off: 76, size: 4 });
+    }
+
+    #[test]
+    fn xdp_data_end_bounds_and_ctx_scalar_provenance() {
+        let mut cfg = helper_cfg();
+        cfg.prog_type = ProgType::Xdp;
+        // r2 = xdp_md.data(0); r3 = xdp_md.data_end(4); if r2 >= r3 goto +2
+        let prog = vec![
+            BpfInsn::MovReg { dst: 6, src: 1 },
+            BpfInsn::LdMem {
+                dst: 2,
+                base: 6,
+                offset: 0,
+                size: MemSize::W,
+                sign_extend: false,
+            },
+            BpfInsn::LdMem {
+                dst: 3,
+                base: 6,
+                offset: 4,
+                size: MemSize::W,
+                sign_extend: false,
+            },
+            BpfInsn::Jge {
+                dst: 2,
+                src: 3,
+                offset: 2,
+            },
+            BpfInsn::LdMem {
+                dst: 0,
+                base: 2,
+                offset: 0,
+                size: MemSize::B,
+                sign_extend: false,
+            },
+            exit(),
+            BpfInsn::MovImm { dst: 0, imm: 0 },
+            exit(),
+        ];
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(matches!(out.status, RuntimeStatus::Clean));
+        // an empty packet: data == data_end, the guard exits
+        assert_eq!(out.trace.retval, Some(0));
+    }
+
+    #[test]
+    fn data_meta_and_sk_stay_unmodeled_surfaces() {
+        let mut cfg = helper_cfg();
+        cfg.prog_type = ProgType::SchedCls;
+        for (offset, size) in [(140, MemSize::W), (168, MemSize::DW)] {
+            let prog = vec![
+                BpfInsn::LdMem {
+                    dst: 0,
+                    base: 1,
+                    offset,
+                    size,
+                    sign_extend: false,
+                },
+                exit(),
+            ];
+            let out = run(&prog, &cfg, &base(&cfg));
+            assert!(
+                matches!(out.status, RuntimeStatus::Unsupported { .. }),
+                "offset {offset}: {:?}",
+                out.status
+            );
+        }
+        cfg.prog_type = ProgType::Xdp;
+        let prog = vec![
+            BpfInsn::LdMem {
+                dst: 0,
+                base: 1,
+                offset: 8,
+                size: MemSize::W,
+                sign_extend: false,
+            },
+            exit(),
+        ];
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(matches!(out.status, RuntimeStatus::Unsupported { .. }));
+    }
+
+    // ── dynptr state ───────────────────────────────────────────────────────
+
+    fn dynptr_from_mem_stack_prog(read_dst_off: i32, read_len: i32, flags: i32) -> Vec<BpfInsn> {
+        // from_mem(r10 - 32 /*8-byte stack buffer*/, 8, flags, r10 - 16)
+        // read(r10 + read_dst_off, read_len, r10 - 16, 0, 0)
+        vec![
+            BpfInsn::MovReg { dst: 1, src: 10 },
+            BpfInsn::AddImm { dst: 1, imm: -32 },
+            BpfInsn::MovImm { dst: 2, imm: 8 },
+            BpfInsn::MovImm { dst: 3, imm: flags },
+            BpfInsn::MovReg { dst: 4, src: 10 },
+            BpfInsn::AddImm { dst: 4, imm: -16 },
+            call(197),
+            BpfInsn::MovReg { dst: 6, src: 0 }, // pc 7: save from_mem result
+            BpfInsn::MovReg { dst: 1, src: 10 },
+            BpfInsn::AddImm {
+                dst: 1,
+                imm: read_dst_off,
+            },
+            BpfInsn::MovImm {
+                dst: 2,
+                imm: read_len,
+            },
+            BpfInsn::MovReg { dst: 3, src: 10 },
+            BpfInsn::AddImm { dst: 3, imm: -16 },
+            BpfInsn::MovImm { dst: 4, imm: 0 },
+            BpfInsn::MovImm { dst: 5, imm: 0 },
+            call(201),
+            exit(),
+        ]
+    }
+
+    #[test]
+    fn dynptr_from_mem_over_a_stack_buffer_roundtrips() {
+        let cfg = helper_cfg();
+        let prog = dynptr_from_mem_stack_prog(-48, 8, 0);
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        assert_eq!(out.trace.retval, Some(0));
+    }
+
+    #[test]
+    fn failed_dynptr_from_mem_leaves_an_empty_dynptr() {
+        let cfg = helper_cfg();
+        // flags != 0 -> -EINVAL; the slot still holds a (null) dynptr, so the
+        // following read returns -EINVAL instead of a contract violation
+        let prog = dynptr_from_mem_stack_prog(-48, 8, 1);
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        assert_eq!(out.trace.retval, Some(EINVAL));
+
+        // too-large size -> -E2BIG from the helper, empty dynptr afterwards
+        let prog = dynptr_from_mem_stack_prog(-48, 8, 0);
+        let mut prog = prog;
+        prog[2] = BpfInsn::MovImm {
+            dst: 2,
+            imm: DYNPTR_MAX_SIZE as i32 + 1,
+        };
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        assert_eq!(out.trace.retval, Some(EINVAL)); // the read on the empty dynptr
+    }
+
+    #[test]
+    fn dynptr_read_bounds_return_e2big() {
+        let cfg = helper_cfg();
+        let prog = dynptr_from_mem_stack_prog(-48, 16, 0);
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        assert_eq!(out.trace.retval, Some(E2BIG));
+
+        // a request straddling the end is -E2BIG as well
+        let prog = dynptr_from_mem_stack_prog(-48, 6, 0);
+        let mut prog = prog;
+        prog[13] = BpfInsn::MovImm { dst: 4, imm: 4 };
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(matches!(out.status, RuntimeStatus::Clean));
+        assert_eq!(out.trace.retval, Some(E2BIG));
+    }
+
+    fn dynptr_data_slice_prog() -> Vec<BpfInsn> {
+        // from_mem(map value fd1, 8, 0, r10 - 16); data(r10 - 16, 0, 4)
+        // then overwrite the dynptr slot and access the slice
+        vec![
+            map_value(1, 0),
+            BpfInsn::MovImm { dst: 2, imm: 8 },
+            BpfInsn::MovImm { dst: 3, imm: 0 },
+            BpfInsn::MovReg { dst: 4, src: 10 },
+            BpfInsn::AddImm { dst: 4, imm: -16 },
+            call(197),
+            BpfInsn::MovReg { dst: 1, src: 10 },
+            BpfInsn::AddImm { dst: 1, imm: -16 },
+            BpfInsn::MovImm { dst: 2, imm: 0 },
+            BpfInsn::MovImm { dst: 3, imm: 4 },
+            call(203), // pc 11: r0 = slice
+            BpfInsn::MovReg { dst: 7, src: 0 },
+            BpfInsn::StMemImm {
+                imm: 0,
+                base: 10,
+                offset: -16,
+                size: MemSize::DW,
+            }, // pc 13: kill the dynptr slot
+            BpfInsn::LdMem {
+                dst: 0,
+                base: 7,
+                offset: 0,
+                size: MemSize::DW,
+                sign_extend: false,
+            },
+            exit(),
+        ]
+    }
+
+    #[test]
+    fn dynptr_slice_dies_with_its_dynptr() {
+        let cfg = helper_cfg();
+        let out = run(&dynptr_data_slice_prog(), &cfg, &base(&cfg));
+        let v = violation(&out);
+        assert_eq!(v.class, GapClass::G4);
+        assert!(v.detail.contains("no longer live"), "{}", v.detail);
+    }
+
+    #[test]
+    fn dynptr_data_out_of_range_returns_null_and_in_range_returns_a_slice() {
+        let cfg = helper_cfg();
+        // from_mem(map value, 8, 0, r10 - 16); data(ptr, 0, len)
+        fn prog(len: i32) -> Vec<BpfInsn> {
+            vec![
+                map_value(1, 0),                      // pc 0
+                BpfInsn::MovImm { dst: 2, imm: 8 },   // pc 1
+                BpfInsn::MovImm { dst: 3, imm: 0 },   // pc 2
+                BpfInsn::MovReg { dst: 4, src: 10 },  // pc 3
+                BpfInsn::AddImm { dst: 4, imm: -16 }, // pc 4
+                call(197),                            // pc 5
+                BpfInsn::MovReg { dst: 1, src: 10 },  // pc 6
+                BpfInsn::AddImm { dst: 1, imm: -16 }, // pc 7
+                BpfInsn::MovImm { dst: 2, imm: 0 },   // pc 8
+                BpfInsn::MovImm { dst: 3, imm: len }, // pc 9
+                call(203),                            // pc 10
+                BpfInsn::MovImm { dst: 0, imm: 0 },   // pc 11
+                exit(),                               // pc 12
+            ]
+        }
+        // len beyond the dynptr -> NULL, the program still exits cleanly
+        let out = run(&prog(16), &cfg, &base(&cfg));
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        assert_eq!(out.trace.retval, Some(0));
+
+        // in-range -> a usable map slice
+        let prog = prog(4);
+        let prog = [
+            prog[..11].to_vec(),
+            vec![
+                BpfInsn::LdMem {
+                    dst: 0,
+                    base: 0,
+                    offset: 0,
+                    size: MemSize::W,
+                    sign_extend: false,
+                },
+                exit(),
+            ],
+        ]
+        .concat();
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        assert!(out.trace.map_accesses.contains(&(1, 0, 0, 4)));
+    }
+
+    #[test]
+    fn dynptr_write_flags_are_rejected() {
+        let cfg = helper_cfg();
+        // from_mem; write(dynptr, 0, r10 - 32, 8, flags=1)
+        let prog = vec![
+            BpfInsn::MovReg { dst: 1, src: 10 },
+            BpfInsn::AddImm { dst: 1, imm: -32 },
+            BpfInsn::MovImm { dst: 2, imm: 8 },
+            BpfInsn::MovImm { dst: 3, imm: 0 },
+            BpfInsn::MovReg { dst: 4, src: 10 },
+            BpfInsn::AddImm { dst: 4, imm: -16 },
+            call(197),
+            BpfInsn::MovReg { dst: 1, src: 10 },
+            BpfInsn::AddImm { dst: 1, imm: -16 },
+            BpfInsn::MovImm { dst: 2, imm: 0 },
+            BpfInsn::MovReg { dst: 3, src: 10 },
+            BpfInsn::AddImm { dst: 3, imm: -32 },
+            BpfInsn::MovImm { dst: 4, imm: 8 },
+            BpfInsn::MovImm { dst: 5, imm: 1 },
+            call(202),
+            exit(),
+        ];
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        assert_eq!(out.trace.retval, Some(EINVAL));
+    }
+
+    #[test]
+    fn dynptr_uninitialized_slot_is_a_contract_violation() {
+        let cfg = helper_cfg();
+        // read(dst, 8, r10 - 16, 0, 0) with no from_mem
+        let prog = vec![
+            BpfInsn::MovReg { dst: 1, src: 10 },
+            BpfInsn::AddImm { dst: 1, imm: -48 },
+            BpfInsn::MovImm { dst: 2, imm: 8 },
+            BpfInsn::MovReg { dst: 3, src: 10 },
+            BpfInsn::AddImm { dst: 3, imm: -16 },
+            BpfInsn::MovImm { dst: 4, imm: 0 },
+            BpfInsn::MovImm { dst: 5, imm: 0 },
+            call(201),
+            exit(),
+        ];
+        let out = run(&prog, &cfg, &base(&cfg));
+        let v = violation(&out);
+        assert_eq!(v.class, GapClass::G4);
+        assert!(
+            v.detail.contains("wrong runtime type")
+                || v.detail.contains("not an initialized dynptr"),
+            "{}",
+            v.detail
+        );
+    }
+
+    // ── ringbuf state ──────────────────────────────────────────────────────
+
+    fn ringbuf_reserve(flags: i32, size: i32) -> Vec<BpfInsn> {
+        vec![
+            BpfInsn::LdMapFd {
+                dst: 1,
+                fd: 2,
+                key_size: 4,
+                value_size: 8,
+                map_type: 1,
+            },
+            BpfInsn::MovImm { dst: 2, imm: size },
+            BpfInsn::MovImm { dst: 3, imm: flags },
+            call(131),
+        ]
+    }
+
+    #[test]
+    fn ringbuf_reserve_with_flags_fails_with_null() {
+        let cfg = helper_cfg();
+        let mut prog = ringbuf_reserve(1, 8);
+        prog.push(exit());
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        assert_eq!(out.trace.retval, Some(0));
+    }
+
+    #[test]
+    fn ringbuf_zero_length_reservation_is_valid_but_not_accessible() {
+        let cfg = helper_cfg();
+        let mut prog = ringbuf_reserve(0, 0);
+        prog.extend([
+            BpfInsn::MovReg { dst: 6, src: 0 },
+            BpfInsn::JeqImm {
+                dst: 6,
+                imm: 0,
+                offset: 2,
+            },
+            BpfInsn::LdMem {
+                dst: 0,
+                base: 6,
+                offset: 0,
+                size: MemSize::B,
+                sign_extend: false,
+            },
+            exit(),
+            BpfInsn::MovImm { dst: 0, imm: 0 },
+            exit(),
+        ]);
+        let out = run(&prog, &cfg, &base(&cfg));
+        let v = violation(&out);
+        assert_eq!(v.class, GapClass::G2);
+        assert!(v.region.starts_with("ringbuf"), "{}", v.region);
+    }
+
+    #[test]
+    fn ringbuf_double_release_is_a_lifetime_violation() {
+        let cfg = helper_cfg();
+        let mut prog = ringbuf_reserve(0, 8);
+        prog.extend([
+            BpfInsn::MovReg { dst: 6, src: 0 },
+            BpfInsn::JeqImm {
+                dst: 6,
+                imm: 0,
+                offset: 5,
+            },
+            BpfInsn::MovReg { dst: 1, src: 6 },
+            BpfInsn::MovImm { dst: 2, imm: 0 },
+            call(132),
+            BpfInsn::MovReg { dst: 1, src: 6 },
+            BpfInsn::MovImm { dst: 2, imm: 0 },
+            call(132),
+            exit(),
+        ]);
+        let out = run(&prog, &cfg, &base(&cfg));
+        let v = violation(&out);
+        assert_eq!(v.class, GapClass::G4);
+        assert!(v.detail.contains("double release"), "{}", v.detail);
+    }
+
+    #[test]
+    fn ringbuf_release_of_a_non_reservation_is_a_contract_violation() {
+        let cfg = helper_cfg();
+        let prog = vec![
+            map_value(1, 0),
+            BpfInsn::MovImm { dst: 2, imm: 0 },
+            call(132),
+            exit(),
+        ];
+        let out = run(&prog, &cfg, &base(&cfg));
+        let v = violation(&out);
+        assert_eq!(v.class, GapClass::G4);
+        assert!(
+            v.detail.contains("wrong runtime type")
+                || v.detail.contains("expects a ringbuf reservation"),
+            "{}",
+            v.detail
+        );
+    }
+
+    #[test]
+    fn ringbuf_reserve_submit_roundtrip_is_clean() {
+        let cfg = helper_cfg();
+        let mut prog = ringbuf_reserve(0, 8);
+        prog.extend([
+            BpfInsn::MovReg { dst: 6, src: 0 },
+            BpfInsn::JeqImm {
+                dst: 6,
+                imm: 0,
+                offset: 4,
+            },
+            BpfInsn::StMemImm {
+                imm: 1,
+                base: 6,
+                offset: 0,
+                size: MemSize::DW,
+            },
+            BpfInsn::MovReg { dst: 1, src: 6 },
+            BpfInsn::MovImm { dst: 2, imm: 0 },
+            call(132),
+            BpfInsn::MovImm { dst: 0, imm: 0 },
+            exit(),
+        ]);
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+    }
+
+    // ── released-dynptr slices and callee frames ───────────────────────────
+
+    #[test]
+    fn callee_local_dynptr_slices_die_with_the_frame() {
+        let cfg = helper_cfg();
+        // main: r1 = map value; call sub; r7 = r0 (slice); r0 = *r7 -> G4
+        // sub at pc 6: from_mem(r1, 8, 0, r10 - 16); data(r10 - 16, 0, 4); exit
+        let prog = vec![
+            map_value(1, 0),
+            BpfInsn::CallSub { offset: 4 },     // pc 1 -> pc 6
+            BpfInsn::MovReg { dst: 7, src: 0 }, // pc 2
+            BpfInsn::LdMem {
+                dst: 0,
+                base: 7,
+                offset: 0,
+                size: MemSize::W,
+                sign_extend: false,
+            }, // pc 3
+            exit(),                             // pc 4
+            exit(),                             // pc 5 (unused)
+            // subprogram
+            BpfInsn::MovImm { dst: 2, imm: 8 },   // pc 6
+            BpfInsn::MovImm { dst: 3, imm: 0 },   // pc 7
+            BpfInsn::MovReg { dst: 4, src: 10 },  // pc 8
+            BpfInsn::AddImm { dst: 4, imm: -16 }, // pc 9
+            call(197),                            // pc 10
+            BpfInsn::MovReg { dst: 1, src: 10 },  // pc 11
+            BpfInsn::AddImm { dst: 1, imm: -16 }, // pc 12
+            BpfInsn::MovImm { dst: 2, imm: 0 },   // pc 13
+            BpfInsn::MovImm { dst: 3, imm: 4 },   // pc 14
+            call(203),                            // pc 15
+            exit(),                               // pc 16
+        ];
+        let out = run(&prog, &cfg, &base(&cfg));
+        let v = violation(&out);
+        assert_eq!(v.class, GapClass::G4);
+        assert!(v.detail.contains("no longer live"), "{}", v.detail);
+    }
 }

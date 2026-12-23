@@ -7,7 +7,13 @@ runtime violation flagged there is a false positive of the runtime model
 (the program is kernel-accepted, so it cannot be a verifier<->execution gap
 unless a confirmation tier proves otherwise).
 
-usage: tools/validate-runtime-corpus.py [--corpus DIR] [--bin PATH]
+With ``--json PATH`` the run also writes the P2-2 KPI artifact: the runtime
+model's false-positive rate on the known-good corpus
+(``false_positive_rate = flagged / total``; null when no program was
+checked). Funnel summaries report this KPI source instead of guessing it
+in-process.
+
+usage: tools/validate-runtime-corpus.py [--corpus DIR] [--bin PATH] [--json OUT]
 """
 import argparse
 import json
@@ -18,13 +24,28 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument(
+        "corpus_positional",
+        nargs="?",
+        default=None,
+        help="optional corpus dir (alternative to --corpus)",
+    )
     ap.add_argument("--corpus", default="/tmp/selftest-corpus")
     ap.add_argument("--bin", default=str(ROOT / "target/debug/gap_find"))
     ap.add_argument("--max-enum", type=int, default=64)
     ap.add_argument("--show", type=int, default=0)
-    args = ap.parse_args()
+    ap.add_argument(
+        "--json",
+        dest="json_out",
+        type=Path,
+        default=None,
+        help="write the KPI artifact (counts + false-positive rate) as JSON",
+    )
+    args = ap.parse_args(argv)
+    if args.corpus_positional is not None:
+        args.corpus = args.corpus_positional
 
     corpus = Path(args.corpus)
     manifest = corpus / "manifest.jsonl"
@@ -92,9 +113,33 @@ def main() -> int:
             errors += 1
             error_list.append((entry["id"], f"exit {proc.returncode}"))
 
+    false_positive_rate = (flagged / total) if total else None
+    if args.json_out is not None:
+        artifact = {
+            "tool": "validate-runtime-corpus",
+            "total": total,
+            "clean": clean,
+            "unsupported": unsupported,
+            "inconclusive": inconclusive,
+            "flagged": flagged,
+            "decode_gaps": decode_gaps,
+            "errors": errors,
+            "false_positive_rate": false_positive_rate,
+        }
+        try:
+            args.json_out.write_text(json.dumps(artifact, indent=2) + "\n")
+        except OSError as exc:
+            print(
+                f"error: cannot write {args.json_out}: {exc}", file=sys.stderr
+            )
+            return 2
+    rate_text = (
+        f"{false_positive_rate:.4f}" if false_positive_rate is not None else "n/a"
+    )
     print(
         f"corpus: total={total} clean={clean} unsupported={unsupported} "
-        f"inconclusive={inconclusive} flagged={flagged} decode_gaps={decode_gaps} errors={errors}"
+        f"inconclusive={inconclusive} flagged={flagged} decode_gaps={decode_gaps} "
+        f"errors={errors} false_positive_rate={rate_text}"
     )
     show = args.show or len(findings)
     for fid, verdict, violation in findings[:show]:

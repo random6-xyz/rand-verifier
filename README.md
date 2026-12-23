@@ -199,3 +199,87 @@ idioms (including the `CtxScalarAccess` and `Alu32BoundAccess` idioms), filters
 to programs the abstract axis accepts, runs the input search, and stores
 findings under `<out-dir>/findings/` with a `summary.json`. `tools/gap-report.sh`
 aggregates the JSON reports by verdict, class, root cause, and confirmation.
+
+### Triage, metrics and replay (P2-2)
+
+Every finding carries a **status** from one model (src/fuzz/oracle.rs
+`FindingStatus`): `kernel-invariant-fail`, `kernel-accept+runtime-violation`,
+`kernel-accept+claim-mismatch`, `kernel-reject+runtime-safe` (overstrict) or
+`model-only`. The status is written to the finding `meta.json`/`report.json`,
+the `gap_mine` manifest rows and the summary's `by_status` counts (cross-checked
+by `tools/validate_gap_funnel.py` against the classic counters). The
+**signature** `(class, pc/insn pattern, claimed-vs-actual, verifier reason)`
+normalizes embedded literals to `#` so variants of one rule violation share a
+key (`by_signature` variant counts, `gap_mine` manifests).
+
+Campaign summaries also carry an additive `kpi` block: `kernel_accept_yield`,
+`runtime_violation_yield`, `feature_coverage` (input channels, helper ids,
+invariant classes), `input_search_secs`, `confirmation_ratio` and
+`false_positive_rate`. The runtime model's false-positive rate needs kernel
+ground truth, so it is produced against the known-good ACCEPT corpus by
+`tools/validate-runtime-corpus.py --json <path>` and is `null` in a campaign
+summary; `tools/kpi-backfill.py` derives the counter-based KPIs for older
+funnel directories.
+
+Performance options on the kernel-first funnel (`gap_mine`/`gap_campaign`):
+
+- `--verdict-cache <file>` — persistent kernel-verdict hash cache (JSONL) keyed
+  by kernel tag, strict mode, prog_flags, prog type and the program bytes.
+  Only ACCEPT/REJECT verdicts are cached; cached rows skip the kernel column
+  (and therefore the claim-oracle log fetch). Host loads key on `uname -r`;
+  `--kernel qemu` needs `--kernel-tag <tag>` (or `RV_QEMU_KERNEL_TAG`, e.g. the
+  `KERNEL_LABEL` from `tools/kernel-baseline.env`) — otherwise the cache stays
+  off rather than sharing verdicts across kernels. `--verdict-cache` requires
+  the kernel-first funnel. QEMU batches already run on a background worker
+  thread (`src/fuzz/qemu.rs`), and parallel campaigns run through
+  `tools/qemu-campaign-parallel.sh`.
+- `--search-budget-secs <n>` — campaign-wide input-search wall-clock budget;
+  once spent, remaining candidates deterministically get a baseline-only
+  search and are counted in `search_budget_exhausted` (0 = unlimited).
+
+Findings are replayable: `gap_find <prog.bin> --replay-input <dir>/input.json`
+re-executes the stored input once (no search) and exits 1 iff it reproduces
+the violation, so `prog.bin` + `input.json` (+ maps sidecar/prog type) are the
+minimal deterministic reproduction. `--reduce N` still shrinks a violating
+program while preserving the violation class.
+
+### Concolic input synthesis (P1-1)
+
+`gap_find` and `gap_campaign` run a concolic/DART phase by default after the
+deterministic boundary/pair enumeration: each observed branch is negated,
+encoded as a Z3 bitvector formula over input channels (`ctx`/packet/map bytes,
+helper scalars and map/ringbuf decisions), and a model is materialized into a
+new `RuntimeInput`. This finds multi-field correlations (for example
+`ctx[0] == 0x42 && ctx[8] == ctx[0] + 13`) that boundary enumeration alone
+misses while retaining the coverage-guided mutation fallback. Helper and
+decision channels are addressed by call site `(pc, ordinal)` with the legacy
+call-order vectors kept as a fallback for old artifacts.
+
+- `--concolic` / `--no-concolic` — enable/disable the concolic phase (default on).
+- `--no-smt` — keep branch-distance/constraint-guided fallback without Z3.
+- `--max-smt-queries <n>` — bound solver/branch queries (default 128).
+
+The search remains deterministic for a fixed seed and budget; `max_enum_inputs`,
+`fuzz_iters` and `max_smt_queries` are the hard caps.
+
+### Runtime differential and confirmation assets (P1-2/P1-4)
+
+`runtime_validate` compares one deterministic runtime execution against the real
+kernel execution oracle: host `BPF_PROG_TEST_RUN` (or QEMU with a 9p share) is
+applied with the same input, then `r0`, ARRAY map writes and observable packet
+results are compared. Mismatches are model bugs, not findings; infrastructure
+or privilege skips are explicit (`compared=false`, exit 0).
+
+```
+cargo build --bin runtime_validate
+runtime_validate prog.bin --kernel host --strict --out-dir out/
+runtime_validate prog.bin --kernel qemu --qemu-dir fuzz-out/qemu-share --out-dir out/
+```
+
+The guest agent accepts `--test-run` (or `AGENT_TEST_RUN=1`) and a
+`<program>.testrun` sidecar (`{"data_hex","ctx_hex","repeat"}`); the second
+stdout line is `TESTRUN {retval,data_out_hex,ctx_out_hex,duration}`. KASAN
+confirmation assets are prepared by `tools/build-kasan-kernel.sh` (out-of-tree,
+refuses the `lab/` manual workspace) and `tools/kasan-guest.sh` (serial log in
+`fuzz-out/kasan-guest-serial.log`); an actual kernel build/boot and splat
+promotion are still operator-run P1-4 work.

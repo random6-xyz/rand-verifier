@@ -457,6 +457,144 @@ pub fn unwind_exit() -> BpfInsn {
     BpfInsn::UnwindExit
 }
 
+// ── Extra builders for idioms and the structural mutator (#P1-3) ────────────
+
+/// `wDST = IMM` (`BPF_ALU | BPF_MOV | BPF_K`, #136). The immediate is
+/// zero-extended into the 64-bit register.
+pub fn mov32_imm(dst: u8, imm: i32) -> BpfInsn {
+    BpfInsn::Mov32Imm { dst, imm }
+}
+
+/// `wDST = wSRC` (`BPF_ALU | BPF_MOV | BPF_X`, #136).
+pub fn mov32_reg(dst: u8, src: u8) -> BpfInsn {
+    BpfInsn::Mov32Reg { dst, src }
+}
+
+/// `if (DST & SRC) != 0 goto off` (`BPF_JMP | BPF_JSET | BPF_X`).
+pub fn jset(dst: u8, src: u8, offset: i16) -> BpfInsn {
+    BpfInsn::Jset { dst, src, offset }
+}
+
+/// `if (DST & IMM) != 0 goto off` (`BPF_JMP | BPF_JSET | BPF_K`).
+pub fn jset_imm(dst: u8, imm: i32, offset: i16) -> BpfInsn {
+    BpfInsn::JsetImm { dst, imm, offset }
+}
+
+/// `BPF_JMP32` compare with a register source.
+pub fn jmp32_reg(dst: u8, src: u8, offset: i16, op: crate::insn::Jmp32Op) -> BpfInsn {
+    BpfInsn::Jmp32 {
+        dst,
+        src: Some(src),
+        imm: None,
+        offset,
+        op,
+    }
+}
+
+/// `BPF_JMP32` compare with an immediate source.
+pub fn jmp32_imm(dst: u8, imm: i32, offset: i16, op: crate::insn::Jmp32Op) -> BpfInsn {
+    BpfInsn::Jmp32 {
+        dst,
+        src: None,
+        imm: Some(imm),
+        offset,
+        op,
+    }
+}
+
+/// `BPF_STX | BPF_ATOMIC`: `[dst + offset] op= src`, with the optional
+/// fetch and cmpxchg forms (#133).
+pub fn atomic(
+    dst: u8,
+    src: u8,
+    offset: i16,
+    size: crate::insn::MemSize,
+    op: crate::insn::AtomicOp,
+    fetch: bool,
+) -> BpfInsn {
+    BpfInsn::Atomic {
+        dst,
+        src,
+        offset,
+        size,
+        op,
+        fetch,
+    }
+}
+
+/// A typed memory load from any base register.
+pub fn ld_mem(
+    dst: u8,
+    base: u8,
+    offset: i16,
+    size: crate::insn::MemSize,
+    sign_extend: bool,
+) -> BpfInsn {
+    BpfInsn::LdMem {
+        dst,
+        base,
+        offset,
+        size,
+        sign_extend,
+    }
+}
+
+/// A typed memory store to any base register.
+pub fn st_mem(src: u8, base: u8, offset: i16, size: crate::insn::MemSize) -> BpfInsn {
+    BpfInsn::StMem {
+        src,
+        base,
+        offset,
+        size,
+    }
+}
+
+/// `BPF_ST`: store an immediate to memory.
+pub fn st_imm(imm: i32, base: u8, offset: i16, size: crate::insn::MemSize) -> BpfInsn {
+    BpfInsn::StMemImm {
+        imm,
+        base,
+        offset,
+        size,
+    }
+}
+
+/// Legacy packet load (`BPF_LD | BPF_ABS`): `r0 = *(size *)(packet + imm)`.
+pub fn ld_abs(size: crate::insn::MemSize, imm: i32) -> BpfInsn {
+    BpfInsn::LdAbs { size, imm }
+}
+
+/// Legacy packet load (`BPF_LD | BPF_IND`): `r0 = *(size *)(packet + src + imm)`.
+pub fn ld_ind(src: u8, size: crate::insn::MemSize, imm: i32) -> BpfInsn {
+    BpfInsn::LdInd { src, size, imm }
+}
+
+/// A 64-bit constant load: the two-slot `ldimm64` pair (the second slot
+/// is the transparent `LdImm64Second` marker). `key_size`/`value_size` are
+/// filled at load time from the map registry for `ld_map_fd`.
+pub fn ld_imm64(dst: u8, imm: u64) -> [BpfInsn; 2] {
+    [
+        BpfInsn::LdImm64 { dst, imm },
+        BpfInsn::LdImm64Second {
+            imm_hi: (imm >> 32) as u32,
+        },
+    ]
+}
+
+/// A map-fd `ldimm64` pair (`BPF_PSEUDO_MAP_FD`).
+pub fn ld_map_fd(dst: u8, fd: u32) -> [BpfInsn; 2] {
+    [
+        BpfInsn::LdMapFd {
+            dst,
+            fd,
+            key_size: 0,
+            value_size: 0,
+            map_type: 0,
+        },
+        BpfInsn::LdImm64Second { imm_hi: 0 },
+    ]
+}
+
 // ── Value pools ─────────────────────────────────────────────────────────────
 
 /// Interesting 16-bit offsets: syzkaller's `bpf_insn_offsets` pool
@@ -662,6 +800,34 @@ mod tests {
             exit(),
             unwind_goto(1),
             unwind_exit(),
+            // extended builders for idioms / structural mutator
+            mov32_imm(1, 0),
+            mov32_reg(1, 2),
+            jset(0, 1, 1),
+            jset_imm(0, 0, 1),
+            jmp32_reg(0, 1, 1, crate::insn::Jmp32Op::Sgt),
+            jmp32_imm(0, 0, 1, crate::insn::Jmp32Op::Gt),
+            atomic(
+                10,
+                1,
+                -8,
+                crate::insn::MemSize::DW,
+                crate::insn::AtomicOp::Add,
+                true,
+            ),
+            atomic(
+                10,
+                1,
+                -8,
+                crate::insn::MemSize::W,
+                crate::insn::AtomicOp::Xor,
+                false,
+            ),
+            ld_abs(crate::insn::MemSize::W, 0),
+            ld_ind(1, crate::insn::MemSize::H, 0),
+            ld_mem(0, 10, -8, crate::insn::MemSize::DW, false),
+            st_mem(0, 10, -8, crate::insn::MemSize::DW),
+            st_imm(0, 10, -8, crate::insn::MemSize::DW),
         ]
     }
 
@@ -781,6 +947,17 @@ mod tests {
             opcode::CALL,
             opcode::EXIT,
             opcode::JCOND,
+            opcode::MOV32_IMM,
+            opcode::MOV32_REG,
+            opcode::JSET,
+            opcode::JSET_IMM,
+            opcode::JMP32_JGT_IMM,
+            opcode::JMP32_JSGT,
+            opcode::ATOMIC_DW,
+            opcode::ATOMIC_W,
+            opcode::LD_ABS,
+            opcode::LD_IND_H,
+            0x7a, // st_imm DW (`BPF_ST|BPF_MEM|BPF_DW`)
         ];
 
         let mut builder_codes: Vec<u8> = all_builders().iter().map(|i| encode(i)[0]).collect();
@@ -796,6 +973,17 @@ mod tests {
             builder_codes, supported_codes,
             "builder inventory and the opcode table drifted apart"
         );
+    }
+
+    /// The two-slot pair helpers encode and decode as the kernel's
+    /// ldimm64 forms.
+    #[test]
+    fn pair_builder_roundtrip() {
+        for pair in [ld_imm64(2, 0x1234_5678_9abc_def0), ld_map_fd(1, 7)] {
+            let bytes: Vec<u8> = pair.iter().flat_map(encode).collect();
+            let decoded = crate::insn::decode_program(&bytes).expect("decode pair");
+            assert_eq!(decoded, pair);
+        }
     }
 
     /// The value pools stay within their field widths and carry the

@@ -4,7 +4,11 @@
 //! input search and (optionally) the real kernel verifier column. A kernel
 //! ACCEPT with a runtime safety violation is a verifier↔execution soundness
 //! GAP. `--assume-accept` replaces the kernel column with a mock accepting
-//! verifier (pipeline validation / regression fixtures).
+//! verifier (pipeline validation / regression fixtures). With
+//! `--claim-oracle` (or `--claim-log <path>`) the kernel level-2 verifier log
+//! is parsed into per-pc register claims and checked against the runtime
+//! register observations; a kernel-ACCEPT claim mismatch without a runtime
+//! violation is recorded in `claim_violation` and exits 1.
 //!
 //! Exit codes: 0 = no finding, 1 = finding, 2 = error, 3 = usage error.
 
@@ -16,21 +20,33 @@ use std::process;
 
 use rand_verifier::env::MapInfo;
 use rand_verifier::env::parse_maps_sidecar;
-use rand_verifier::fuzz::oracle::{Finding, classify_with_runtime};
+use rand_verifier::fuzz::oracle::{Finding, classify_with_runtime, finding_status};
 use rand_verifier::insn::{BpfInsn, decode_program, disassemble};
-use rand_verifier::krun::{KernelOutcome, drop_privileged_caps, load_with_kernel_maps_typed};
+use rand_verifier::klog::parse_verifier_claims;
+use rand_verifier::krun::{
+    KernelOutcome, LoadOptions, ProgFlags, drop_privileged_caps, load_with_kernel_maps_opts,
+};
 use rand_verifier::prog_type::ProgType;
-use rand_verifier::runtime::input::{SearchConfig, search_runtime};
+use rand_verifier::runtime::claim::{ClaimCheckResult, check_claims};
+use rand_verifier::runtime::input::{SearchConfig, SearchResult, search_runtime};
 use rand_verifier::runtime::reduce::reduce_runtime_gap;
-use rand_verifier::runtime::report::{input_to_json, render_json, render_text};
-use rand_verifier::runtime::{Confirmation, KernelVerdict, RuntimeConfig, classify_gap};
+use rand_verifier::runtime::report::{
+    Triage, claim_finding_signature, input_to_json, parse_input_json, render_json_with_claim,
+    render_text_with_claim, runtime_finding_signature,
+};
+use rand_verifier::runtime::{
+    Confirmation, KernelVerdict, RuntimeConfig, RuntimeStatus, classify_gap, run_runtime,
+};
 
 struct Args {
     program: String,
     maps_path: Option<String>,
     prog_type: ProgType,
+    prog_flags: ProgFlags,
     kernel: String,
     assume_accept: bool,
+    claim_oracle: bool,
+    claim_log: Option<PathBuf>,
     strict: bool,
     search: SearchConfig,
     max_steps: usize,
@@ -40,6 +56,16 @@ struct Args {
     out_dir: Option<PathBuf>,
     json: bool,
     quiet: bool,
+    /// Deterministic replay (P2-2): run one execution from a stored
+    /// `input.json` instead of the input search. Exit 1 iff the stored
+    /// input reproduces the violation.
+    replay_input: Option<PathBuf>,
+}
+
+impl Args {
+    fn claim_enabled(&self) -> bool {
+        self.claim_oracle || self.claim_log.is_some()
+    }
 }
 
 fn usage() -> String {
@@ -48,8 +74,11 @@ fn usage() -> String {
      options:\n\
        --maps <file>          map sidecar JSON (default: <program>.maps)\n\
        --prog-type <type>     BPF program type (default: socket_filter)\n\
+       --flags <spec>         verifier prog_flags (none|rnd-hi32|state-freq|reg-invariants)\n\
        --kernel none|host     kernel verifier column (default: host)\n\
        --assume-accept        mock accepting verifier (overrides --kernel)\n\
+       --claim-oracle         check level-2 kernel register claims against runtime\n\
+       --claim-log <file>     use a saved level-2 verifier log for claim checking\n\
        --strict               drop caps before the kernel load (unprivileged rules)\n\
        --privileged           allow_ptr_leaks rules in the runtime model\n\
                               (default unless --strict)\n\
@@ -58,8 +87,14 @@ fn usage() -> String {
        --max-enum <n>         boundary enumeration budget (default 512)\n\
        --fuzz-iters <n>       coverage-guided mutation iterations (default 2000)\n\
        --no-fuzz              disable the mutation phase\n\
+       --concolic             enable concolic/SMT input synthesis (default)\n\
+       --no-concolic          disable concolic and branch-constraint search\n\
+       --no-smt               use algebraic branch guidance without z3\n\
+       --max-smt-queries <n>  concolic branch-query budget (default 128)\n\
        --max-steps <n>        per-run instruction budget (default 1000000)\n\
        --reduce <checks>      reduce a violating program preserving the class (0 = off)\n\
+       --replay-input <file>  replay once from a stored input.json (no search;\n\
+                              exit 1 iff the stored input reproduces the violation)\n\
        --out-dir <dir>        write artifacts (prog.bin, report.json, input.json, ...)\n\
        --json                 print the JSON report instead of text\n\
        --quiet                suppress the report on stdout\n\
@@ -69,14 +104,21 @@ fn usage() -> String {
 
 fn parse_args() -> Result<Args, String> {
     let argv: Vec<String> = env::args().skip(1).collect();
+    parse_args_from(&argv)
+}
+
+fn parse_args_from(argv: &[String]) -> Result<Args, String> {
     if argv.is_empty() {
         return Err("missing program argument".to_string());
     }
     let mut program: Option<String> = None;
     let mut maps_path = None;
     let mut prog_type = ProgType::SocketFilter;
+    let mut prog_flags = ProgFlags::default();
     let mut kernel = "host".to_string();
     let mut assume_accept = false;
+    let mut claim_oracle = false;
+    let mut claim_log = None;
     let mut strict = false;
     let mut search = SearchConfig::default();
     let mut max_steps = 1_000_000usize;
@@ -86,6 +128,7 @@ fn parse_args() -> Result<Args, String> {
     let mut out_dir = None;
     let mut json = false;
     let mut quiet = false;
+    let mut replay_input = None;
 
     let mut i = 0usize;
     let next = |i: &mut usize, flag: &str| -> Result<String, String> {
@@ -106,6 +149,10 @@ fn parse_args() -> Result<Args, String> {
                 let v = next(&mut i, arg)?;
                 prog_type = ProgType::parse(&v).ok_or_else(|| format!("unknown prog type {v}"))?;
             }
+            "--flags" => {
+                let v = next(&mut i, arg)?;
+                prog_flags = ProgFlags::parse(&v).ok_or_else(|| format!("invalid --flags {v}"))?;
+            }
             "--kernel" => {
                 let v = next(&mut i, arg)?;
                 if !matches!(v.as_str(), "none" | "host") {
@@ -114,6 +161,8 @@ fn parse_args() -> Result<Args, String> {
                 kernel = v;
             }
             "--assume-accept" | "--mock-accept" => assume_accept = true,
+            "--claim-oracle" => claim_oracle = true,
+            "--claim-log" => claim_log = Some(PathBuf::from(next(&mut i, arg)?)),
             "--strict" => strict = true,
             "--privileged" => privileged = true,
             "--stack-limit" => {
@@ -136,6 +185,14 @@ fn parse_args() -> Result<Args, String> {
                     .parse()
                     .map_err(|_| "invalid --fuzz-iters".to_string())?;
             }
+            "--concolic" => search.concolic = true,
+            "--no-concolic" => search.concolic = false,
+            "--no-smt" => search.use_smt = false,
+            "--max-smt-queries" => {
+                search.max_smt_queries = next(&mut i, arg)?
+                    .parse()
+                    .map_err(|_| "invalid --max-smt-queries".to_string())?;
+            }
             "--no-fuzz" => search.fuzz_iters = 0,
             "--max-steps" => {
                 max_steps = next(&mut i, arg)?
@@ -148,6 +205,7 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|_| "invalid --reduce".to_string())?;
             }
             "--out-dir" => out_dir = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--replay-input" => replay_input = Some(PathBuf::from(next(&mut i, arg)?)),
             "--json" => json = true,
             "--quiet" => quiet = true,
             a if a.starts_with('-') => return Err(format!("unknown flag {a}")),
@@ -161,12 +219,18 @@ fn parse_args() -> Result<Args, String> {
         i += 1;
     }
     let program = program.ok_or_else(|| "missing program argument".to_string())?;
+    if replay_input.is_some() && reduce_budget > 0 {
+        return Err("--replay-input cannot be combined with --reduce".to_string());
+    }
     Ok(Args {
         program,
         maps_path,
         prog_type,
+        prog_flags,
         kernel,
         assume_accept,
+        claim_oracle,
+        claim_log,
         strict,
         search,
         max_steps,
@@ -176,6 +240,7 @@ fn parse_args() -> Result<Args, String> {
         out_dir,
         json,
         quiet,
+        replay_input,
     })
 }
 
@@ -211,52 +276,80 @@ fn dump_program(insns: &[BpfInsn]) -> String {
     out
 }
 
-fn kernel_column(
-    args: &Args,
-    raw: &[u8],
-    maps: &HashMap<u32, MapInfo>,
-) -> (KernelVerdict, Option<String>, String) {
+struct KernelColumn {
+    verdict: KernelVerdict,
+    message: Option<String>,
+    /// Legacy `kernel.log` artifact text (kept stable when the claim oracle
+    /// is disabled).
+    artifact_log: String,
+    /// Full verifier log returned by the live kernel load, if any.
+    raw_log: Option<String>,
+}
+
+fn kernel_column(args: &Args, raw: &[u8], maps: &HashMap<u32, MapInfo>) -> KernelColumn {
     if args.assume_accept {
-        return (
-            KernelVerdict::Accept,
-            Some("assumed accept (mock verifier)".to_string()),
-            "mock: accept".to_string(),
-        );
+        return KernelColumn {
+            verdict: KernelVerdict::Accept,
+            message: Some("assumed accept (mock verifier)".to_string()),
+            artifact_log: "mock: accept".to_string(),
+            raw_log: None,
+        };
     }
     if args.kernel == "none" {
-        return (
-            KernelVerdict::Skipped,
-            Some("kernel column disabled".to_string()),
-            "skipped: disabled".to_string(),
-        );
+        return KernelColumn {
+            verdict: KernelVerdict::Skipped,
+            message: Some("kernel column disabled".to_string()),
+            artifact_log: "skipped: disabled".to_string(),
+            raw_log: None,
+        };
     }
-    let (outcome, log) = load_with_kernel_maps_typed(raw, maps, 1, args.prog_type.id());
+    let log_level = if args.claim_enabled() { 2 } else { 1 };
+    let opts = LoadOptions {
+        log_level,
+        prog_type: args.prog_type.id(),
+        prog_flags: args.prog_flags,
+    };
+    let (outcome, log) = load_with_kernel_maps_opts(raw, maps, opts);
+    let raw_log = if log.trim().is_empty() {
+        None
+    } else {
+        Some(log.clone())
+    };
     match outcome {
-        KernelOutcome::Accept => (KernelVerdict::Accept, None, format!("accept\n{log}")),
+        KernelOutcome::Accept => KernelColumn {
+            verdict: KernelVerdict::Accept,
+            message: None,
+            artifact_log: format!("accept\n{log}"),
+            raw_log,
+        },
         KernelOutcome::Reject {
             insn_idx,
             message,
             category,
-        } => (
-            KernelVerdict::Reject,
-            Some(format!("insn {insn_idx}: {message} ({category:?})")),
-            format!("reject insn={insn_idx} category={category:?}: {message}\n{log}"),
-        ),
-        KernelOutcome::Privilege => (
-            KernelVerdict::Skipped,
-            Some("EPERM (privilege)".to_string()),
-            "skipped: privilege".to_string(),
-        ),
-        KernelOutcome::NoErrorLine { errno } => (
-            KernelVerdict::Skipped,
-            Some(format!("errno {errno} (no verifier log line)")),
-            format!("skipped: errno {errno}"),
-        ),
-        KernelOutcome::InvalidProgram => (
-            KernelVerdict::Skipped,
-            Some("invalid program".to_string()),
-            "skipped: invalid program".to_string(),
-        ),
+        } => KernelColumn {
+            verdict: KernelVerdict::Reject,
+            message: Some(format!("insn {insn_idx}: {message} ({category:?})")),
+            artifact_log: format!("reject insn={insn_idx} category={category:?}: {message}\n{log}"),
+            raw_log,
+        },
+        KernelOutcome::Privilege => KernelColumn {
+            verdict: KernelVerdict::Skipped,
+            message: Some("EPERM (privilege)".to_string()),
+            artifact_log: "skipped: privilege".to_string(),
+            raw_log: None,
+        },
+        KernelOutcome::NoErrorLine { errno } => KernelColumn {
+            verdict: KernelVerdict::Skipped,
+            message: Some(format!("errno {errno} (no verifier log line)")),
+            artifact_log: format!("skipped: errno {errno}"),
+            raw_log: None,
+        },
+        KernelOutcome::InvalidProgram => KernelColumn {
+            verdict: KernelVerdict::Skipped,
+            message: Some("invalid program".to_string()),
+            artifact_log: "skipped: invalid program".to_string(),
+            raw_log: None,
+        },
     }
 }
 
@@ -314,6 +407,18 @@ fn main() {
     };
     let maps = load_maps(&args);
 
+    // claim log may be supplied from a saved file (offline oracle tests).
+    let saved_claim_log = match &args.claim_log {
+        Some(path) => match fs::read_to_string(path) {
+            Ok(text) => Some(text),
+            Err(e) => {
+                eprintln!("error: cannot read claim log {}: {e}", path.display());
+                process::exit(2);
+            }
+        },
+        None => None,
+    };
+
     // strict mode: drop capabilities before the host kernel load so the
     // kernel applies unprivileged-equivalent rules (mirrors diff --strict)
     if args.strict && args.kernel == "host" && !args.assume_accept {
@@ -341,21 +446,73 @@ fn main() {
         max_steps: args.max_steps,
         privileged,
         stack_limit: args.stack_limit,
+        record_register_values: args.claim_enabled(),
         ..RuntimeConfig::default()
     };
 
     // the search always runs the baseline first: a violation reachable
     // without any input search is found immediately and captured with the
-    // violating input
-    let result = search_runtime(&insns, &cfg, &args.search);
+    // violating input. `--replay-input` (P2-2 deterministic replay) skips
+    // the search entirely and re-executes the program once with the stored
+    // input: exit 1 iff the stored input reproduces the violation.
+    let result = if let Some(path) = &args.replay_input {
+        let text = fs::read_to_string(path).unwrap_or_else(|e| {
+            eprintln!("error: cannot read replay input {}: {e}", path.display());
+            process::exit(2);
+        });
+        let input = parse_input_json(&text).unwrap_or_else(|e| {
+            eprintln!("error: invalid replay input {}: {e}", path.display());
+            process::exit(2);
+        });
+        let outcome = run_runtime(&insns, &cfg, &input);
+        let reproduced = matches!(outcome.status, RuntimeStatus::Violation(_));
+        let pcs_seen = outcome.trace.pcs.len();
+        SearchResult {
+            outcome,
+            inputs_tried: 1,
+            violating_input: reproduced.then_some(input),
+            edges_seen: 0,
+            pcs_seen,
+        }
+    } else {
+        search_runtime(&insns, &cfg, &args.search)
+    };
 
-    let (kernel, kernel_message, kernel_log) = kernel_column(&args, &raw, &maps);
+    let column = kernel_column(&args, &raw, &maps);
+    let kernel = column.verdict;
+    let kernel_message = column.message;
     let gap_verdict = classify_gap(kernel, &result.outcome);
     let confirmation = Confirmation::ModelOnly;
     let name = Path::new(&args.program)
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| args.program.clone());
+
+    // claim oracle: only for kernel-ACCEPT programs with a complete log.
+    // A deterministic replay re-executes the runtime axis only; the claim
+    // oracle needs a fresh level-2 log, so it is skipped in replay mode.
+    let claim_result: Option<ClaimCheckResult> = if args.claim_enabled()
+        && args.replay_input.is_none()
+        && matches!(kernel, KernelVerdict::Accept)
+    {
+        let log = saved_claim_log.as_deref().or(column.raw_log.as_deref());
+        match log {
+            Some(text) if !text.trim().is_empty() => {
+                let claims = parse_verifier_claims(text);
+                if claims.truncated_or_incomplete {
+                    None
+                } else {
+                    Some(check_claims(&claims, &result.outcome.trace))
+                }
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let claim_mismatch = claim_result
+        .as_ref()
+        .is_some_and(|check| check.first_violation().is_some());
 
     // fold into the fuzz oracle finding taxonomy
     let base_finding = Finding::Agree;
@@ -368,22 +525,78 @@ fn main() {
     };
     let oracle_finding = classify_with_runtime(base_finding, &kernel_side, &result.outcome);
 
-    let text = render_text(
-        &name,
-        gap_verdict,
-        confirmation,
-        kernel,
+    // P2-2 triage: the finding status model and the strengthened finding
+    // signature `(class, pc/insn pattern, claimed-vs-actual, verifier
+    // reason)` (src/runtime/report.rs).
+    let reg_invariants = args.prog_flags.bits() & ProgFlags::TEST_REG_INVARIANTS.bits() != 0;
+    let status = finding_status(
+        &kernel_side,
+        &result.outcome,
+        claim_mismatch,
+        reg_invariants,
         kernel_message.as_deref(),
-        &result,
     );
-    let json = render_json(
-        &name,
-        gap_verdict,
-        confirmation,
-        kernel,
-        kernel_message.as_deref(),
-        &result,
-    );
+    let signature = if let Some(v) = result.violation() {
+        Some(runtime_finding_signature(v, kernel_message.as_deref()))
+    } else {
+        claim_result
+            .as_ref()
+            .and_then(ClaimCheckResult::first_violation)
+            .map(|v| claim_finding_signature(v, kernel_message.as_deref()))
+    };
+    let triage = Triage {
+        status: status.map(|s| s.name()),
+        signature: signature.as_deref(),
+        replay: args.replay_input.is_some(),
+    };
+
+    let (text, json) = if let Some(check) = claim_result.as_ref() {
+        (
+            render_text_with_claim(
+                &name,
+                gap_verdict,
+                confirmation,
+                kernel,
+                kernel_message.as_deref(),
+                &result,
+                Some(check),
+                triage,
+            ),
+            render_json_with_claim(
+                &name,
+                gap_verdict,
+                confirmation,
+                kernel,
+                kernel_message.as_deref(),
+                &result,
+                Some(check),
+                triage,
+            ),
+        )
+    } else {
+        (
+            render_text_with_claim(
+                &name,
+                gap_verdict,
+                confirmation,
+                kernel,
+                kernel_message.as_deref(),
+                &result,
+                None,
+                triage,
+            ),
+            render_json_with_claim(
+                &name,
+                gap_verdict,
+                confirmation,
+                kernel,
+                kernel_message.as_deref(),
+                &result,
+                None,
+                triage,
+            ),
+        )
+    };
 
     // reduction: preserve the violation class
     let reduced = match (&result.outcome.status, args.reduce_budget) {
@@ -407,7 +620,15 @@ fn main() {
             eprintln!("error: {e}");
             process::exit(2);
         }
-        let _ = fs::write(dir.join("kernel.log"), &kernel_log);
+        let artifact_log: &str = if args.claim_enabled() {
+            saved_claim_log
+                .as_deref()
+                .or(column.raw_log.as_deref())
+                .unwrap_or(&column.artifact_log)
+        } else {
+            &column.artifact_log
+        };
+        let _ = fs::write(dir.join("kernel.log"), artifact_log);
     }
 
     if !args.quiet {
@@ -422,8 +643,63 @@ fn main() {
         }
     }
 
-    if gap_verdict.is_finding() {
+    if gap_verdict.is_finding() || claim_mismatch {
         process::exit(1);
     }
     process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(argv: &[&str]) -> Result<Args, String> {
+        let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        parse_args_from(&owned)
+    }
+
+    #[test]
+    fn flags_and_claim_args_parse() {
+        let a = args(&["prog.bin", "--flags", "reg-invariants", "--claim-oracle"]).unwrap();
+        assert_eq!(a.prog_flags.bits(), 1 << 7);
+        assert!(a.claim_enabled());
+        assert!(a.claim_oracle);
+        let a = args(&["prog.bin", "--claim-log", "/tmp/log"]).unwrap();
+        assert!(a.claim_enabled());
+        assert_eq!(a.claim_log, Some(PathBuf::from("/tmp/log")));
+        assert!(args(&["prog.bin", "--flags", "bogus"]).is_err());
+    }
+
+    #[test]
+    fn concolic_search_flags_parse() {
+        let a = args(&[
+            "prog.bin",
+            "--no-concolic",
+            "--no-smt",
+            "--max-smt-queries",
+            "3",
+        ])
+        .unwrap();
+        assert!(!a.search.concolic);
+        assert!(!a.search.use_smt);
+        assert_eq!(a.search.max_smt_queries, 3);
+        let a = args(&["prog.bin", "--concolic"]).unwrap();
+        assert!(a.search.concolic);
+    }
+
+    #[test]
+    fn replay_input_flag_parses_and_conflicts_with_reduce() {
+        let a = args(&["prog.bin", "--replay-input", "/tmp/out/input.json"]).unwrap();
+        assert_eq!(a.replay_input, Some(PathBuf::from("/tmp/out/input.json")));
+        assert!(
+            args(&[
+                "prog.bin",
+                "--replay-input",
+                "/tmp/in.json",
+                "--reduce",
+                "10"
+            ])
+            .is_err()
+        );
+    }
 }

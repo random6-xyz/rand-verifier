@@ -7,9 +7,14 @@ test case is, which is where silent corpus drift would originate.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
+import shutil
+import struct
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -143,6 +148,346 @@ class LockTests(unittest.TestCase):
             lock = Path(tmp) / "lock.json"
             lock.write_text(json.dumps({"kernel_commit": "x", **facts}))
             self.assertEqual(corpus.check_lock(lock, facts), [])
+
+
+class ParseArgsTests(unittest.TestCase):
+    def test_default_excludes_progs(self) -> None:
+        args = corpus.parse_args(["--tree", "/k", "--out", "/o"])
+        self.assertFalse(args.include_progs)
+        self.assertIsNone(args.progs_dir)
+
+    def test_include_progs_options(self) -> None:
+        args = corpus.parse_args(
+            ["--tree", "/k", "--out", "/o", "--include-progs", "--progs-dir", "/p"]
+        )
+        self.assertTrue(args.include_progs)
+        self.assertEqual(args.progs_dir, Path("/p"))
+
+    def test_progs_dir_requires_include_progs(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                corpus.parse_args(["--tree", "/k", "--out", "/o", "--progs-dir", "/p"])
+
+
+class ProgMetadataTests(unittest.TestCase):
+    def test_section_to_prog_type(self) -> None:
+        self.assertEqual(
+            corpus.prog_type_from_section("socket"), "BPF_PROG_TYPE_SOCKET_FILTER"
+        )
+        self.assertEqual(
+            corpus.prog_type_from_section("?tc"), "BPF_PROG_TYPE_SCHED_CLS"
+        )
+        self.assertEqual(
+            corpus.prog_type_from_section("cgroup/skb"), "BPF_PROG_TYPE_CGROUP_SKB"
+        )
+        self.assertEqual(
+            corpus.prog_type_from_section("fentry/bpf_fentry_test1"),
+            "BPF_PROG_TYPE_TRACING",
+        )
+        self.assertEqual(
+            corpus.prog_type_from_section("raw_tp/sys_enter"),
+            "BPF_PROG_TYPE_RAW_TRACEPOINT",
+        )
+        self.assertIsNone(corpus.prog_type_from_section("unknown/kind"))
+        self.assertIsNone(corpus.prog_type_from_section(None))
+
+    def test_extract_map_defs(self) -> None:
+        source = """
+        struct {
+            __uint(type, BPF_MAP_TYPE_HASH);
+            __uint(max_entries, 16);
+        } z_hash SEC(".maps");
+        struct {
+            __uint(type, BPF_MAP_TYPE_ARRAY);
+        } a_array SEC(".maps");
+        struct plain { int x; };
+        """
+        maps = corpus.extract_map_defs(source)
+        self.assertEqual([m["name"] for m in maps], ["a_array", "z_hash"])
+        self.assertEqual(maps[0]["type"], "BPF_MAP_TYPE_ARRAY")
+        self.assertEqual(maps[1]["max_entries"], "16")
+
+    def test_prog_attrs_handles_success_failure_skip_and_unpriv(self) -> None:
+        source = textwrap.dedent(
+            """
+            SEC("socket")
+            __success
+            int ok_fn(void *ctx) { return 0; }
+
+            SEC("tc")
+            __failure
+            __msg("bad ) }")
+            int bad_fn(void *ctx) { return 1; }
+
+            SEC("xdp")
+            __skip("not on this arch")
+            int skipped_fn(void *ctx) { return 0; }
+
+            SEC("socket")
+            __failure_unpriv
+            int unpriv_fn(void *ctx) { return 0; }
+            """
+        )
+        ok = corpus.prog_attrs(source, "ok_fn")
+        self.assertEqual(ok["section"], "socket")
+        self.assertEqual(ok["expected"], "ACCEPT")
+        self.assertFalse(ok["skip"])
+        bad = corpus.prog_attrs(source, "bad_fn")
+        self.assertEqual(bad["section"], "tc")
+        self.assertEqual(bad["expected"], "REJECT")
+        skipped = corpus.prog_attrs(source, "skipped_fn")
+        self.assertTrue(skipped["skip"])
+        unpriv = corpus.prog_attrs(source, "unpriv_fn")
+        self.assertEqual(unpriv["expected"], "ACCEPT")
+        self.assertEqual(unpriv["result_unpriv"], "REJECT")
+
+    def test_prog_attrs_defaults_when_function_missing(self) -> None:
+        attrs = corpus.prog_attrs("int other(void) { return 0; }", "missing")
+        self.assertIsNone(attrs["section"])
+        self.assertEqual(attrs["expected"], "ACCEPT")
+        self.assertFalse(attrs["skip"])
+
+    def test_prog_compile_cmd_uses_bpf_target_and_arch(self) -> None:
+        cmd = corpus.prog_compile_cmd(
+            Path("/k/progs/x.c"),
+            Path("/k"),
+            Path("/k/tools/testing/selftests/bpf"),
+            "clang",
+            Path("/tmp/x.o"),
+        )
+        self.assertIn("-target", cmd)
+        self.assertTrue(any(arg.startswith("bpf") for arg in cmd))
+        self.assertIn("-c", cmd)
+        self.assertEqual(cmd[-1], "/tmp/x.o")
+
+
+def build_elf64(
+    sections: list[tuple[str, int, bytes]],
+    symbols: list[tuple[str, int, int, int]],
+    relocs: list[tuple[int, list[tuple[int, int]]]] | None = None,
+) -> bytes:
+    """Build a minimal little-endian ELF64 for parser tests."""
+    relocs = relocs or []
+    endian = "<"
+    n_sec = len(sections)
+    symtab_idx = 1 + n_sec + len(relocs)
+    strtab_idx = symtab_idx + 1
+    shstrtab_idx = symtab_idx + 2
+
+    strtab = bytearray(b"\0")
+    sym_offsets: list[int] = []
+    for name, _shndx, _value, _size in symbols:
+        sym_offsets.append(len(strtab))
+        strtab.extend(name.encode() + b"\0")
+    symtab = bytearray(struct.pack(endian + "IBBHQQ", 0, 0, 0, 0, 0, 0))
+    for (name, shndx, value, size), name_off in zip(symbols, sym_offsets):
+        symtab.extend(
+            struct.pack(
+                endian + "IBBHQQ", name_off, (1 << 4) | 2, 0, shndx, value, size
+            )
+        )
+
+    meta: list[dict[str, object]] = [
+        {"name": "", "type": 0, "flags": 0, "data": b"", "link": 0, "info": 0, "entsize": 0}
+    ]
+    for name, flags, data in sections:
+        meta.append(
+            {"name": name, "type": 1, "flags": flags, "data": data, "link": 0, "info": 0, "entsize": 0}
+        )
+    for target, entries in relocs:
+        rel = bytearray()
+        for sym_index, offset in entries:
+            rel.extend(struct.pack(endian + "QQ", offset, ((sym_index + 1) << 32) | 0))
+        meta.append(
+            {
+                "name": ".rel" + sections[target - 1][0],
+                "type": 9,
+                "flags": 0,
+                "data": bytes(rel),
+                "link": symtab_idx,
+                "info": target,
+                "entsize": 16,
+            }
+        )
+    meta.append(
+        {
+            "name": ".symtab",
+            "type": 2,
+            "flags": 0,
+            "data": bytes(symtab),
+            "link": strtab_idx,
+            "info": 1,
+            "entsize": 24,
+        }
+    )
+    meta.append(
+        {"name": ".strtab", "type": 3, "flags": 0, "data": bytes(strtab), "link": 0, "info": 0, "entsize": 0}
+    )
+
+    shstr = bytearray(b"\0")
+    name_offsets: list[int] = []
+    for sec in meta:
+        name_offsets.append(len(shstr))
+        if sec["name"]:
+            shstr.extend(str(sec["name"]).encode() + b"\0")
+    meta.append(
+        {"name": ".shstrtab", "type": 3, "flags": 0, "data": bytes(shstr), "link": 0, "info": 0, "entsize": 0}
+    )
+    name_offsets.append(len(shstr))
+    shstr.extend(b".shstrtab\0")
+    # update shstrtab's own data now that its name was appended
+    meta[-1]["data"] = bytes(shstr)
+
+    body = bytearray()
+    offsets: list[int] = []
+    for sec in meta:
+        while (64 + len(body)) % 8:
+            body.append(0)
+        offsets.append(64 + len(body))
+        body.extend(sec["data"])
+    while (64 + len(body)) % 8:
+        body.append(0)
+    shoff = 64 + len(body)
+
+    ident = b"\x7fELF" + bytes([2, 1, 1, 0]) + b"\0" * 8
+    header = ident + struct.pack(
+        endian + "HHIQQQIHHHHHH",
+        1,
+        247,
+        1,
+        0,
+        0,
+        shoff,
+        0,
+        64,
+        0,
+        0,
+        64,
+        len(meta),
+        shstrtab_idx,
+    )
+    table = bytearray()
+    for i, sec in enumerate(meta):
+        table.extend(
+            struct.pack(
+                endian + "IIQQQQIIQQ",
+                name_offsets[i],
+                int(sec["type"]),
+                int(sec["flags"]),
+                0,
+                offsets[i],
+                len(sec["data"]),
+                int(sec["link"]),
+                int(sec["info"]),
+                8,
+                int(sec["entsize"]),
+            )
+        )
+    assert len(header) == 64
+    return header + bytes(body) + bytes(table)
+
+
+class ElfProgramsTests(unittest.TestCase):
+    def test_extracts_executable_symbols_and_fixups(self) -> None:
+        data = build_elf64(
+            sections=[
+                ("socket", 0x6, b"\x01" * 16),
+                (".maps", 0x3, b"\x00" * 8),
+                (".text", 0x6, b"\x02" * 16),
+            ],
+            symbols=[("prog_one", 1, 0, 16), ("my_map", 2, 0, 8)],
+            relocs=[(1, [(1, 0)])],
+        )
+        progs = corpus.elf_programs(data)
+        self.assertEqual(len(progs), 1)
+        self.assertEqual(progs[0]["name"], "prog_one")
+        self.assertEqual(progs[0]["section"], "socket")
+        self.assertEqual(progs[0]["insn_cnt"], 2)
+        self.assertEqual(progs[0]["bytes"], b"\x01" * 16)
+        self.assertEqual(progs[0]["fixups"], ["my_map"])
+
+    def test_falls_back_to_whole_section_without_symbols(self) -> None:
+        data = build_elf64(
+            sections=[("xdp", 0x6, b"\x03" * 8)], symbols=[]
+        )
+        progs = corpus.elf_programs(data)
+        self.assertEqual(len(progs), 1)
+        self.assertEqual(progs[0]["name"], "xdp")
+        self.assertEqual(progs[0]["insn_cnt"], 1)
+
+    def test_malformed_elf_returns_empty(self) -> None:
+        self.assertEqual(corpus.elf_programs(b"not elf"), [])
+        self.assertEqual(corpus.elf_programs(b"\x7fELF"), [])
+
+
+class ExtractProgsTests(unittest.TestCase):
+    PROG_SOURCE = textwrap.dedent(
+        """
+        #define SEC(name) __attribute__((section(name), used))
+        #define __uint(name, val) int (*name)[val]
+        #define __success __attribute__((btf_decl_tag("comment:1:test_expect_success")))
+        #define __failure __attribute__((btf_decl_tag("comment:2:test_expect_failure")))
+        #define BPF_MAP_TYPE_ARRAY 2
+        struct {
+            __uint(type, BPF_MAP_TYPE_ARRAY);
+            __uint(max_entries, 4);
+        } my_map SEC(".maps");
+        SEC("socket")
+        __success
+        int simple_socket(void *ctx) { return 0; }
+        SEC("tc")
+        __failure
+        int failing_tc(void *ctx) { return 1; }
+        """
+    )
+
+    def test_missing_progs_dir_is_graceful(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp) / "tree"
+            (tree / "tools/testing/selftests/bpf").mkdir(parents=True)
+            result = corpus.extract_progs(tree, Path(tmp) / "out", "clang")
+            self.assertEqual(result["fragments"], 0)
+            self.assertEqual(result["rows"], [])
+            self.assertTrue(result["errors"])
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def test_extracts_programs_and_skips_compile_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tree = root / "tree"
+            progs = tree / "tools/testing/selftests/bpf/progs"
+            progs.mkdir(parents=True)
+            (progs / "simple.c").write_text(self.PROG_SOURCE)
+            (progs / "broken.c").write_text("#error intentionally broken\n")
+            out = root / "out"
+            result = corpus.extract_progs(tree, out, "clang")
+            self.assertEqual(result["fragments"], 2)
+            self.assertEqual(result["compile_failures"], 1)
+            self.assertEqual(result["skipped"], 1)
+            rows = {row["name"]: row for row in result["rows"]}
+            self.assertEqual(set(rows), {"simple_socket", "failing_tc"})
+            simple = rows["simple_socket"]
+            self.assertEqual(simple["id"], "progs_simple__simple_socket")
+            self.assertEqual(simple["expected"], "ACCEPT")
+            self.assertEqual(simple["prog_type"], "BPF_PROG_TYPE_SOCKET_FILTER")
+            self.assertEqual(simple["insn_cnt"], 2)
+            self.assertEqual(
+                simple["maps"],
+                [
+                    {
+                        "name": "my_map",
+                        "type": "BPF_MAP_TYPE_ARRAY",
+                        "max_entries": "4",
+                    }
+                ],
+            )
+            self.assertEqual(rows["failing_tc"]["expected"], "REJECT")
+            self.assertEqual(rows["failing_tc"]["prog_type"], "BPF_PROG_TYPE_SCHED_CLS")
+            for row in rows.values():
+                self.assertEqual(
+                    (out / "programs" / f"{row['id']}.bin").stat().st_size,
+                    row["insn_cnt"] * 8,
+                )
 
 
 if __name__ == "__main__":
