@@ -1,5 +1,7 @@
 // ── Abstract register and stack state (v0.2 Micro) ──────────────────────────
 
+use std::sync::Arc;
+
 use crate::error::VerificationFailure;
 use crate::tnum::Tnum;
 
@@ -555,14 +557,19 @@ impl FrameState {
 /// `regs`/`stack` are the CURRENT (deepest) frame — the kernel's
 /// `frame[curframe]` — so every existing access site keeps meaning
 /// "the executing frame". `saved` holds the caller frames of
-/// BPF-to-BPF calls (#100): `saved[i]` is the frame at depth `i`
-/// (Some while a call is active below it).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// BPF-to-BPF calls (#100): `saved[i]` is the frame at depth `i`,
+/// one entry per active call (`saved.len() == curframe`).
+///
+/// Not `Copy`: every instruction handler clones the state for each
+/// successor, so the caller frames (up to 15 x ~7 KB) live behind an
+/// `Arc` and cloning is a refcount bump. The rare call/return
+/// mutations copy-on-write through `Arc::make_mut`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VerifierState {
     pub(crate) regs: [RegState; NUM_REGS],
     pub(crate) stack: StackState,
     /// The caller frames of active BPF-to-BPF calls (#100).
-    pub(crate) saved: [Option<FrameState>; MAX_CALL_FRAMES - 1],
+    pub(crate) saved: Arc<Vec<FrameState>>,
     /// The current frame's depth (0 = the main program; the kernel's
     /// `curframe`).
     pub(crate) curframe: u8,
@@ -597,7 +604,7 @@ impl VerifierState {
         Self {
             regs: initial_reg_state(),
             stack: StackState::new(),
-            saved: [None; MAX_CALL_FRAMES - 1],
+            saved: Arc::new(Vec::new()),
             curframe: 0,
             ret_pc: 0,
             refs: [0; MAX_REFS],
@@ -615,7 +622,7 @@ impl VerifierState {
         if self.curframe as usize >= MAX_CALL_FRAMES - 1 {
             return Err("the call stack of 16 frames is too deep");
         }
-        self.saved[self.curframe as usize] = Some(FrameState {
+        Arc::make_mut(&mut self.saved).push(FrameState {
             regs: self.regs,
             stack: self.stack,
             ret_pc: self.ret_pc,
@@ -646,7 +653,7 @@ impl VerifierState {
         }
         let ret = self.regs[0];
         self.curframe -= 1;
-        let caller = self.saved[self.curframe as usize].take()?;
+        let caller = Arc::make_mut(&mut self.saved).pop()?;
         self.ret_pc = caller.ret_pc;
         self.regs = caller.regs;
         self.stack = caller.stack;
@@ -1660,5 +1667,42 @@ mod tests {
             "{}",
             err.message
         );
+    }
+
+    #[test]
+    fn saved_frames_are_shared_until_a_call_mutates_them() {
+        // #190: the caller frames live behind an Arc so cloning a state
+        // per instruction is a refcount bump, not a 15-frame copy. The
+        // invariant is saved.len() == curframe.
+        let mut state = VerifierState::initial();
+        assert_eq!(state.saved.len(), state.curframe as usize);
+        state.call_subprog(5).unwrap();
+        assert_eq!(state.curframe, 1);
+        assert_eq!(state.saved.len(), 1);
+        // saved[0] is the main program's frame: its own ret_pc (0);
+        // the callee's return address (5) is the current frame's.
+        assert_eq!(state.saved[0].ret_pc, 0);
+        assert_eq!(state.ret_pc, 5);
+
+        let clone = state.clone();
+        assert!(Arc::ptr_eq(&state.saved, &clone.saved));
+
+        let mut deeper = state.clone();
+        deeper.call_subprog(7).unwrap();
+        assert!(!Arc::ptr_eq(&state.saved, &deeper.saved));
+        assert_eq!(state.saved.len(), 1, "the original keeps its frames");
+        assert_eq!(deeper.saved.len(), 2);
+        assert_eq!(deeper.saved[0].ret_pc, 0);
+        assert_eq!(deeper.saved[1].ret_pc, 5);
+        assert_eq!(deeper.ret_pc, 7);
+
+        deeper.return_from_subprog().unwrap();
+        assert_eq!(deeper.curframe, 1);
+        assert_eq!(deeper.saved.len(), 1);
+        assert_eq!(deeper.ret_pc, 5);
+        deeper.return_from_subprog().unwrap();
+        assert_eq!(deeper.curframe, 0);
+        assert!(deeper.saved.is_empty());
+        assert_eq!(deeper.ret_pc, 0);
     }
 }

@@ -545,8 +545,9 @@ pub(crate) fn states_equal(
     // the caller frames of active calls must match too (the kernel's
     // per-frame func_states_equal); they are not liveness-cleaned, so
     // the comparison is conservative
-    for i in 0..crate::state::MAX_CALL_FRAMES - 1 {
-        match (&old.saved[i], &new.saved[i]) {
+    let saved_frames = old.saved.len().max(new.saved.len());
+    for i in 0..saved_frames {
+        match (old.saved.get(i), new.saved.get(i)) {
             (None, None) => {}
             (Some(a), Some(b)) => {
                 for r in 0..NUM_REGS {
