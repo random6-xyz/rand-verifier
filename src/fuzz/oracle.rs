@@ -15,6 +15,7 @@ use crate::concrete::{ConcreteFailure, ConcreteReport, ConcreteVerdict};
 use crate::diff::{SideVerdict, whitelisted};
 use crate::env::BpfVerifierEnv;
 use crate::klog::ReasonCategory;
+use crate::runtime::{RuntimeOutcome, RuntimeStatus};
 use crate::spec::{SpecVerdict, verify_spec_with};
 
 /// The spec side of one program — the fourth verdict axis (issue
@@ -129,6 +130,131 @@ pub(crate) fn concrete_side(report: &ConcreteReport) -> ConcreteSide {
     }
 }
 
+/// The runtime-safety axis (plan §1/§5): the sanitizing executor either
+/// observed a violation, ran clean within its search budget, or could not
+/// judge the program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeSide {
+    /// No violation found within the input search budget (bounded evidence).
+    Safe,
+    /// A concrete input triggered an invariant violation.
+    Violation,
+    /// The runtime model does not cover a surface the program uses.
+    Unsupported,
+    /// The search budget was exhausted before a verdict.
+    Inconclusive,
+}
+
+/// Map a runtime outcome onto the oracle axis.
+pub fn runtime_side(outcome: &RuntimeOutcome) -> RuntimeSide {
+    match &outcome.status {
+        RuntimeStatus::Clean => RuntimeSide::Safe,
+        RuntimeStatus::Violation(_) => RuntimeSide::Violation,
+        RuntimeStatus::Unsupported { .. } => RuntimeSide::Unsupported,
+        RuntimeStatus::BudgetExceeded => RuntimeSide::Inconclusive,
+    }
+}
+
+/// Fold the runtime axis into an existing classification: a kernel-ACCEPT
+/// program with a runtime violation is the strongest verifier↔execution
+/// GAP finding. A kernel-REJECT program with a violation is not a gap
+/// (the verifier did its job); a skipped kernel column stays model-only
+/// (never promoted to a soundness finding).
+pub fn classify_with_runtime(
+    base: Finding,
+    kernel: &SideVerdict,
+    outcome: &RuntimeOutcome,
+) -> Finding {
+    match (runtime_side(outcome), kernel) {
+        (RuntimeSide::Violation, SideVerdict::Accept) => Finding::VerifierRuntimeGap,
+        _ => base,
+    }
+}
+
+/// The P2-2 finding status model: the triage state of one finding across
+/// the kernel column, the runtime axis and the claim oracle. Exactly one
+/// status per finding; `name()` strings are the artifact contract
+/// consumed by the funnel summaries (`by_status`), the gap_mine manifest
+/// rows, the finding `meta.json`/report fields and
+/// `tools/validate_gap_funnel.py` (which cross-checks the counters).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FindingStatus {
+    /// Kernel REJECT under `BPF_F_TEST_REG_INVARIANTS` whose message marks
+    /// an internal verifier invariant failure — a verifier-bug candidate
+    /// (P0-3 triage), not a precision gap.
+    KernelInvariantFail,
+    /// Kernel ACCEPT + runtime-safety violation — the strongest
+    /// verifier↔execution soundness GAP state.
+    KernelAcceptRuntimeViolation,
+    /// Kernel ACCEPT + verifier-claim mismatch (without a runtime
+    /// violation) — a range/tnum inference error on an accepted program.
+    KernelAcceptClaimMismatch,
+    /// Kernel REJECT + runtime-safe baseline — an overstrict/precision
+    /// candidate (the verifier rejected a program whose bounded runtime
+    /// execution found no violation).
+    KernelRejectRuntimeSafe,
+    /// No kernel verdict (skipped column) + runtime violation — a
+    /// model-only candidate pending kernel confirmation.
+    ModelOnly,
+}
+
+impl FindingStatus {
+    pub fn name(self) -> &'static str {
+        match self {
+            FindingStatus::KernelInvariantFail => "kernel-invariant-fail",
+            FindingStatus::KernelAcceptRuntimeViolation => "kernel-accept+runtime-violation",
+            FindingStatus::KernelAcceptClaimMismatch => "kernel-accept+claim-mismatch",
+            FindingStatus::KernelRejectRuntimeSafe => "kernel-reject+runtime-safe",
+            FindingStatus::ModelOnly => "model-only",
+        }
+    }
+}
+
+/// Whether a kernel rejection message marks a `BPF_F_TEST_REG_INVARIANTS`
+/// internal-invariant failure. Same markers as
+/// `tools/validate_flag_matrix.py` (`_is_invariant_message`): the literal
+/// "reg invariants violation" / "verifier bug:" the kernel prints when the
+/// test flag trips on an inconsistent verifier state.
+pub fn is_kernel_invariant_fail_message(message: &str) -> bool {
+    let lowered = message.to_ascii_lowercase();
+    lowered.contains("reg invariants violation") || lowered.contains("verifier bug:")
+}
+
+/// Derive the P2-2 finding status of one evaluated program. Returns `None`
+/// for non-finding outcomes: a kernel-ACCEPT program without a violation
+/// or claim mismatch, a kernel-REJECT program the runtime axis also flags
+/// (the verifier did its job), and a skipped column without a violation.
+/// Precedence: an invariant-fail rejection outranks the overstrict status
+/// (it names a verifier bug, not a precision gap).
+pub fn finding_status(
+    kernel: &SideVerdict,
+    outcome: &RuntimeOutcome,
+    claim_mismatch: bool,
+    reg_invariants: bool,
+    kernel_message: Option<&str>,
+) -> Option<FindingStatus> {
+    match kernel {
+        SideVerdict::Accept => match &outcome.status {
+            RuntimeStatus::Violation(_) => Some(FindingStatus::KernelAcceptRuntimeViolation),
+            _ if claim_mismatch => Some(FindingStatus::KernelAcceptClaimMismatch),
+            _ => None,
+        },
+        SideVerdict::Reject { .. } => {
+            if reg_invariants && kernel_message.is_some_and(is_kernel_invariant_fail_message) {
+                Some(FindingStatus::KernelInvariantFail)
+            } else if matches!(outcome.status, RuntimeStatus::Clean) {
+                Some(FindingStatus::KernelRejectRuntimeSafe)
+            } else {
+                None
+            }
+        }
+        SideVerdict::Skipped => match &outcome.status {
+            RuntimeStatus::Violation(_) => Some(FindingStatus::ModelOnly),
+            _ => None,
+        },
+    }
+}
+
 /// The classification of one program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Finding {
@@ -150,6 +276,11 @@ pub enum Finding {
     /// accepts a program with a genuine unsafe witness. Saved
     /// separately.
     SoundnessCandidate,
+    /// 🚨 Kernel ACCEPT + runtime-safety violation (the sanitizing
+    /// runtime axis): the verifier accepted a program whose actual
+    /// execution violates a memory-safety/definedness invariant under a
+    /// concrete input.
+    VerifierRuntimeGap,
     /// mini REJECT + kernel ACCEPT (concrete SAFE) — rand-verifier is
     /// more conservative than the kernel (our side).
     RvPrecisionGap,
@@ -183,6 +314,7 @@ impl Finding {
             Finding::KernelUnsoundCandidate => "kernel-unsound-candidate",
             Finding::KernelOverstrictCandidate => "kernel-overstrict-candidate",
             Finding::SoundnessCandidate => "soundness-candidate",
+            Finding::VerifierRuntimeGap => "verifier-runtime-gap",
             Finding::RvPrecisionGap => "rv-precision-gap",
             Finding::RvSoundnessBug => "rv-soundness-bug",
             Finding::RvPanic => "rv-panic",
@@ -202,6 +334,7 @@ impl Finding {
                 | Finding::KernelUnsoundCandidate
                 | Finding::KernelOverstrictCandidate
                 | Finding::SoundnessCandidate
+                | Finding::VerifierRuntimeGap
                 | Finding::RvPrecisionGap
                 | Finding::RvSoundnessBug
                 | Finding::RvPanic
@@ -627,6 +760,140 @@ mod tests {
             Some(SurfaceGapKind::UnknownHelper)
         );
         assert_eq!(surface_gap_kind("invalid read from stack"), None);
+    }
+
+    fn outcome_clean() -> crate::runtime::RuntimeOutcome {
+        crate::runtime::RuntimeOutcome {
+            status: crate::runtime::RuntimeStatus::Clean,
+            trace: crate::runtime::TraceSummary::default(),
+        }
+    }
+
+    fn outcome_violation() -> crate::runtime::RuntimeOutcome {
+        crate::runtime::RuntimeOutcome {
+            status: crate::runtime::RuntimeStatus::Violation(crate::runtime::Violation::new(
+                3,
+                "r1 += -520".to_string(),
+                crate::runtime::GapClass::G1,
+                "stack",
+                -520,
+                8,
+                "store outside the stack frame",
+            )),
+            trace: crate::runtime::TraceSummary::default(),
+        }
+    }
+
+    /// The P2-2 status model: exactly one status per finding shape, `None`
+    /// for non-finding outcomes. The status strings are the artifact
+    /// contract (summary `by_status`, manifests, meta.json).
+    #[test]
+    fn finding_status_matrix() {
+        let acc = SideVerdict::Accept;
+        let rej = || SideVerdict::Reject {
+            category: ReasonCategory::StackBounds,
+        };
+        let skip = SideVerdict::Skipped;
+        let clean = outcome_clean();
+        let violation = outcome_violation();
+
+        // kernel ACCEPT + runtime violation
+        assert_eq!(
+            finding_status(&acc, &violation, false, false, None),
+            Some(FindingStatus::KernelAcceptRuntimeViolation)
+        );
+        // kernel ACCEPT + claim mismatch (no runtime violation)
+        assert_eq!(
+            finding_status(&acc, &clean, true, false, None),
+            Some(FindingStatus::KernelAcceptClaimMismatch)
+        );
+        // kernel ACCEPT + clean without a claim mismatch: no finding state
+        assert_eq!(finding_status(&acc, &clean, false, false, None), None);
+        // kernel REJECT + runtime-safe: overstrict
+        assert_eq!(
+            finding_status(&rej(), &clean, false, false, None),
+            Some(FindingStatus::KernelRejectRuntimeSafe)
+        );
+        // kernel REJECT + runtime violation: the verifier did its job
+        assert_eq!(finding_status(&rej(), &violation, false, false, None), None);
+        // skipped kernel column + violation: model-only
+        assert_eq!(
+            finding_status(&skip, &violation, false, false, None),
+            Some(FindingStatus::ModelOnly)
+        );
+        // skipped kernel column + clean: no finding state
+        assert_eq!(finding_status(&skip, &clean, false, false, None), None);
+
+        // the status names are the artifact contract — one spelling
+        assert_eq!(
+            [
+                FindingStatus::KernelInvariantFail.name(),
+                FindingStatus::KernelAcceptRuntimeViolation.name(),
+                FindingStatus::KernelAcceptClaimMismatch.name(),
+                FindingStatus::KernelRejectRuntimeSafe.name(),
+                FindingStatus::ModelOnly.name(),
+            ],
+            [
+                "kernel-invariant-fail",
+                "kernel-accept+runtime-violation",
+                "kernel-accept+claim-mismatch",
+                "kernel-reject+runtime-safe",
+                "model-only",
+            ]
+        );
+    }
+
+    /// A reg-invariants rejection message marks a kernel-invariant-fail;
+    /// ordinary rejections under the same flag do not (the flag alone is
+    /// not the signal — same markers as tools/validate_flag_matrix.py).
+    #[test]
+    fn finding_status_kernel_invariant_fail() {
+        let rej = SideVerdict::Reject {
+            category: ReasonCategory::StackBounds,
+        };
+        let clean = outcome_clean();
+        assert!(is_kernel_invariant_fail_message(
+            "REG INVARIANTS VIOLATION (2): r6 bad r64"
+        ));
+        assert!(is_kernel_invariant_fail_message(
+            "verifier bug: mark_reg_unknown"
+        ));
+        assert!(!is_kernel_invariant_fail_message(
+            "invalid stack off=-520 size=8"
+        ));
+        assert_eq!(
+            finding_status(
+                &rej,
+                &clean,
+                false,
+                true,
+                Some("REG INVARIANTS VIOLATION (2): r6 bad r64"),
+            ),
+            Some(FindingStatus::KernelInvariantFail)
+        );
+        // the invariant-fail status outranks the overstrict status, but
+        // only with the reg-invariants flag loaded
+        assert_eq!(
+            finding_status(
+                &rej,
+                &clean,
+                false,
+                false,
+                Some("REG INVARIANTS VIOLATION (2): r6 bad r64"),
+            ),
+            Some(FindingStatus::KernelRejectRuntimeSafe)
+        );
+        // an ordinary rejection under the flag stays overstrict
+        assert_eq!(
+            finding_status(
+                &rej,
+                &clean,
+                false,
+                true,
+                Some("invalid stack off=-520 size=8"),
+            ),
+            Some(FindingStatus::KernelRejectRuntimeSafe)
+        );
     }
 
     #[test]

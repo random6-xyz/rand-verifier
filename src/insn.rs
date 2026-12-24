@@ -764,6 +764,40 @@ impl BpfInsn {
             BpfInsn::Exit | BpfInsn::UnwindExit | BpfInsn::Jmp { .. } | BpfInsn::UnwindGoto { .. }
         ) || self.is_conditional_branch()
     }
+
+    /// The decoded branch displacement of a conditional jump, if any.
+    ///
+    /// An `offset == 0` conditional branch has its taken and fall-through
+    /// successors at the same pc (`path=0` in the kernel log); callers that
+    /// infer which successor ran from control flow alone cannot do so.
+    pub(crate) fn branch_offset(&self) -> i16 {
+        match self {
+            BpfInsn::Jeq { offset, .. }
+            | BpfInsn::Jne { offset, .. }
+            | BpfInsn::Jgt { offset, .. }
+            | BpfInsn::Jge { offset, .. }
+            | BpfInsn::Jlt { offset, .. }
+            | BpfInsn::Jle { offset, .. }
+            | BpfInsn::Jsgt { offset, .. }
+            | BpfInsn::Jsge { offset, .. }
+            | BpfInsn::Jslt { offset, .. }
+            | BpfInsn::Jsle { offset, .. }
+            | BpfInsn::JeqImm { offset, .. }
+            | BpfInsn::JneImm { offset, .. }
+            | BpfInsn::JgtImm { offset, .. }
+            | BpfInsn::JgeImm { offset, .. }
+            | BpfInsn::JltImm { offset, .. }
+            | BpfInsn::JleImm { offset, .. }
+            | BpfInsn::JsgtImm { offset, .. }
+            | BpfInsn::JsgeImm { offset, .. }
+            | BpfInsn::JsltImm { offset, .. }
+            | BpfInsn::JsleImm { offset, .. }
+            | BpfInsn::Jset { offset, .. }
+            | BpfInsn::JsetImm { offset, .. }
+            | BpfInsn::Jmp32 { offset, .. } => *offset,
+            _ => 0,
+        }
+    }
 }
 
 /// A decode-level rejection, mirroring the kernel's instruction checks

@@ -12,10 +12,12 @@
 //! SplitMix64). Random *values* come from the pools in
 //! [`crate::fuzz::insn_lib`]; random *structure* is decided here.
 
+use crate::env::{MapInfo, MapType};
 use crate::fuzz::insn_lib;
 use crate::fuzz::insn_lib::{ALU_REGS, IMMEDIATES, OFFSETS};
 use crate::fuzz::prng::SplitMix64;
 use crate::insn::BpfInsn;
+use crate::prog_type::ProgType;
 
 /// Generation parameters.
 pub struct GenConfig {
@@ -31,6 +33,47 @@ impl Default for GenConfig {
             min_len: 1,
             max_len: 100,
         }
+    }
+}
+
+/// Metadata needed to load a generated program into the verifier
+/// environment: program type plus the map registry entries its
+/// `ldimm64` map-fd instructions reference. The existing generation
+/// APIs keep their signatures; the `*_with_meta` methods return this
+/// alongside the program so a caller can register the maps before
+/// `setup_prog_bytes`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GenMeta {
+    /// The program type assumed by the generated context accesses.
+    pub prog_type: ProgType,
+    /// Map registry entries `(fd, MapInfo)` referenced by the program.
+    pub maps: Vec<(u32, MapInfo)>,
+}
+
+/// Metadata required by one idiom template: map-dependent idioms
+/// register the ARRAY map at `idiom::ARRAY_MAP_FD` or the RINGBUF map
+/// at `idiom::RINGBUF_MAP_FD`; every other idiom runs with the default
+/// socket-filter context and no maps.
+pub fn idiom_meta(idiom: crate::fuzz::idiom::Idiom) -> GenMeta {
+    use crate::fuzz::idiom::Idiom;
+    let maps = match idiom {
+        Idiom::MapLookupNullPath | Idiom::DynptrRoundtrip => {
+            vec![(crate::fuzz::idiom::ARRAY_MAP_FD, MapInfo::array_default())]
+        }
+        Idiom::RingbufReserveSubmit => vec![(
+            crate::fuzz::idiom::RINGBUF_MAP_FD,
+            MapInfo {
+                map_type: MapType::Ringbuf,
+                key_size: 0,
+                value_size: 0,
+                max_entries: 4096,
+            },
+        )],
+        _ => Vec::new(),
+    };
+    GenMeta {
+        prog_type: ProgType::default(),
+        maps,
     }
 }
 
@@ -121,22 +164,61 @@ impl Generator {
     pub fn gen_idiom_program(&mut self, idiom: crate::fuzz::idiom::Idiom) -> Vec<BpfInsn> {
         let mut insns = vec![insn_lib::mov_imm(0, 0)];
         insns.extend(crate::fuzz::idiom::gen_idiom_body(idiom, &mut self.rng));
-        if !matches!(insns.last(), Some(BpfInsn::Exit)) {
+        if !matches!(insns.last(), Some(BpfInsn::Exit | BpfInsn::UnwindExit)) {
             insns.push(insn_lib::exit());
         }
         insns
+    }
+
+    /// Generate one idiom template together with the map/program-type
+    /// metadata needed to load it ([`idiom_meta`]). The instruction output
+    /// is byte-for-byte identical to [`Self::gen_idiom_program`] for the
+    /// same seed; only the metadata return is added.
+    pub fn gen_idiom_program_with_meta(
+        &mut self,
+        idiom: crate::fuzz::idiom::Idiom,
+    ) -> (Vec<BpfInsn>, GenMeta) {
+        (self.gen_idiom_program(idiom), idiom_meta(idiom))
     }
 
     /// Generate either a plain random program or an idiom-template
     /// program — with `idiom_ratio_percent` probability, choosing the
     /// idiom uniformly. The campaign runner's mixed mode (#69): idiom
     /// templates keep the milestone's stress semantics in the mix.
+    ///
+    /// This legacy entry point keeps its signature and never selects a
+    /// map-dependent idiom (those need map metadata the env does not
+    /// have); use [`Self::gen_mixed_program_with_meta`] to include them
+    /// and register the returned maps.
     pub fn gen_mixed_program(&mut self, cfg: &GenConfig, idiom_ratio_percent: u64) -> Vec<BpfInsn> {
         if self.rng.below(100) < idiom_ratio_percent {
-            let idx = self.rng.below(crate::fuzz::idiom::ALL_IDIOMS.len() as u64) as usize;
-            self.gen_idiom_program(crate::fuzz::idiom::ALL_IDIOMS[idx])
+            let candidates: Vec<_> = crate::fuzz::idiom::ALL_IDIOMS
+                .iter()
+                .copied()
+                .filter(|idiom| idiom_meta(*idiom).maps.is_empty())
+                .collect();
+            let idx = self.rng.below(candidates.len() as u64) as usize;
+            self.gen_idiom_program(candidates[idx])
         } else {
             self.gen_program(cfg)
+        }
+    }
+
+    /// Metadata-aware mixed generation: selects uniformly from every
+    /// idiom in `ALL_IDIOMS` (including the map/ringbuf/dynptr idioms)
+    /// and returns the instruction stream plus the metadata a caller
+    /// needs to register maps before loading it.
+    pub fn gen_mixed_program_with_meta(
+        &mut self,
+        cfg: &GenConfig,
+        idiom_ratio_percent: u64,
+    ) -> (Vec<BpfInsn>, GenMeta) {
+        if self.rng.below(100) < idiom_ratio_percent {
+            let idx = self.rng.below(crate::fuzz::idiom::ALL_IDIOMS.len() as u64) as usize;
+            let idiom = crate::fuzz::idiom::ALL_IDIOMS[idx];
+            self.gen_idiom_program_with_meta(idiom)
+        } else {
+            (self.gen_program(cfg), GenMeta::default())
         }
     }
 }
@@ -430,6 +512,61 @@ mod tests {
             assert_eq!(insns[0], insn_lib::mov_imm(0, 0), "seed {seed}");
             assert_eq!(*insns.last().unwrap(), BpfInsn::Exit, "seed {seed}");
         }
+    }
+
+    /// The metadata returned with each idiom registers exactly the maps
+    /// its `ldimm64`/helper instructions need, and every idiom verifies
+    /// Safe with that metadata (including the map/ringbuf/dynptr ones).
+    #[test]
+    fn idiom_meta_verifies_all() {
+        use crate::env::BpfVerifierEnv;
+        use crate::error::Verdict;
+        for idiom in crate::fuzz::idiom::ALL_IDIOMS {
+            for seed in 0..3 {
+                let mut g = Generator::new(seed);
+                let (insns, meta) = g.gen_idiom_program_with_meta(*idiom);
+                let bytes: Vec<u8> = insns.iter().flat_map(insn_lib::encode).collect();
+                let mut env = BpfVerifierEnv::new();
+                for (fd, info) in &meta.maps {
+                    env.register_map(*fd, *info);
+                }
+                env.set_prog_type(meta.prog_type);
+                env.setup_prog_bytes(&bytes).unwrap();
+                let verdict = env.verify().unwrap();
+                assert!(
+                    matches!(verdict, Verdict::Safe),
+                    "{idiom:?} seed {seed}: {verdict:?}"
+                );
+                assert!(env.concrete_report.as_ref().unwrap().violations.is_empty());
+            }
+        }
+    }
+
+    /// `gen_mixed_program` avoids map-dependent idioms (legacy callers
+    /// have no map metadata), while the metadata-aware variant selects
+    /// them and reports the required maps. Both are deterministic.
+    #[test]
+    fn mixed_meta_and_legacy_selection() {
+        let cfg = GenConfig::default();
+        let mut saw_map_meta = false;
+        for seed in 0..200u64 {
+            let mut legacy = Generator::new(seed);
+            let legacy_insns = legacy.gen_mixed_program(&cfg, 100);
+            assert!(legacy_insns.len() >= 2);
+            let mut meta_g = Generator::new(seed);
+            let (meta_insns, meta) = meta_g.gen_mixed_program_with_meta(&cfg, 100);
+            if !meta.maps.is_empty() {
+                saw_map_meta = true;
+            }
+            let mut again = Generator::new(seed);
+            let (again_insns, again_meta) = again.gen_mixed_program_with_meta(&cfg, 100);
+            assert_eq!(again_insns, meta_insns, "seed {seed}: insns");
+            assert_eq!(again_meta, meta, "seed {seed}: meta");
+        }
+        assert!(
+            saw_map_meta,
+            "metadata-aware mixed generation never chose a map idiom"
+        );
     }
 
     /// gen_program_bytes produces the raw kernel encoding of the same

@@ -2,12 +2,13 @@
 
 `rand-verifier` is a Rust framework for differential testing and independent safety analysis of the Linux eBPF verifier.
 
-The project combines four verdict axes:
+The project combines five verdict axes:
 
 1. **mini** — a path-sensitive abstract interpreter that models scalar ranges, tnum, pointers, stack bytes, calls, references, dynptrs, and kfunc contracts;
 2. **concrete** — a bounded interpreter used as a witness axis. A concrete failure is a real unsafe witness; a clean run means only that no witness was found within the explored seeds and budgets;
 3. **Linux** — the real verifier through the raw `bpf()` syscall, either on the host or through a bpf-next QEMU guest;
-4. **spec** — an independent safety specification with its own value, state, helper, and convergence models.
+4. **spec** — an independent safety specification with its own value, state, helper, and convergence models;
+5. **runtime** — a sanitizing execution oracle with byte-granular definedness, explicit pointer provenance, attacker-controlled inputs, and input search that reports verifier↔execution GAPs (a kernel-ACCEPT program whose actual execution violates memory-safety/definedness invariants).
 
 SMT tooling separately checks the abstract tnum/range operators and synthesizes concrete precision witnesses. The fuzzer, reducer, triage logic, drift monitor, and QEMU backend share the same verdict artifacts.
 
@@ -69,6 +70,12 @@ The local validation run for this snapshot passed **666 tests** in total (652 li
 | Check the pinned kernel baseline | `tools/check-kernel-baseline.sh [--remote]` |
 | Verify abstract operators | `cargo run --bin smt_verify -- [--catalog <path>]` |
 | Synthesize precision witnesses | `cargo run --bin witness_synth -- [--out-dir <dir>]` |
+| Find verifier↔execution GAPs in one program | `cargo run --bin gap_find -- <file> [--kernel host\|none] [--assume-accept] [--strict]` |
+| Run a generated GAP campaign | `cargo run --bin gap_campaign -- --seed N --iters M --out-dir <dir>` |
+| Summarize GAP artifacts | `tools/gap-report.sh <campaign-out-dir>` |
+| Run GAP campaign over a corpus | `tools/gap-campaign.sh --corpus tests/programs/accept --out <dir>` |
+| Run GAP campaign over the selftest corpus | `tools/gap-campaign.sh --selftest <selftest-corpus> --out <dir>` |
+| Gate the runtime GAP baseline | `tools/check-gap-baseline.sh [work-dir]` |
 
 Build all binaries with:
 
@@ -139,3 +146,140 @@ The detailed project plan, operational notes, and the upstream contribution work
 ## License
 
 Apache-2.0 — see [`LICENSE`](LICENSE).
+
+
+## Verifier↔execution GAP finder
+
+The runtime axis (`src/runtime/`) checks the invariants the verifier promises:
+
+- **I1 memory bounds/provenance** — every load/store stays inside a live region:
+  stack frame, map value, context, packet `data..data_end`, ringbuf reservation,
+  dynptr slice;
+- **I2 definedness** — no read of an uninitialized register or stack byte;
+- **I3 type separation** — pointers never leak into scalars/map memory and
+  scalars are never dereferenced;
+- **I4 helper contract** — helper argument types, dynptr state, ringbuf
+  reservation lifetime, null-pointer handling.
+
+A violation is classified into `G1` OOB write, `G2` OOB read, `G3`
+type confusion/pointer leak, `G4` helper contract, `G5` uninitialized read,
+`G6` verifier-assumption (annotation), or `G7` range/truncation precision, and
+annotated with a root cause (`alu32-truncation`, `helper-contract`,
+`uninitialized-value`, ...). The runtime executor never approximates (no zero
+substitution for uninitialized bytes, no scalar substitution for pointers).
+
+`gap_find` runs one program through the sanitizing executor with boundary
+enumeration over the actually observed input channels (context fields, map
+payload lanes, helper scalar results, lookup decisions, packet bytes and
+lengths) followed by coverage-guided mutation over the input vector. Combined
+with the kernel verifier column, a violation on a kernel-ACCEPT program is a
+`verifier-runtime-gap` finding; with `--kernel none` (or an unprivileged host)
+it is a `model-only-violation` candidate, and `--assume-accept` provides a mock
+accepting verifier for end-to-end pipeline validation. `--strict`/`--privileged`
+select the verifier rule set (unprivileged vs `allow_ptr_leaks` /
+`allow_uninit_stack`) so the runtime model matches the kernel column.
+
+Findings carry a confirmation tier: `model-only` (the sanitizing executor
+observed the violation; the CPU/kernel was not observed), `kernel-splat`
+(KASAN/instrumented guest evidence) or `upstream-known` (matching kernel
+fix/CVE). `gap_find --reduce N` shrinks a violating program with the existing
+ddmin + branch-offset-fixup machinery while preserving the violation class.
+
+```sh
+# one program (real host kernel column; --strict drops caps first)
+gap_find prog.bin
+# model-only, unprivileged rules, mock accepting verifier
+gap_find prog.bin --kernel none --assume-accept --privileged --no-fuzz
+# write artifacts (prog.bin, prog.dump, report.json, input.json, ...)
+gap_find prog.bin --assume-accept --out-dir out/ --reduce 100
+```
+
+The `gap_campaign` binary generates programs with the existing generator and
+idioms (including the `CtxScalarAccess` and `Alu32BoundAccess` idioms), filters
+to programs the abstract axis accepts, runs the input search, and stores
+findings under `<out-dir>/findings/` with a `summary.json`. `tools/gap-report.sh`
+aggregates the JSON reports by verdict, class, root cause, and confirmation.
+
+### Triage, metrics and replay (P2-2)
+
+Every finding carries a **status** from one model (src/fuzz/oracle.rs
+`FindingStatus`): `kernel-invariant-fail`, `kernel-accept+runtime-violation`,
+`kernel-accept+claim-mismatch`, `kernel-reject+runtime-safe` (overstrict) or
+`model-only`. The status is written to the finding `meta.json`/`report.json`,
+the `gap_mine` manifest rows and the summary's `by_status` counts (cross-checked
+by `tools/validate_gap_funnel.py` against the classic counters). The
+**signature** `(class, pc/insn pattern, claimed-vs-actual, verifier reason)`
+normalizes embedded literals to `#` so variants of one rule violation share a
+key (`by_signature` variant counts, `gap_mine` manifests).
+
+Campaign summaries also carry an additive `kpi` block: `kernel_accept_yield`,
+`runtime_violation_yield`, `feature_coverage` (input channels, helper ids,
+invariant classes), `input_search_secs`, `confirmation_ratio` and
+`false_positive_rate`. The runtime model's false-positive rate needs kernel
+ground truth, so it is produced against the known-good ACCEPT corpus by
+`tools/validate-runtime-corpus.py --json <path>` and is `null` in a campaign
+summary; `tools/kpi-backfill.py` derives the counter-based KPIs for older
+funnel directories.
+
+Performance options on the kernel-first funnel (`gap_mine`/`gap_campaign`):
+
+- `--verdict-cache <file>` — persistent kernel-verdict hash cache (JSONL) keyed
+  by kernel tag, strict mode, prog_flags, prog type and the program bytes.
+  Only ACCEPT/REJECT verdicts are cached; cached rows skip the kernel column
+  (and therefore the claim-oracle log fetch). Host loads key on `uname -r`;
+  `--kernel qemu` needs `--kernel-tag <tag>` (or `RV_QEMU_KERNEL_TAG`, e.g. the
+  `KERNEL_LABEL` from `tools/kernel-baseline.env`) — otherwise the cache stays
+  off rather than sharing verdicts across kernels. `--verdict-cache` requires
+  the kernel-first funnel. QEMU batches already run on a background worker
+  thread (`src/fuzz/qemu.rs`), and parallel campaigns run through
+  `tools/qemu-campaign-parallel.sh`.
+- `--search-budget-secs <n>` — campaign-wide input-search wall-clock budget;
+  once spent, remaining candidates deterministically get a baseline-only
+  search and are counted in `search_budget_exhausted` (0 = unlimited).
+
+Findings are replayable: `gap_find <prog.bin> --replay-input <dir>/input.json`
+re-executes the stored input once (no search) and exits 1 iff it reproduces
+the violation, so `prog.bin` + `input.json` (+ maps sidecar/prog type) are the
+minimal deterministic reproduction. `--reduce N` still shrinks a violating
+program while preserving the violation class.
+
+### Concolic input synthesis (P1-1)
+
+`gap_find` and `gap_campaign` run a concolic/DART phase by default after the
+deterministic boundary/pair enumeration: each observed branch is negated,
+encoded as a Z3 bitvector formula over input channels (`ctx`/packet/map bytes,
+helper scalars and map/ringbuf decisions), and a model is materialized into a
+new `RuntimeInput`. This finds multi-field correlations (for example
+`ctx[0] == 0x42 && ctx[8] == ctx[0] + 13`) that boundary enumeration alone
+misses while retaining the coverage-guided mutation fallback. Helper and
+decision channels are addressed by call site `(pc, ordinal)` with the legacy
+call-order vectors kept as a fallback for old artifacts.
+
+- `--concolic` / `--no-concolic` — enable/disable the concolic phase (default on).
+- `--no-smt` — keep branch-distance/constraint-guided fallback without Z3.
+- `--max-smt-queries <n>` — bound solver/branch queries (default 128).
+
+The search remains deterministic for a fixed seed and budget; `max_enum_inputs`,
+`fuzz_iters` and `max_smt_queries` are the hard caps.
+
+### Runtime differential and confirmation assets (P1-2/P1-4)
+
+`runtime_validate` compares one deterministic runtime execution against the real
+kernel execution oracle: host `BPF_PROG_TEST_RUN` (or QEMU with a 9p share) is
+applied with the same input, then `r0`, ARRAY map writes and observable packet
+results are compared. Mismatches are model bugs, not findings; infrastructure
+or privilege skips are explicit (`compared=false`, exit 0).
+
+```
+cargo build --bin runtime_validate
+runtime_validate prog.bin --kernel host --strict --out-dir out/
+runtime_validate prog.bin --kernel qemu --qemu-dir fuzz-out/qemu-share --out-dir out/
+```
+
+The guest agent accepts `--test-run` (or `AGENT_TEST_RUN=1`) and a
+`<program>.testrun` sidecar (`{"data_hex","ctx_hex","repeat"}`); the second
+stdout line is `TESTRUN {retval,data_out_hex,ctx_out_hex,duration}`. KASAN
+confirmation assets are prepared by `tools/build-kasan-kernel.sh` (out-of-tree,
+refuses the `lab/` manual workspace) and `tools/kasan-guest.sh` (serial log in
+`fuzz-out/kasan-guest-serial.log`); an actual kernel build/boot and splat
+promotion are still operator-run P1-4 work.

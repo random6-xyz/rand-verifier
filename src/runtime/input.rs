@@ -1,0 +1,1128 @@
+// ── Runtime input generation and coverage-guided search ─────────────────────
+//!
+//! Search order (plan §3): boundary enumeration over the values the program
+//! actually reads (context fields, map payload lanes, helper results, lookup
+//! decisions, packet bytes/lengths), then coverage-guided mutation over the
+//! input vector. Everything is deterministic from the seed and capped by
+//! `max_enum_inputs` / `fuzz_iters`.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use crate::fuzz::prng::SplitMix64;
+use crate::helper::helper_prototype;
+use crate::insn::BpfInsn;
+use crate::state::RegState;
+
+use super::exec;
+use super::solve::PathTrace;
+use super::{
+    BranchConstraint, BranchOp, InputVar, RuntimeConfig, RuntimeInput, RuntimeOutcome,
+    RuntimeStatus, Violation, run_runtime,
+};
+
+/// Search budget and seed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchConfig {
+    /// Maximum number of enumeration inputs (after the baseline).
+    pub max_enum_inputs: usize,
+    /// Coverage-guided mutation iterations after enumeration.
+    pub fuzz_iters: usize,
+    pub seed: u64,
+    /// Enable concolic / branch-constraint-guided search.
+    pub concolic: bool,
+    /// Use z3 solving when the `smt` feature is compiled in.
+    pub use_smt: bool,
+    /// Maximum solver / constraint-guided queries in the concolic phase.
+    pub max_smt_queries: usize,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self {
+            max_enum_inputs: 512,
+            fuzz_iters: 2000,
+            seed: 0x9E37_79B9_7F4A_7C15,
+            concolic: true,
+            use_smt: true,
+            max_smt_queries: 128,
+        }
+    }
+}
+
+/// Result of a runtime search.
+#[derive(Debug, Clone)]
+pub struct SearchResult {
+    /// Outcome of the run that produced the violation, or the baseline/last
+    /// informative outcome when no violation was found.
+    pub outcome: RuntimeOutcome,
+    /// Number of deterministic executions performed.
+    pub inputs_tried: usize,
+    /// The input that triggered the violation, if any.
+    pub violating_input: Option<RuntimeInput>,
+    /// Distinct executed edges observed across all inputs.
+    pub edges_seen: usize,
+    /// Distinct pcs observed across all inputs.
+    pub pcs_seen: usize,
+}
+
+impl SearchResult {
+    pub fn violation(&self) -> Option<&Violation> {
+        self.outcome.violation()
+    }
+}
+
+const BOUNDARIES_64: [u64; 16] = [
+    0,
+    1,
+    2,
+    0x7fff_ffff,
+    0x8000_0000,
+    0xffff_ffff,
+    0x1_0000_0000,
+    0x7fff_ffff_ffff_ffff,
+    0x8000_0000_0000_0000,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_fffe,
+    0x100,
+    0x200,
+    0x1000,
+    0xffff_fff0,
+    0x4000_0000,
+];
+
+fn boundary_values(width: usize) -> Vec<u64> {
+    let mut out = Vec::new();
+    for v in BOUNDARIES_64 {
+        let truncated = match width {
+            1 => v as u8 as u64,
+            2 => v as u16 as u64,
+            4 => v as u32 as u64,
+            _ => v,
+        };
+        if !out.contains(&truncated) {
+            out.push(truncated);
+        }
+    }
+    out
+}
+
+/// Extract a bounded dictionary of program immediate constants. These are
+/// common magic/sentinel/offset values and are combined with the static
+/// boundary tables during enumeration.
+fn program_dictionary(prog: &[BpfInsn]) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut push = |value: u64| {
+        if value != 0 && out.len() < 128 && !out.contains(&value) {
+            out.push(value);
+        }
+    };
+    for insn in prog {
+        let value = match insn {
+            BpfInsn::MovImm { imm, .. }
+            | BpfInsn::Mov32Imm { imm, .. }
+            | BpfInsn::MulImm { imm, .. }
+            | BpfInsn::DivImm { imm, .. }
+            | BpfInsn::ModImm { imm, .. }
+            | BpfInsn::Mul32Imm { imm, .. }
+            | BpfInsn::Div32Imm { imm, .. }
+            | BpfInsn::Mod32Imm { imm, .. }
+            | BpfInsn::AddImm { imm, .. }
+            | BpfInsn::SubImm { imm, .. }
+            | BpfInsn::AndImm { imm, .. }
+            | BpfInsn::OrImm { imm, .. }
+            | BpfInsn::XorImm { imm, .. }
+            | BpfInsn::LshImm { imm, .. }
+            | BpfInsn::RshImm { imm, .. }
+            | BpfInsn::ArshImm { imm, .. }
+            | BpfInsn::Add32Imm { imm, .. }
+            | BpfInsn::Sub32Imm { imm, .. }
+            | BpfInsn::And32Imm { imm, .. }
+            | BpfInsn::Or32Imm { imm, .. }
+            | BpfInsn::Xor32Imm { imm, .. }
+            | BpfInsn::Lsh32Imm { imm, .. }
+            | BpfInsn::Rsh32Imm { imm, .. }
+            | BpfInsn::Arsh32Imm { imm, .. }
+            | BpfInsn::StMemImm { imm, .. }
+            | BpfInsn::JeqImm { imm, .. }
+            | BpfInsn::JneImm { imm, .. }
+            | BpfInsn::JgtImm { imm, .. }
+            | BpfInsn::JgeImm { imm, .. }
+            | BpfInsn::JltImm { imm, .. }
+            | BpfInsn::JleImm { imm, .. }
+            | BpfInsn::JsgtImm { imm, .. }
+            | BpfInsn::JsgeImm { imm, .. }
+            | BpfInsn::JsltImm { imm, .. }
+            | BpfInsn::JsleImm { imm, .. }
+            | BpfInsn::JsetImm { imm, .. }
+            | BpfInsn::LdAbs { imm, .. }
+            | BpfInsn::LdInd { imm, .. } => Some(*imm as i64 as u64),
+            BpfInsn::LdImm64 { imm, .. } => Some(*imm),
+            BpfInsn::Jmp32 { imm, .. } => imm.map(|v| v as i64 as u64),
+            _ => None,
+        };
+        if let Some(value) = value {
+            push(value);
+            push(value as u32 as u64);
+        }
+    }
+    out
+}
+
+fn lane_values(width: usize, dictionary: &[u64]) -> Vec<u64> {
+    let mask = |v: u64| match width {
+        1 => v as u8 as u64,
+        2 => v as u16 as u64,
+        4 => v as u32 as u64,
+        _ => v,
+    };
+    let mut out = boundary_values(width);
+    for v in dictionary {
+        let v = mask(*v);
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    out
+}
+
+fn write_le(buf: &mut Vec<u8>, off: usize, width: usize, value: u64) {
+    if buf.len() < off + width {
+        buf.resize(off + width, 0);
+    }
+    let bytes = value.to_le_bytes();
+    buf[off..off + width].copy_from_slice(&bytes[..width]);
+}
+
+fn helper_unknown_scalar(id: i32) -> bool {
+    match helper_prototype(id) {
+        Some(proto) => matches!(proto.return_type, RegState::Scalar(b) if !b.is_constant()),
+        None => false,
+    }
+}
+
+fn helper_uses_decision(id: i32) -> bool {
+    matches!(id, 1 | 2 | 3 | 131)
+}
+
+struct Runner<'a> {
+    prog: &'a [BpfInsn],
+    cfg: &'a RuntimeConfig,
+    tried: usize,
+    seen_edges: BTreeSet<(u32, u32)>,
+    seen_pcs: BTreeSet<u32>,
+    obs_ctx: BTreeSet<(i32, u32)>,
+    obs_map: BTreeSet<(u32, u64, i64, u32)>,
+    obs_packet: BTreeSet<(i64, u32)>,
+    obs_helpers: Vec<(u32, i32)>,
+    obs_branches: Vec<BranchConstraint>,
+    corpus: Vec<RuntimeInput>,
+    last_outcome: Option<RuntimeOutcome>,
+}
+
+enum RunResult {
+    Violation(Box<(Violation, RuntimeInput)>),
+    Continue,
+}
+/// One observed input lane for multi-lane pair enumeration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Lane {
+    Ctx {
+        off: i32,
+        width: u32,
+    },
+    Map {
+        fd: u32,
+        index: u64,
+        off: i64,
+        width: u32,
+    },
+    Packet {
+        off: i64,
+        width: u32,
+    },
+    HelperScalar {
+        pc: u32,
+        ordinal: u32,
+    },
+    Decision {
+        pc: u32,
+        ordinal: u32,
+    },
+}
+
+const PAIR_VALUES: [u64; 10] = [
+    0,
+    1,
+    2,
+    0x7fff_ffff,
+    0x8000_0000,
+    0xffff_ffff,
+    0x7fff_ffff_ffff_ffff,
+    0x8000_0000_0000_0000,
+    0xffff_ffff_ffff_ffff,
+    0x100,
+];
+
+fn write_lane(inp: &mut RuntimeInput, cfg: &RuntimeConfig, lane: Lane, value: u64) -> bool {
+    match lane {
+        Lane::Ctx { off, width } => {
+            if off < 0 || width == 0 || width > 8 {
+                return false;
+            }
+            write_le(&mut inp.ctx, off as usize, width as usize, value);
+            true
+        }
+        Lane::Map {
+            fd,
+            index,
+            off,
+            width,
+        } => {
+            if off < 0 || width == 0 || width > 8 {
+                return false;
+            }
+            let vsize = cfg
+                .maps
+                .get(&fd)
+                .map(|m| m.value_size as usize)
+                .unwrap_or(0);
+            if off as usize + width as usize > vsize {
+                return false;
+            }
+            let payload = inp
+                .map_values
+                .entry((fd, index))
+                .or_insert_with(|| vec![0u8; vsize]);
+            if payload.len() < vsize {
+                payload.resize(vsize, 0);
+            }
+            write_le(payload, off as usize, width as usize, value);
+            true
+        }
+        Lane::Packet { off, width } => {
+            if off < 0 || width == 0 || width > 8 {
+                return false;
+            }
+            if off as usize + width as usize > inp.packet.len() {
+                return false;
+            }
+            write_le(&mut inp.packet, off as usize, width as usize, value);
+            true
+        }
+        Lane::HelperScalar { pc, ordinal } => {
+            inp.set_helper_scalar(pc, ordinal, value);
+            true
+        }
+        Lane::Decision { pc, ordinal } => {
+            inp.set_decision(pc, ordinal, value);
+            true
+        }
+    }
+}
+
+fn observed_lanes(runner: &Runner<'_>) -> Vec<Lane> {
+    let mut lanes = Vec::new();
+    for (off, width) in &runner.obs_ctx {
+        lanes.push(Lane::Ctx {
+            off: *off,
+            width: *width,
+        });
+    }
+    for (fd, index, off, width) in &runner.obs_map {
+        lanes.push(Lane::Map {
+            fd: *fd,
+            index: *index,
+            off: *off,
+            width: *width,
+        });
+    }
+    for (off, width) in &runner.obs_packet {
+        lanes.push(Lane::Packet {
+            off: *off,
+            width: *width,
+        });
+    }
+    let mut scalar_ordinals: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut decision_ordinals: BTreeMap<u32, u32> = BTreeMap::new();
+    for (pc, id) in &runner.obs_helpers {
+        if helper_uses_decision(*id) {
+            let ordinal = decision_ordinals.entry(*pc).or_insert(0);
+            lanes.push(Lane::Decision {
+                pc: *pc,
+                ordinal: *ordinal,
+            });
+            *ordinal += 1;
+        }
+        if helper_unknown_scalar(*id) {
+            let ordinal = scalar_ordinals.entry(*pc).or_insert(0);
+            lanes.push(Lane::HelperScalar {
+                pc: *pc,
+                ordinal: *ordinal,
+            });
+            *ordinal += 1;
+        }
+    }
+    lanes.sort();
+    lanes.dedup();
+    lanes.truncate(16);
+    lanes
+}
+
+fn push_pair_candidates(
+    candidates: &mut Vec<RuntimeInput>,
+    base: &RuntimeInput,
+    cfg: &RuntimeConfig,
+    lanes: &[Lane],
+    dictionary: &[u64],
+    cap: usize,
+) {
+    let extras: Vec<u64> = dictionary.iter().copied().take(8).collect();
+    for i in 0..lanes.len() {
+        for j in (i + 1)..lanes.len() {
+            for value in PAIR_VALUES.iter().copied().chain(extras.iter().copied()) {
+                let pairs = [
+                    (value, value),
+                    (value, value.wrapping_add(1)),
+                    (value, value.wrapping_add(8)),
+                    (value, !value),
+                ];
+                for (a, b) in pairs {
+                    if candidates.len() >= cap {
+                        return;
+                    }
+                    let mut inp = base.clone();
+                    let first = write_lane(&mut inp, cfg, lanes[i], a);
+                    let second = write_lane(&mut inp, cfg, lanes[j], b);
+                    if first && second {
+                        candidates.push(inp);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Write a 64-bit value into the input variables of one branch operand.
+fn apply_operand_value(
+    inp: &mut RuntimeInput,
+    cfg: &RuntimeConfig,
+    vars: &BTreeSet<InputVar>,
+    value: u64,
+) -> bool {
+    if vars.is_empty() {
+        return false;
+    }
+    let ctx: Vec<i32> = vars
+        .iter()
+        .filter_map(|v| match v {
+            InputVar::CtxByte { off } => Some(*off),
+            _ => None,
+        })
+        .collect();
+    if ctx.len() == vars.len() {
+        let Some(min) = ctx.iter().min() else {
+            return false;
+        };
+        let Some(max) = ctx.iter().max() else {
+            return false;
+        };
+        let width = (*max - *min + 1) as usize;
+        if width > 8 || ctx.len() != width || *min < 0 {
+            return false;
+        }
+        write_le(&mut inp.ctx, *min as usize, width, value);
+        return true;
+    }
+    let packet: Vec<i64> = vars
+        .iter()
+        .filter_map(|v| match v {
+            InputVar::PacketByte { off } => Some(*off),
+            _ => None,
+        })
+        .collect();
+    if packet.len() == vars.len() {
+        let Some(min) = packet.iter().min() else {
+            return false;
+        };
+        let Some(max) = packet.iter().max() else {
+            return false;
+        };
+        let width = (*max - *min + 1) as usize;
+        if width > 8 || packet.len() != width || *min < 0 {
+            return false;
+        }
+        let start = *min as usize;
+        if start + width > inp.packet.len() {
+            return false;
+        }
+        write_le(&mut inp.packet, start, width, value);
+        return true;
+    }
+    let map: Vec<(u32, u64, i64)> = vars
+        .iter()
+        .filter_map(|v| match v {
+            InputVar::MapByte { fd, index, off } => Some((*fd, *index, *off)),
+            _ => None,
+        })
+        .collect();
+    if map.len() == vars.len() {
+        let (fd, index) = (map[0].0, map[0].1);
+        if map.iter().any(|(f, i, _)| *f != fd || *i != index) {
+            return false;
+        }
+        let Some(min) = map.iter().map(|(_, _, off)| *off).min() else {
+            return false;
+        };
+        let Some(max) = map.iter().map(|(_, _, off)| *off).max() else {
+            return false;
+        };
+        let width = (max - min + 1) as usize;
+        if width > 8 || map.len() != width || min < 0 {
+            return false;
+        }
+        let vsize = cfg
+            .maps
+            .get(&fd)
+            .map(|m| m.value_size as usize)
+            .unwrap_or(0);
+        if min as usize + width > vsize {
+            return false;
+        }
+        let payload = inp
+            .map_values
+            .entry((fd, index))
+            .or_insert_with(|| vec![0u8; vsize]);
+        if payload.len() < vsize {
+            payload.resize(vsize, 0);
+        }
+        write_le(payload, min as usize, width, value);
+        return true;
+    }
+    if vars.len() == 1 {
+        match vars.iter().next().copied() {
+            Some(InputVar::HelperScalar { pc, ordinal }) => {
+                inp.set_helper_scalar(pc, ordinal, value);
+                return true;
+            }
+            Some(InputVar::Decision { pc, ordinal }) => {
+                inp.set_decision(pc, ordinal, value);
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn branch_target_values(op: BranchOp, other: u64, want_taken: bool) -> Vec<u64> {
+    match op {
+        BranchOp::Eq => {
+            if want_taken {
+                vec![other]
+            } else {
+                vec![other.wrapping_add(1), other ^ 1]
+            }
+        }
+        BranchOp::Ne => {
+            if want_taken {
+                vec![other.wrapping_add(1), other ^ 1]
+            } else {
+                vec![other]
+            }
+        }
+        BranchOp::Gt | BranchOp::Sgt => {
+            if want_taken {
+                vec![other.wrapping_add(1)]
+            } else {
+                vec![other, other.wrapping_sub(1)]
+            }
+        }
+        BranchOp::Ge | BranchOp::Sge => {
+            if want_taken {
+                vec![other]
+            } else {
+                vec![other.wrapping_sub(1)]
+            }
+        }
+        BranchOp::Lt | BranchOp::Slt => {
+            if want_taken {
+                vec![other.wrapping_sub(1)]
+            } else {
+                vec![other]
+            }
+        }
+        BranchOp::Le | BranchOp::Sle => {
+            if want_taken {
+                vec![other]
+            } else {
+                vec![other.wrapping_add(1)]
+            }
+        }
+        BranchOp::Set => {
+            if want_taken {
+                vec![other | 1, !other]
+            } else {
+                vec![0]
+            }
+        }
+    }
+}
+
+/// Deterministic algebraic branch-distance candidates: steer one operand's
+/// input variables to the boundary/neighbour values of the other operand.
+fn branch_guided_candidates(
+    constraints: &[BranchConstraint],
+    template: &RuntimeInput,
+    cfg: &RuntimeConfig,
+    limit: usize,
+) -> Vec<RuntimeInput> {
+    let mut out = Vec::new();
+    for branch in constraints {
+        for (vars, other) in [
+            (&branch.dst_inputs, branch.src_value),
+            (&branch.src_inputs, branch.dst_value),
+        ] {
+            if vars.is_empty() {
+                continue;
+            }
+            for value in branch_target_values(branch.op, other, !branch.taken) {
+                if out.len() >= limit.max(1) {
+                    return out;
+                }
+                let mut inp = template.clone();
+                if apply_operand_value(&mut inp, cfg, vars, value) {
+                    out.push(inp);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn mutate_branch(
+    inp: &mut RuntimeInput,
+    cfg: &RuntimeConfig,
+    runner: &Runner<'_>,
+    rng: &mut SplitMix64,
+) -> bool {
+    if runner.obs_branches.is_empty() {
+        return false;
+    }
+    let branch = &runner.obs_branches[rng.below(runner.obs_branches.len() as u64) as usize];
+    let use_dst =
+        !branch.dst_inputs.is_empty() && (branch.src_inputs.is_empty() || rng.below(2) == 0);
+    let (vars, other) = if use_dst {
+        (&branch.dst_inputs, branch.src_value)
+    } else {
+        (&branch.src_inputs, branch.dst_value)
+    };
+    let targets = branch_target_values(branch.op, other, !branch.taken);
+    let value = targets[rng.below(targets.len() as u64) as usize];
+    apply_operand_value(inp, cfg, vars, value)
+}
+
+impl<'a> Runner<'a> {
+    fn new(prog: &'a [BpfInsn], cfg: &'a RuntimeConfig) -> Self {
+        Self {
+            prog,
+            cfg,
+            tried: 0,
+            seen_edges: BTreeSet::new(),
+            seen_pcs: BTreeSet::new(),
+            obs_ctx: BTreeSet::new(),
+            obs_map: BTreeSet::new(),
+            obs_packet: BTreeSet::new(),
+            obs_helpers: Vec::new(),
+            obs_branches: Vec::new(),
+            corpus: Vec::new(),
+            last_outcome: None,
+        }
+    }
+
+    fn run(&mut self, input: RuntimeInput) -> RunResult {
+        let out = run_runtime(self.prog, self.cfg, &input);
+        self.absorb(input, out)
+    }
+
+    fn run_symbolic(&mut self, input: RuntimeInput) -> (RunResult, Option<PathTrace>) {
+        let (out, path) = exec::run_with_symbolic(self.prog, self.cfg, &input);
+        let result = self.absorb(input, out);
+        (result, path)
+    }
+
+    fn absorb(&mut self, input: RuntimeInput, out: RuntimeOutcome) -> RunResult {
+        self.tried += 1;
+        let mut interesting = false;
+        for edge in &out.trace.edges {
+            if self.seen_edges.insert(*edge) {
+                interesting = true;
+            }
+        }
+        for pc in &out.trace.pcs {
+            self.seen_pcs.insert(*pc);
+        }
+        for read in &out.trace.ctx_reads {
+            self.obs_ctx.insert(*read);
+        }
+        for acc in &out.trace.map_accesses {
+            self.obs_map.insert(*acc);
+        }
+        for acc in &out.trace.packet_accesses {
+            self.obs_packet.insert(*acc);
+        }
+        for call in &out.trace.helper_calls {
+            if !self.obs_helpers.contains(call) {
+                self.obs_helpers.push(*call);
+            }
+        }
+        for branch in &out.trace.branch_constraints {
+            if self.obs_branches.len() < 256 && !self.obs_branches.contains(branch) {
+                self.obs_branches.push(branch.clone());
+            }
+        }
+        match &out.status {
+            RuntimeStatus::Violation(v) => {
+                let v = v.clone();
+                self.last_outcome = Some(out);
+                return RunResult::Violation(Box::new((v, input)));
+            }
+            RuntimeStatus::Clean => {
+                if interesting && self.corpus.len() < 256 {
+                    self.corpus.push(input);
+                }
+            }
+            RuntimeStatus::Unsupported { .. } | RuntimeStatus::BudgetExceeded => {}
+        }
+        self.last_outcome = Some(out);
+        RunResult::Continue
+    }
+}
+
+/// Run the baseline, boundary enumeration and coverage-guided search until a
+/// violation is found or the budgets are exhausted.
+pub fn search_runtime(
+    prog: &[BpfInsn],
+    cfg: &RuntimeConfig,
+    search: &SearchConfig,
+) -> SearchResult {
+    let mut runner = Runner::new(prog, cfg);
+    let base = RuntimeInput::baseline(cfg);
+    let dictionary = program_dictionary(prog);
+    let mut symbolic_paths: VecDeque<(RuntimeInput, PathTrace)> = VecDeque::new();
+
+    // 1. baseline (also seeds corpus and observations)
+    let baseline_result = if search.concolic {
+        let (result, path) = runner.run_symbolic(base.clone());
+        if let Some(path) = path
+            && path.len() > 0
+        {
+            symbolic_paths.push_back((base.clone(), path));
+        }
+        result
+    } else {
+        runner.run(base.clone())
+    };
+    if let RunResult::Violation(boxed) = baseline_result {
+        let (v, input) = *boxed;
+        return finish(runner, Some(v), Some(input));
+    }
+    if runner.corpus.is_empty() {
+        runner.corpus.push(base.clone());
+    }
+
+    // 2. structured boundary / multi-lane enumeration over observed inputs
+    let mut enum_used = 0usize;
+    let mut pair_round_done = false;
+    for _round in 0..2 {
+        // re-read the observations after the previous round
+        let ctx_reads: Vec<(i32, u32)> = runner.obs_ctx.iter().copied().collect();
+        let map_accs: Vec<(u32, u64, i64, u32)> = runner.obs_map.iter().copied().collect();
+        let packet_accs: Vec<(i64, u32)> = runner.obs_packet.iter().copied().collect();
+        let helper_calls: Vec<(u32, i32)> = runner.obs_helpers.clone();
+
+        // Correlated two-lane combinations are tried in a dedicated bounded
+        // pass first so they cannot be starved by single-lane candidates.
+        if !pair_round_done && search.max_enum_inputs > 0 {
+            pair_round_done = true;
+            let pair_budget = (search.max_enum_inputs / 4).clamp(1, 32);
+            let lanes = observed_lanes(&runner);
+            let mut pairs = Vec::new();
+            push_pair_candidates(&mut pairs, &base, cfg, &lanes, &dictionary, pair_budget);
+            pairs.sort_by_key(|i| format!("{:?}", i));
+            pairs.dedup();
+            for candidate in pairs {
+                if enum_used >= search.max_enum_inputs {
+                    break;
+                }
+                if candidate == base {
+                    continue;
+                }
+                enum_used += 1;
+                match runner.run(candidate) {
+                    RunResult::Violation(boxed) => {
+                        let (v, input) = *boxed;
+                        return finish(runner, Some(v), Some(input));
+                    }
+                    RunResult::Continue => {}
+                }
+            }
+        }
+
+        let mut candidates: Vec<RuntimeInput> = Vec::new();
+        // context field lanes
+        for (off, width) in &ctx_reads {
+            if *off < 0 || *width == 0 || *width > 8 {
+                continue;
+            }
+            for value in lane_values(*width as usize, &dictionary) {
+                let mut inp = base.clone();
+                write_le(&mut inp.ctx, *off as usize, *width as usize, value);
+                candidates.push(inp);
+            }
+        }
+        // map payload lanes
+        for (fd, index, off, width) in &map_accs {
+            if *off < 0 || *width == 0 || *width > 8 {
+                continue;
+            }
+            let vsize = cfg.maps.get(fd).map(|m| m.value_size as usize).unwrap_or(8);
+            if (*off as usize) + (*width as usize) > vsize {
+                continue;
+            }
+            for value in lane_values(*width as usize, &dictionary) {
+                let mut inp = base.clone();
+                let payload = inp
+                    .map_values
+                    .entry((*fd, *index))
+                    .or_insert_with(|| vec![0u8; vsize]);
+                if payload.len() < vsize {
+                    payload.resize(vsize, 0);
+                }
+                write_le(payload, *off as usize, *width as usize, value);
+                candidates.push(inp);
+            }
+        }
+        // helper scalar results
+        let mut scalar_ordinal = 0usize;
+        let mut decision_ordinal = 0usize;
+        for (_pc, id) in &helper_calls {
+            if helper_uses_decision(*id) {
+                let mut inp = base.clone();
+                if inp.decisions.len() <= decision_ordinal {
+                    inp.decisions.resize(decision_ordinal + 1, 0);
+                }
+                inp.decisions[decision_ordinal] = 1; // miss/fail
+                candidates.push(inp);
+                decision_ordinal += 1;
+            }
+            if helper_unknown_scalar(*id) {
+                for value in lane_values(8, &dictionary) {
+                    let mut inp = base.clone();
+                    if inp.helper_scalars.len() <= scalar_ordinal {
+                        inp.helper_scalars.resize(scalar_ordinal + 1, 0);
+                    }
+                    inp.helper_scalars[scalar_ordinal] = value;
+                    candidates.push(inp);
+                }
+                scalar_ordinal += 1;
+            }
+        }
+        // packet lengths and observed packet lanes
+        for len in [0usize, 1, 2, 4, 8, 15, 16, 32, 63, 64, 128, 256] {
+            let mut inp = base.clone();
+            inp.packet.resize(len, 0);
+            candidates.push(inp);
+        }
+        let packet_len = base.packet.len();
+        for (off, width) in &packet_accs {
+            if *off < 0 || *width == 0 || *width > 8 {
+                continue;
+            }
+            if (*off as usize) + (*width as usize) > packet_len {
+                continue;
+            }
+            for value in lane_values(*width as usize, &dictionary) {
+                let mut inp = base.clone();
+                write_le(&mut inp.packet, *off as usize, *width as usize, value);
+                candidates.push(inp);
+            }
+        }
+        // whole-region sweeps (bounded)
+        for lane in [0i32, 4, 8, 72, 76, 80, 88, 152, 160] {
+            for value in [0u32, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff] {
+                let mut inp = base.clone();
+                write_le(&mut inp.ctx, lane as usize, 4, value as u64);
+                candidates.push(inp);
+            }
+        }
+        for pattern in [0x00u8, 0xff] {
+            let mut inp = base.clone();
+            inp.packet = vec![pattern; 64];
+            candidates.push(inp);
+            let mut inp = base.clone();
+            inp.ctx = vec![pattern; cfg.ctx_len.max(192)];
+            candidates.push(inp);
+        }
+
+        // dedup
+        candidates.sort_by_key(|i| format!("{:?}", i));
+        candidates.dedup();
+        let before = runner.tried;
+        let mut ran = 0usize;
+        for candidate in candidates {
+            if enum_used >= search.max_enum_inputs {
+                break;
+            }
+            // skip the baseline itself
+            if candidate == base {
+                continue;
+            }
+            enum_used += 1;
+            ran += 1;
+            match runner.run(candidate) {
+                RunResult::Violation(boxed) => {
+                    let (v, input) = *boxed;
+                    return finish(runner, Some(v), Some(input));
+                }
+                RunResult::Continue => {}
+            }
+        }
+        if enum_used >= search.max_enum_inputs || ran == 0 {
+            break;
+        }
+        // if no new observations were learned in this round, stop after it
+        if runner.tried == before && _round > 0 {
+            break;
+        }
+    }
+
+    // 3. concolic / DART: negate one branch at a time, solve with z3 when
+    // enabled, and fall back to algebraic branch-distance candidates.
+    if search.concolic && search.max_smt_queries > 0 {
+        let mut queries = 0usize;
+        let mut seen = BTreeSet::new();
+        seen.insert(format!("{:?}", base));
+        while let Some((seed_input, path)) = symbolic_paths.pop_front() {
+            if queries >= search.max_smt_queries {
+                break;
+            }
+            let count = path.len();
+            for index in (0..count).rev() {
+                if queries >= search.max_smt_queries {
+                    break;
+                }
+                queries += 1;
+                let solved = if search.use_smt {
+                    path.solve_flip(index, &seed_input)
+                } else {
+                    None
+                };
+                let mut candidates: Vec<RuntimeInput> = Vec::new();
+                if let Some(candidate) = solved {
+                    candidates.push(candidate);
+                }
+                if candidates.is_empty()
+                    && let Some(branch) = path.branch(index)
+                {
+                    candidates.extend(branch_guided_candidates(
+                        std::slice::from_ref(branch),
+                        &seed_input,
+                        cfg,
+                        8,
+                    ));
+                }
+                for candidate in candidates {
+                    let key = format!("{:?}", candidate);
+                    if !seen.insert(key) {
+                        continue;
+                    }
+                    let (result, next_path) = runner.run_symbolic(candidate.clone());
+                    if let RunResult::Violation(boxed) = result {
+                        let (v, input) = *boxed;
+                        return finish(runner, Some(v), Some(input));
+                    }
+                    if let Some(next_path) = next_path
+                        && next_path.len() > 0
+                        && symbolic_paths.len() < 256
+                    {
+                        symbolic_paths.push_back((candidate, next_path));
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. coverage-guided mutation over the corpus
+    let mut rng = SplitMix64::new(search.seed);
+    if runner.corpus.is_empty() {
+        runner.corpus.push(base.clone());
+    }
+    for _ in 0..search.fuzz_iters {
+        let parent_idx = rng.below(runner.corpus.len() as u64) as usize;
+        let mut inp = runner.corpus[parent_idx].clone();
+        mutate(&mut inp, cfg, &runner, &mut rng);
+        match runner.run(inp) {
+            RunResult::Violation(boxed) => {
+                let (v, input) = *boxed;
+                return finish(runner, Some(v), Some(input));
+            }
+            RunResult::Continue => {}
+        }
+    }
+
+    finish(runner, None, None)
+}
+
+fn mutate(inp: &mut RuntimeInput, cfg: &RuntimeConfig, runner: &Runner<'_>, rng: &mut SplitMix64) {
+    let kind = if !runner.obs_branches.is_empty() && rng.below(4) == 0 {
+        8
+    } else {
+        rng.below(8)
+    };
+    match kind {
+        0 => {
+            if inp.ctx.is_empty() {
+                inp.ctx.resize(cfg.ctx_len.max(192), 0);
+            }
+            let i = rng.below(inp.ctx.len() as u64) as usize;
+            inp.ctx[i] = rng.next() as u8;
+        }
+        1 => {
+            let off = (rng.below((inp.ctx.len() / 4).max(1) as u64) as usize) * 4;
+            let value = pick_value(rng);
+            write_le(&mut inp.ctx, off, 4, value);
+        }
+        2 => {
+            let off = (rng.below((inp.ctx.len() / 8).max(1) as u64) as usize) * 8;
+            let value = pick_value(rng);
+            write_le(&mut inp.ctx, off, 8, value);
+        }
+        3 => {
+            // map payload lane
+            let maps: Vec<(u32, u32)> = cfg
+                .maps
+                .iter()
+                .filter(|(_, m)| m.map_type == crate::env::MapType::Array)
+                .map(|(fd, m)| (*fd, m.value_size))
+                .collect();
+            if !maps.is_empty() {
+                let (fd, vsize) = maps[(rng.below(maps.len() as u64)) as usize];
+                let index = 0u64;
+                let payload = inp
+                    .map_values
+                    .entry((fd, index))
+                    .or_insert_with(|| vec![0u8; vsize as usize]);
+                if payload.len() < vsize as usize {
+                    payload.resize(vsize as usize, 0);
+                }
+                let width = if rng.below(2) == 0 { 4 } else { 8 };
+                let lanes = (payload.len() / width).max(1);
+                let off = (rng.below(lanes as u64) as usize) * width;
+                write_le(payload, off, width, pick_value(rng));
+            }
+        }
+        4 => {
+            let calls = runner
+                .obs_helpers
+                .iter()
+                .filter(|(_, id)| helper_unknown_scalar(*id))
+                .count()
+                .max(1);
+            let idx = rng.below(calls as u64) as usize;
+            if inp.helper_scalars.len() <= idx {
+                inp.helper_scalars.resize(idx + 1, 0);
+            }
+            inp.helper_scalars[idx] = pick_value(rng);
+        }
+        5 => {
+            let calls = runner
+                .obs_helpers
+                .iter()
+                .filter(|(_, id)| helper_uses_decision(*id))
+                .count()
+                .max(1);
+            let idx = rng.below(calls as u64) as usize;
+            if inp.decisions.len() <= idx {
+                inp.decisions.resize(idx + 1, 0);
+            }
+            inp.decisions[idx] = rng.next();
+        }
+        6 => {
+            // packet: mutate a byte or resize
+            if rng.below(4) == 0 {
+                let len = rng.below(257) as usize;
+                inp.packet.resize(len, 0);
+            } else {
+                if inp.packet.is_empty() {
+                    inp.packet.resize(64, 0);
+                }
+                let i = rng.below(inp.packet.len() as u64) as usize;
+                inp.packet[i] = rng.next() as u8;
+            }
+        }
+        _ => {
+            // branch-distance guided mutation when branch metadata exists,
+            // otherwise sparse mutation of a random lane in ctx or packet
+            if mutate_branch(inp, cfg, runner, rng) {
+                return;
+            }
+            if rng.below(2) == 0 {
+                let width = if rng.below(2) == 0 { 4 } else { 8 };
+                let lanes = (inp.ctx.len() / width).max(1);
+                let off = (rng.below(lanes as u64) as usize) * width;
+                write_le(&mut inp.ctx, off, width, pick_value(rng));
+            } else {
+                if inp.packet.is_empty() {
+                    inp.packet.resize(64, 0);
+                }
+                let width = if rng.below(2) == 0 { 4 } else { 8 };
+                if inp.packet.len() >= width {
+                    let lanes = inp.packet.len() / width;
+                    let off = (rng.below(lanes as u64) as usize) * width;
+                    write_le(&mut inp.packet, off, width, pick_value(rng));
+                } else {
+                    let i = rng.below(inp.packet.len() as u64) as usize;
+                    inp.packet[i] = rng.next() as u8;
+                }
+            }
+        }
+    }
+}
+
+fn pick_value(rng: &mut SplitMix64) -> u64 {
+    if rng.below(2) == 0 {
+        BOUNDARIES_64[rng.below(BOUNDARIES_64.len() as u64) as usize]
+    } else {
+        rng.next()
+    }
+}
+
+fn finish(
+    runner: Runner<'_>,
+    violation: Option<Violation>,
+    violating_input: Option<RuntimeInput>,
+) -> SearchResult {
+    let outcome = if let Some(out) = runner.last_outcome {
+        out
+    } else {
+        RuntimeOutcome {
+            status: RuntimeStatus::Clean,
+            trace: Default::default(),
+        }
+    };
+    let outcome = if let Some(v) = violation {
+        // last_outcome already carries the exact outcome of the violating run
+        let mut outcome = outcome;
+        outcome.status = RuntimeStatus::Violation(v);
+        outcome
+    } else {
+        outcome
+    };
+    SearchResult {
+        outcome,
+        inputs_tried: runner.tried,
+        violating_input,
+        edges_seen: runner.seen_edges.len(),
+        pcs_seen: runner.seen_pcs.len(),
+    }
+}

@@ -77,6 +77,89 @@ pub(crate) fn kfunc_prototype(btf_id: i32) -> Option<&'static KfuncPrototype> {
     }
 }
 
+/// Argument kind of the runtime kfunc contract (the BTF signature reduced
+/// to the checks the sanitizing executor can actually perform).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KfuncArgKind {
+    /// A referenced BTF object pointer (kernel `ARG_PTR_TO_BTF_ID` with a
+    /// live `ref_obj_id`).
+    BtfObject,
+    /// A BTF object pointer or the NULL constant (kernel
+    /// `ARG_PTR_TO_BTF_ID_OR_NULL` — `bpf_kptr_xchg`'s second argument).
+    BtfObjectOrNull,
+    /// A writable pointer to an 8-byte kptr field inside a map value or
+    /// the BPF stack (kernel `ARG_KPTR_XCHG_DEST`).
+    KptrDest,
+}
+
+/// R0 after the call (the runtime subset of `enum bpf_ret_type`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KfuncReturnKind {
+    /// `RET_VOID`: R0 stays uninitialized.
+    Void,
+    /// `RET_PTR_TO_BTF_ID_OR_NULL`: a BTF object pointer or NULL.
+    BtfObjectOrNull,
+}
+
+/// What the call does to the reference graph (kernel `KF_ACQUIRE` /
+/// `KF_RELEASE` plus the argument semantics of `bpf_kptr_xchg`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KfuncOp {
+    /// Drop the reference held by argument 1 (`bpf_obj_drop`).
+    RefDrop,
+    /// Add one reference to argument 1 and return the same object
+    /// (`bpf_refcount_acquire`; the kernel's `refcount_inc_not_zero`
+    /// failure is not modeled — the runtime object table never observes
+    /// a live object with a zero refcount).
+    RefAcquire,
+    /// Move argument 2's reference into the kptr destination and return
+    /// the object that was stored there (or NULL) — `bpf_kptr_xchg`.
+    KptrXchg,
+}
+
+/// Runtime execution contract of one kfunc: the argument kinds, the R0
+/// kind and the reference operation. This is the executable counterpart of
+/// [`kfunc_prototype`]; both tables are keyed by the same vmlinux BTF ids
+/// and the `kfunc_runtime_contracts_match_the_prototype_table` test keeps
+/// them in sync.
+pub(crate) struct KfuncRuntimeContract {
+    pub(crate) args: &'static [KfuncArgKind],
+    pub(crate) ret: KfuncReturnKind,
+    pub(crate) op: KfuncOp,
+}
+
+/// The runtime kfunc contracts (BTF signature of each entry in
+/// [`kfunc_prototype`]).
+///
+/// `bpf_kptr_xchg` diverges from the mini table on purpose: the kernel's
+/// first argument is `ARG_KPTR_XCHG_DEST` (a pointer to the kptr field, not
+/// the map object itself), so the runtime checks the destination as a
+/// writable map-value/stack pointer.
+pub(crate) fn kfunc_runtime_contract(btf_id: i32) -> Option<&'static KfuncRuntimeContract> {
+    match btf_id {
+        // bpf_obj_drop(obj) → void: frees the allocation (KF_RELEASE).
+        94599 => Some(&KfuncRuntimeContract {
+            args: &[KfuncArgKind::BtfObject],
+            ret: KfuncReturnKind::Void,
+            op: KfuncOp::RefDrop,
+        }),
+        // bpf_kptr_xchg(dst, ptr) → old kptr: xchg of a kptr field, the
+        // second argument is nullable and released into the slot.
+        94041 => Some(&KfuncRuntimeContract {
+            args: &[KfuncArgKind::KptrDest, KfuncArgKind::BtfObjectOrNull],
+            ret: KfuncReturnKind::BtfObjectOrNull,
+            op: KfuncOp::KptrXchg,
+        }),
+        // bpf_refcount_acquire(obj) → obj with a new reference.
+        94881 => Some(&KfuncRuntimeContract {
+            args: &[KfuncArgKind::BtfObject],
+            ret: KfuncReturnKind::BtfObjectOrNull,
+            op: KfuncOp::RefAcquire,
+        }),
+        _ => None,
+    }
+}
+
 /// Whether the helper acquires a reference into R0 (kernel
 /// RET_PTR_TO_MEM_OR_NULL with the acquire semantics, #101).
 pub(crate) fn helper_acquires_ref(id: i32) -> bool {
@@ -356,5 +439,39 @@ mod tests {
         assert!(helper_prototype(17).is_none());
         assert!(helper_prototype(42).is_some());
         assert!(helper_prototype(99).is_none());
+    }
+
+    #[test]
+    fn kfunc_runtime_contracts_match_the_prototype_table() {
+        // Every modeled kfunc needs both a mini prototype and a runtime
+        // contract; the acquire/release flags must agree with the
+        // runtime operation.
+        for btf_id in [94041, 94599, 94881] {
+            let proto = kfunc_prototype(btf_id).unwrap_or_else(|| panic!("proto {btf_id}"));
+            let contract =
+                kfunc_runtime_contract(btf_id).unwrap_or_else(|| panic!("contract {btf_id}"));
+            match contract.op {
+                KfuncOp::RefDrop => {
+                    assert!(proto.releases_ref, "{btf_id}");
+                    assert!(!proto.acquires_ref, "{btf_id}");
+                    assert_eq!(contract.ret, KfuncReturnKind::Void, "{btf_id}");
+                }
+                KfuncOp::RefAcquire | KfuncOp::KptrXchg => {
+                    assert!(proto.acquires_ref, "{btf_id}");
+                    assert!(!proto.releases_ref, "{btf_id}");
+                    assert_eq!(contract.ret, KfuncReturnKind::BtfObjectOrNull, "{btf_id}");
+                }
+            }
+        }
+        assert_eq!(
+            kfunc_runtime_contract(94041).unwrap().args,
+            &[KfuncArgKind::KptrDest, KfuncArgKind::BtfObjectOrNull]
+        );
+        assert_eq!(
+            kfunc_runtime_contract(94881).unwrap().args,
+            &[KfuncArgKind::BtfObject]
+        );
+        // An id outside the table is not a kfunc surface at all.
+        assert!(kfunc_runtime_contract(12345).is_none());
     }
 }

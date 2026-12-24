@@ -540,5 +540,193 @@ class BatchRoundTripTests(unittest.TestCase):
         self.assertIn("selected 1/3 rows", stdout.getvalue())
 
 
+
+class FlagTransportTests(unittest.TestCase):
+    def test_normalize_flags_aliases_and_bitmasks(self) -> None:
+        self.assertEqual(guest_replay.normalize_flags(None), "none")
+        self.assertEqual(guest_replay.normalize_flags(""), "none")
+        self.assertEqual(guest_replay.normalize_flags("none"), "none")
+        self.assertEqual(guest_replay.normalize_flags(0), "none")
+        self.assertEqual(guest_replay.normalize_flags("reg-invariants"), "reg-invariants")
+        self.assertEqual(
+            guest_replay.normalize_flags("BPF_F_TEST_RND_HI32,state_freq"),
+            "rnd-hi32,state-freq",
+        )
+        self.assertEqual(guest_replay.normalize_flags(4 | 8 | 128), "rnd-hi32,state-freq,reg-invariants")
+        self.assertEqual(guest_replay.normalize_flags(["reg-invariants", "rnd-hi32"]), "rnd-hi32,reg-invariants")
+        with self.assertRaises(guest_replay.ReplayError):
+            guest_replay.normalize_flags(True)
+
+    def test_manifest_prog_flags_and_flags_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            programs = root / "programs"
+            programs.mkdir()
+            for name in ("a", "b", "c"):
+                (programs / f"{name}.bin").write_bytes(b"\x95" + b"\x00" * 7)
+            manifest = root / "manifest.jsonl"
+            manifest.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"id": "a", "prog_flags": "reg-invariants"}),
+                        json.dumps({"id": "b", "flags": "rnd-hi32,state-freq"}),
+                        json.dumps({"id": "c"}),
+                    ]
+                )
+                + "\n"
+            )
+            rows = guest_replay.read_manifest(manifest)
+            jobs, missing = guest_replay.prepare_jobs(rows, programs)
+            self.assertEqual(missing, [])
+            self.assertEqual(
+                {j.row.id: j.flags for j in jobs},
+                {"a": "reg-invariants", "b": "rnd-hi32,state-freq", "c": "none"},
+            )
+            overridden, _ = guest_replay.prepare_jobs(
+                rows, programs, flags="state-freq"
+            )
+            self.assertEqual({j.flags for j in overridden}, {"state-freq"})
+
+    def test_write_batch_stages_flags_sidecar_and_run_script(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            share = Path(tmp) / "share"
+            (share / "job").mkdir(parents=True)
+            (share / "out").mkdir(parents=True)
+            jobs = [
+                guest_replay.Job(
+                    row=row("a"), name="a", data=b"\x95" + b"\x00" * 7,
+                    flags="reg-invariants",
+                ),
+            ]
+            guest_replay.write_batch(share, jobs, "cap-bpf", settle_delay=0)
+            self.assertEqual((share / "job/a.bin.flags").read_text(), "reg-invariants\n")
+            script = (share / "run.sh").read_text()
+            self.assertIn("--flags reg-invariants", script)
+            self.assertIn("export AGENT_LOG_DIR=/mnt/host/out", script)
+            self.assertIn("*.bin.flags", script)
+            self.assertIn("/mnt/host/job/$name.bin.flags", script)
+
+    def test_write_batch_mixed_flags_uses_sidecars_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            share = Path(tmp) / "share"
+            (share / "job").mkdir(parents=True)
+            (share / "out").mkdir(parents=True)
+            jobs = [
+                guest_replay.Job(row=row("a"), name="a", data=b"\x95" + b"\x00" * 7, flags="none"),
+                guest_replay.Job(row=row("b"), name="b", data=b"\x95" + b"\x00" * 7, flags="reg-invariants"),
+            ]
+            guest_replay.write_batch(share, jobs, "priv", settle_delay=0)
+            self.assertEqual((share / "job/a.bin.flags").read_text(), "none\n")
+            self.assertEqual((share / "job/b.bin.flags").read_text(), "reg-invariants\n")
+            self.assertNotIn(" --flags ", (share / "run.sh").read_text())
+
+    def test_column_row_includes_flags_caps_and_prog_type(self) -> None:
+        job = guest_replay.Job(
+            row=row("a", prog_type="BPF_PROG_TYPE_XDP"),
+            name="a",
+            data=b"\x95" + b"\x00" * 7,
+            flags="state-freq",
+        )
+        parsed = guest_replay.ParsedOutput(verdict="ACCEPT")
+        column_row = guest_replay.build_column_row(
+            job,
+            parsed,
+            caps="cap-bpf",
+            provenance=guest_replay.KernelProvenance(),
+        )
+        self.assertEqual(column_row["prog_flags"], "state-freq")
+        self.assertEqual(column_row["caps"], "cap-bpf")
+        self.assertEqual(column_row["prog_type"], "BPF_PROG_TYPE_XDP")
+        sidecar_job = guest_replay.Job(
+            row=row("b"), name="b", data=b"\x95" + b"\x00" * 7,
+            prog_type="xdp", flags="rnd-hi32",
+        )
+        row2 = guest_replay.build_column_row(
+            sidecar_job, parsed, caps="priv",
+            provenance=guest_replay.KernelProvenance(),
+        )
+        self.assertEqual(row2["prog_type"], "xdp")
+        self.assertEqual(row2["prog_flags"], "rnd-hi32")
+
+    def test_invalid_and_unsupported_flag_prefixes_are_infra_failures(self) -> None:
+        for text, reason in {
+            "REJECT invalid-flags bad token errno=22\n": "invalid-flags",
+            "REJECT unsupported-flag rnd-hi32 errno=22\n": "unsupported-flag",
+        }.items():
+            parsed = guest_replay.parse_agent_output(text)
+            self.assertIsNone(parsed.verdict)
+            self.assertEqual(parsed.skip_reason, reason)
+
+    def test_keep_logs_collects_full_logs_beside_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            share = root / "share"
+            (share / "job").mkdir(parents=True)
+            (share / "out").mkdir(parents=True)
+            log_dir = root / "logs"
+
+            def callback(name: str, _data: bytes) -> str:
+                (share / "out" / f"{name}.log").write_text(
+                    f"full log for {name}\n"
+                )
+                return "ACCEPT\n"
+
+            guest = FakeGuest(share, callback)
+            guest.start()
+            try:
+                jobs = [make_job("ok")]
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    rows, skipped = guest_replay.execute_jobs(
+                        share,
+                        jobs,
+                        "priv",
+                        result_timeout=2.0,
+                        retry_timeout=0.5,
+                        settle_delay=0.01,
+                        log_dir=log_dir,
+                    )
+            finally:
+                guest.stop()
+            self.assertEqual(skipped, [])
+            self.assertEqual((log_dir / "ok.log").read_text(), "full log for ok\n")
+            self.assertEqual(rows[0]["log_path"], str(log_dir / "ok.log"))
+            self.assertEqual(len(rows[0]["log_sha256"]), 64)
+
+
+class FlagSidecarRoundTripTests(unittest.TestCase):
+    def test_guest_run_script_receives_per_job_flags_and_cleans_sidecar(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            share = Path(tmp) / "share"
+            (share / "job").mkdir(parents=True)
+            (share / "out").mkdir(parents=True)
+            observed: dict[str, str] = {}
+
+            def callback(name: str, _data: bytes) -> str:
+                sidecar = share / "job" / f"{name}.bin.flags"
+                observed[name] = sidecar.read_text().strip()
+                return "ACCEPT\n"
+
+            guest = FakeGuest(share, callback)
+            guest.start()
+            try:
+                jobs = [
+                    guest_replay.Job(row=row("a"), name="a", data=b"\x95" + b"\x00" * 7, flags="none"),
+                    guest_replay.Job(row=row("b"), name="b", data=b"\x95" + b"\x00" * 7, flags="state-freq"),
+                ]
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    rows, _ = guest_replay.execute_jobs(
+                        share,
+                        jobs,
+                        "priv",
+                        result_timeout=2.0,
+                        retry_timeout=0.5,
+                        settle_delay=0.01,
+                    )
+            finally:
+                guest.stop()
+        self.assertEqual(observed, {"a": "none", "b": "state-freq"})
+        self.assertEqual({r["id"]: r["prog_flags"] for r in rows}, {"a": "none", "b": "state-freq"})
+
+
 if __name__ == "__main__":
     unittest.main()

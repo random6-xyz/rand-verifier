@@ -55,6 +55,14 @@ jobs:
           python3 -m unittest discover -s tools/tests \
             -p 'test_validate_kernel_column.py' -v
 
+      - name: Compile the funnel, claim and flag-matrix gates
+        run: |
+          python3 -m py_compile tools/validate_gap_funnel.py \
+            tools/validate_claim_report.py tools/validate_flag_matrix.py \
+            tools/guest_replay.py
+          bash -n tools/check-gap-funnel-baseline.sh \
+            tools/check-claim-baseline.sh tools/check-flag-matrix.sh
+
       - name: Sparse-checkout the pinned bpf-next selftests
         # tools/selftest-corpus.lock pins the commit and the expected
         # program count/catalog hash (#138).  The extractor only needs
@@ -228,4 +236,68 @@ jobs:
         with:
           name: drift-report
           path: /tmp/drift-ci.json
+          if-no-files-found: error
+
+  gap:
+    name: Runtime GAP axis smoke
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build the GAP binaries (no SMT dependency)
+        run: cargo build --no-default-features --bin gap_find --bin gap_campaign
+
+      - name: Run the runtime GAP baseline gate
+        run: ./tools/check-gap-baseline.sh /tmp/gap-baseline
+
+      - name: Run the claim-oracle baseline gate
+        run: GAP_BIN_DIR=target/debug ./tools/check-claim-baseline.sh /tmp/claim-baseline
+
+      - name: Run the kernel-first funnel gate
+        run: GAP_BIN_DIR=target/debug ./tools/check-gap-funnel-baseline.sh /tmp/gap-funnel-baseline
+
+      - name: Upload the GAP baseline reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: gap-baseline
+          path: |
+            /tmp/gap-baseline/
+            /tmp/claim-baseline/
+            /tmp/gap-funnel-baseline/
+          if-no-files-found: error
+
+  flag-matrix:
+    name: Kernel flag matrix gate (offline smoke)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate a representative flag-matrix fixture
+        run: |
+          cat > /tmp/flag-matrix.jsonl <<'EOF'
+          {"id":"known-good","verdict":"ACCEPT","prog_flags":"none","caps":"cap-bpf","prog_type":"SOCKET_FILTER"}
+          {"id":"known-good","verdict":"ACCEPT","prog_flags":"reg-invariants","caps":"cap-bpf","prog_type":"SOCKET_FILTER"}
+          {"id":"known-good","verdict":"ACCEPT","prog_flags":"state-freq","caps":"cap-bpf","prog_type":"SOCKET_FILTER"}
+          {"id":"known-good","verdict":"ACCEPT","prog_flags":"rnd-hi32","caps":"cap-bpf","prog_type":"SOCKET_FILTER"}
+          {"id":"invariant-candidate","verdict":"ACCEPT","prog_flags":"none","caps":"cap-bpf","prog_type":"SOCKET_FILTER"}
+          {"id":"invariant-candidate","verdict":"REJECT","prog_flags":"reg-invariants","caps":"cap-bpf","prog_type":"SOCKET_FILTER","message":"REG INVARIANTS VIOLATION (x): bad r64","errno":14}
+          EOF
+          python3 tools/validate_flag_matrix.py \
+            --known-good-ids known-good /tmp/flag-matrix.jsonl \
+            > /tmp/flag-matrix-report.json
+          python3 - <<'PY'
+          import json
+          report = json.load(open('/tmp/flag-matrix-report.json'))
+          assert report['valid'] and not report['known_good_flips']
+          classes = report.get('classifications', {})
+          assert classes.get('flag-only-invariant-candidate', 0) >= 1
+          PY
+
+      - name: Upload the flag-matrix report
+        uses: actions/upload-artifact@v4
+        with:
+          name: flag-matrix-report
+          path: /tmp/flag-matrix-report.json
           if-no-files-found: error

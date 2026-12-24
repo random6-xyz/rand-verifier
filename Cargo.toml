@@ -23,3 +23,18 @@ default = ["smt"]
 smt = ["dep:z3"]
 # Builds the qemu guest agent as a static musl binary without z3/SMT.
 agent-musl = []
+
+# SMT-only binaries: they import `rand_verifier::smt`, which does not exist
+# without the `smt` feature. Declaring `required-features` makes
+# `--no-default-features` builds (e.g. the z3-free guest agent) skip them
+# instead of failing to compile. Autodiscovery still provides every other
+# binary.
+[[bin]]
+name = "smt_verify"
+path = "src/bin/smt_verify.rs"
+required-features = ["smt"]
+
+[[bin]]
+name = "witness_synth"
+path = "src/bin/witness_synth.rs"
+required-features = ["smt"]

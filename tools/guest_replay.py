@@ -47,6 +47,7 @@ is performed.
 
 import argparse
 import dataclasses
+import hashlib
 import json
 import os
 import re
@@ -111,7 +112,119 @@ _INFRA_REJECT_PREFIXES = (
     "invalid-program",
     "no-error-line",
     "not-privileged",
+    "invalid-flags",
+    "unsupported-flag",
 )
+
+# Flag specs accepted by /sbin/agent (`--flags`, AGENT_FLAGS, <file>.flags).
+# The canonical spelling is the comma-separated hyphenated name list used in
+# the sidecar and the matrix rows; ``none`` is the baseline (0-bit) spec.
+FLAG_MODES = ("rnd-hi32", "state-freq", "reg-invariants")
+FLAG_BITS = {"rnd-hi32": 4, "state-freq": 8, "reg-invariants": 128}
+_FLAG_ALIASES = {
+    "rnd-hi32": "rnd-hi32",
+    "rnd_hi32": "rnd-hi32",
+    "rndhi32": "rnd-hi32",
+    "bpf_f_test_rnd_hi32": "rnd-hi32",
+    "state-freq": "state-freq",
+    "state_freq": "state-freq",
+    "statefreq": "state-freq",
+    "bpf_f_test_state_freq": "state-freq",
+    "reg-invariants": "reg-invariants",
+    "reg_invariants": "reg-invariants",
+    "reginvariants": "reg-invariants",
+    "bpf_f_test_reg_invariants": "reg-invariants",
+    "none": "",
+    "null": "",
+    "0": "",
+}
+_FLAG_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+
+
+def _flag_names_from_int(bits: int) -> tuple[str, ...]:
+    if bits < 0:
+        raise ReplayError(f"flags bitmask must be non-negative (got {bits})")
+    if bits == 0:
+        return ()
+    names: list[str] = []
+    known = 0
+    for name, bit in FLAG_BITS.items():
+        known |= bit
+        if bits & bit:
+            names.append(name)
+    leftover = bits & ~known
+    if leftover:
+        # Preserve unknown bits numerically so the agent fails closed
+        # with invalid-flags instead of silently clearing the bit.
+        return (str(bits),)
+    return tuple(n for n in FLAG_MODES if n in names)
+
+
+def _normalize_flag_token(token: str) -> str:
+    key = token.strip().lower()
+    if not key:
+        return ""
+    if key in _FLAG_ALIASES:
+        return _FLAG_ALIASES[key]
+    alias = _FLAG_ALIASES.get(key.replace("-", "_"))
+    if alias is not None:
+        return alias
+    canonical = key.replace("_", "-")
+    if not _FLAG_TOKEN_RE.fullmatch(canonical):
+        raise ReplayError(f"invalid flag token {token!r}")
+    return canonical
+
+
+def normalize_flags(value: Any) -> str:
+    """Normalize a flags spec to the canonical comma-separated string."""
+    if value is None:
+        return "none"
+    if isinstance(value, bool):
+        raise ReplayError("flags must not be a boolean")
+    if isinstance(value, int):
+        names = _flag_names_from_int(value)
+        return "none" if not names else ",".join(names)
+    if isinstance(value, (list, tuple)):
+        names: set[str] = set()
+        for item in value:
+            spec = normalize_flags(item)
+            if spec != "none":
+                names.update(spec.split(","))
+        if not names:
+            return "none"
+        ordered = [name for name in FLAG_MODES if name in names]
+        ordered.extend(sorted(names.difference(FLAG_MODES)))
+        return ",".join(ordered)
+    if not isinstance(value, str):
+        raise ReplayError(
+            f"flags must be a string, integer bitmask or list (got "
+            f"{type(value).__name__})"
+        )
+    text = value.strip()
+    if not text or text.lower() in ("none", "null", "[]", "0"):
+        return "none"
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ReplayError(f"invalid flags list {value!r}: {exc}") from exc
+        if not isinstance(parsed, list):
+            raise ReplayError(f"flags list must be a JSON array (got {value!r})")
+        return normalize_flags(parsed)
+    if re.fullmatch(r"0[xX][0-9a-fA-F]+|\d+", text):
+        return normalize_flags(int(text, 0))
+    names: set[str] = set()
+    for token in re.split(r"[,\s+|]+", text):
+        if not token.strip():
+            continue
+        canonical = _normalize_flag_token(token)
+        if canonical:
+            names.add(canonical)
+    if not names:
+        return "none"
+    ordered = [name for name in FLAG_MODES if name in names]
+    ordered.extend(sorted(names.difference(FLAG_MODES)))
+    return ",".join(ordered)
 
 # Guest-side run script: the host writes this as run.sh and the init loop
 # executes it once per batch.  It mirrors QEMU_RUN_SCRIPT in
@@ -119,6 +232,7 @@ _INFRA_REJECT_PREFIXES = (
 # to /sbin/agent (--caps), and the running kernel's /proc/version and
 # release are recorded in the share for provenance (#168).
 _RUN_SCRIPT_TEMPLATE = """#!/bin/sh
+export AGENT_LOG_DIR=/mnt/host/out
 cat /proc/version > "/mnt/host/{version_file}" 2>/dev/null
 cat /proc/sys/kernel/osrelease > "/mnt/host/{release_file}" 2>/dev/null
 ls -la /mnt/host/job/ > /mnt/host/out/.diag-jobls 2>&1
@@ -127,7 +241,7 @@ id > /mnt/host/out/.diag-id 2>&1
 ls -la /sbin/agent >> /mnt/host/out/.diag-id 2>&1
 id /sbin/agent >> /mnt/host/out/.diag-id 2>&1 || true
 chmod 777 /mnt/host/job /mnt/host/out 2>/dev/null
-for f in /mnt/host/job/*.bin /mnt/host/job/*.maps /mnt/host/job/*.progtype; do
+for f in /mnt/host/job/*.bin /mnt/host/job/*.maps /mnt/host/job/*.progtype /mnt/host/job/*.bin.flags; do
     if [ -e "$f" ]; then chmod 666 "$f" 2>/dev/null; fi
 done
 if [ -f /mnt/host/manifest ]; then
@@ -135,12 +249,12 @@ if [ -f /mnt/host/manifest ]; then
         [ -n "$name" ] || continue
         f="/mnt/host/job/$name.bin"
         [ -e "$f" ] || continue
-        timeout 30 /sbin/agent --caps {caps} "$f" > "/mnt/host/out/$name.out" 2>&1
+        timeout 30 /sbin/agent --caps {caps}{agent_flags} "$f" > "/mnt/host/out/$name.out" 2>&1
         rc=$?
         if [ $rc -eq 124 ]; then
             echo "AGENT-TIMEOUT" > "/mnt/host/out/$name.out"
         fi
-        rm -f "$f" "/mnt/host/job/$name.bin.maps" "/mnt/host/job/$name.bin.progtype" 2>/dev/null
+        rm -f "$f" "/mnt/host/job/$name.bin.maps" "/mnt/host/job/$name.bin.progtype" "/mnt/host/job/$name.bin.flags" 2>/dev/null
     done < /mnt/host/manifest
 fi
 touch /mnt/host/batch-done
@@ -160,6 +274,7 @@ class ManifestRow:
     errstr: str | None = None
     result_unpriv: str | None = None
     prog_type: str | None = None
+    prog_flags: str | None = None
     fixups: list[str] = dataclasses.field(default_factory=list)
     raw: dict[str, Any] = dataclasses.field(default_factory=dict)
 
@@ -171,6 +286,7 @@ class Job:
     data: bytes
     maps: bytes | None = None
     prog_type: str | None = None
+    flags: str = "none"
 
 
 @dataclasses.dataclass
@@ -242,11 +358,31 @@ def read_manifest(path: Path | str) -> list[ManifestRow]:
                 errstr=_optional_str(obj.get("errstr")),
                 result_unpriv=_optional_str(obj.get("result_unpriv")),
                 prog_type=_optional_str(obj.get("prog_type")),
+                prog_flags=_manifest_flags(obj, path, lineno),
                 fixups=fixups,
                 raw=obj,
             )
         )
     return rows
+
+
+def _manifest_flags(obj: dict[str, Any], path: Path, lineno: int) -> str | None:
+    value = obj.get("prog_flags")
+    if value is None or value == "":
+        value = obj.get("flags")
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ReplayError(f"{path}:{lineno}: flags must not be a boolean")
+    if isinstance(value, str):
+        return value
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, list):
+        return ",".join(str(item) for item in value)
+    raise ReplayError(
+        f"{path}:{lineno}: prog_flags/flags must be a string, bitmask or list"
+    )
 
 
 def _optional_str(value: Any) -> str | None:
@@ -364,12 +500,21 @@ def _prog_type_sidecar(row: ManifestRow, programs_dir: Path) -> str | None:
 
 
 def prepare_jobs(
-    rows: Iterable[ManifestRow], programs_dir: Path | str
+    rows: Iterable[ManifestRow],
+    programs_dir: Path | str,
+    *,
+    flags: str | None = None,
 ) -> tuple[list[Job], list[ManifestRow]]:
-    """Load program bytes and sidecars; returns (jobs, missing rows)."""
+    """Load program bytes and sidecars; returns (jobs, missing rows).
+
+    ``flags`` (from ``--flags``) overrides every row's manifest
+    ``prog_flags``/``flags`` field; when it is None each job uses the
+    manifest fallback (or ``none`` when absent).
+    """
     programs_dir = Path(programs_dir)
     if not programs_dir.is_dir():
         raise ReplayError(f"programs directory not found: {programs_dir}")
+    override_flags = normalize_flags(flags) if flags is not None else None
     jobs: list[Job] = []
     missing: list[ManifestRow] = []
     used: set[str] = set()
@@ -378,6 +523,11 @@ def prepare_jobs(
         if program is None:
             missing.append(row)
             continue
+        job_flags = (
+            override_flags
+            if override_flags is not None
+            else normalize_flags(row.prog_flags)
+        )
         jobs.append(
             Job(
                 row=row,
@@ -385,6 +535,7 @@ def prepare_jobs(
                 data=program.read_bytes(),
                 maps=_maps_source(row, programs_dir),
                 prog_type=_prog_type_sidecar(row, programs_dir),
+                flags=job_flags,
             )
         )
     return jobs, missing
@@ -399,10 +550,14 @@ def chunk_jobs(jobs: list[Job], batch_size: int = QEMU_BATCH) -> list[list[Job]]
 # ── share protocol ───────────────────────────────────────────────────────────
 
 
-def render_run_script(caps: str) -> str:
+def render_run_script(caps: str, flags: str | None = "none") -> str:
     canonical = normalize_caps(caps)
+    agent_flags = ""
+    if flags is not None:
+        agent_flags = f" --flags {normalize_flags(flags)}"
     return _RUN_SCRIPT_TEMPLATE.format(
         caps=canonical,
+        agent_flags=agent_flags,
         version_file=GUEST_VERSION_FILE,
         release_file=GUEST_RELEASE_FILE,
     )
@@ -530,11 +685,16 @@ def write_batch(
             type_path = job_dir / f"{job.name}.bin.progtype"
             type_path.write_text(job.prog_type + "\n")
             _try_chmod(type_path, 0o666)
+        flags_path = job_dir / f"{job.name}.bin.flags"
+        flags_path.write_text(normalize_flags(job.flags) + "\n")
+        _try_chmod(flags_path, 0o666)
         names.append(job.name)
 
     (share / "manifest").write_text("".join(f"{name}\n" for name in names))
     run_script = share / "run.sh"
-    run_script.write_text(render_run_script(caps))
+    flag_specs = {normalize_flags(job.flags) for job in jobs}
+    common_flags = next(iter(flag_specs)) if len(flag_specs) == 1 else None
+    run_script.write_text(render_run_script(caps, common_flags))
     _try_chmod(run_script, 0o644)
     # give the 9p server a moment to settle freshly written metadata, as
     # the Rust host does before exposing batch-ready
@@ -692,20 +852,28 @@ def build_column_row(
     *,
     caps: str,
     provenance: KernelProvenance,
+    log_path: Path | str | None = None,
+    log_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Build a `replay --kernel-column` compatible JSONL row."""
     if parsed.verdict is None:
         raise ValueError("cannot build a kernel column row without a verdict")
+    prog_type = job.row.prog_type if job.row.prog_type is not None else job.prog_type
     row: dict[str, Any] = {
         "id": job.row.id,
         "verdict": parsed.verdict,
         "message": parsed.message,
         "insn_idx": parsed.insn_idx,
         "errno": parsed.errno,
-        "prog_type": job.row.prog_type,
+        "prog_type": prog_type,
+        "prog_flags": normalize_flags(job.flags),
         "caps": normalize_caps(caps),
         "use_unpriv": normalize_caps(caps) == "unpriv",
     }
+    if log_path is not None:
+        row["log_path"] = str(log_path)
+    if log_sha256 is not None:
+        row["log_sha256"] = log_sha256
     row.update(provenance.as_dict())
     return row
 
@@ -769,6 +937,38 @@ def run_batch(
     return results
 
 
+def collect_logs(
+    share: Path | str, jobs: list[Job], log_dir: Path | str
+) -> dict[str, Path]:
+    """Copy full agent logs from ``share/out/<name>.log`` to ``log_dir``.
+
+    The guest agent writes logs there when ``AGENT_LOG_DIR`` is set by
+    ``run.sh``; missing logs are tolerated and simply not returned.  Logs
+    must be collected before the next batch clears ``share/out``.
+    """
+    share = Path(share)
+    log_dir = Path(log_dir)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    collected: dict[str, Path] = {}
+    for job in jobs:
+        source = None
+        for filename in (f"{job.name}.log", f"{job.name}.bin.log"):
+            candidate = share / "out" / filename
+            if candidate.is_file():
+                source = candidate
+                break
+        if source is None:
+            continue
+        destination = log_dir / f"{job.name}.log"
+        try:
+            data = source.read_bytes()
+            destination.write_bytes(data)
+        except OSError:
+            continue
+        collected[job.name] = destination
+    return collected
+
+
 def execute_jobs(
     share: Path | str,
     jobs: list[Job],
@@ -781,6 +981,7 @@ def execute_jobs(
     batch_done_grace: float = BATCH_DONE_GRACE,
     kernel_commit: str | None = None,
     kernel_version: str | None = None,
+    log_dir: Path | str | None = None,
 ) -> tuple[list[dict[str, Any]], list[tuple[Job, str]]]:
     """Run all jobs in batches and return (column rows, skipped jobs)."""
     share = Path(share)
@@ -796,6 +997,9 @@ def execute_jobs(
             settle_delay=settle_delay,
             batch_done_grace=batch_done_grace,
         )
+        collected = (
+            collect_logs(share, batch, log_dir) if log_dir is not None else {}
+        )
         provenance = read_provenance(
             share, kernel_commit=kernel_commit, kernel_version=kernel_version
         )
@@ -803,9 +1007,21 @@ def execute_jobs(
             if parsed.verdict is None:
                 skipped.append((job, parsed.skip_reason or "no-verdict"))
                 continue
+            log_path = collected.get(job.name)
+            log_sha256 = None
+            if log_path is not None:
+                try:
+                    log_sha256 = hashlib.sha256(log_path.read_bytes()).hexdigest()
+                except OSError:
+                    log_path = None
             rows.append(
                 build_column_row(
-                    job, parsed, caps=caps, provenance=provenance
+                    job,
+                    parsed,
+                    caps=caps,
+                    provenance=provenance,
+                    log_path=log_path,
+                    log_sha256=log_sha256,
                 )
             )
     return rows, skipped
@@ -866,6 +1082,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="guest agent capability mode: priv, cap-bpf, cap-bpf-perfmon, unpriv",
     )
     parser.add_argument(
+        "--flags",
+        default=None,
+        metavar="SPEC",
+        help=(
+            "prog_flags spec for the guest agent (default none: use each "
+            "manifest row's prog_flags/flags fallback); accepts names like "
+            "reg-invariants,state-freq or a bitmask"
+        ),
+    )
+    parser.add_argument(
+        "--keep-logs",
+        action="store_true",
+        help=(
+            "copy full guest agent logs from out/<name>.log beside the "
+            "JSONL rows (optional log_path/log_sha256 fields)"
+        ),
+    )
+    parser.add_argument(
+        "--log-dir",
+        type=Path,
+        default=None,
+        help=(
+            "destination directory for --keep-logs (default: directory of "
+            "--out); implies --keep-logs"
+        ),
+    )
+    parser.add_argument(
         "--kernel-commit",
         default=None,
         help="kernel commit to record in provenance (overrides auto-detection)",
@@ -893,13 +1136,18 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
         caps = resolve_caps(args)
+        flags = normalize_flags(args.flags) if args.flags is not None else None
+        keep_logs = bool(args.keep_logs or args.log_dir is not None)
+        log_dir = args.log_dir
+        if keep_logs and log_dir is None:
+            log_dir = args.out.parent
         rows = read_manifest(args.manifest)
         selected, filtered = filter_rows(
             rows,
             skip_fixups=args.skip_fixups,
             only_prog_type=args.only_prog_type,
         )
-        jobs, missing = prepare_jobs(selected, args.programs)
+        jobs, missing = prepare_jobs(selected, args.programs, flags=flags)
         if not jobs:
             raise ReplayError(
                 "no jobs selected "
@@ -919,6 +1167,7 @@ def main(argv: list[str] | None = None) -> int:
             caps,
             kernel_commit=args.kernel_commit,
             kernel_version=args.kernel_version,
+            log_dir=log_dir,
         )
 
         args.out.parent.mkdir(parents=True, exist_ok=True)

@@ -513,6 +513,7 @@ fn parse_finding(label: &str) -> Option<Finding> {
         Finding::KernelUnsoundCandidate,
         Finding::KernelOverstrictCandidate,
         Finding::SoundnessCandidate,
+        Finding::VerifierRuntimeGap,
         Finding::RvPrecisionGap,
         Finding::RvSoundnessBug,
         Finding::Agree,

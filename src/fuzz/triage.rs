@@ -115,6 +115,9 @@ fn priority_of(finding: &Finding) -> u8 {
         // the kernel accepts a program the spec independently judges
         // unsafe — the spec-backed soundness candidate (#113)
         Finding::KernelUnsoundCandidate => 3,
+        // the kernel accepted a program whose actual execution violates
+        // a runtime safety invariant (sanitizing runtime axis)
+        Finding::VerifierRuntimeGap => 3,
         // the kernel accepts a concretely unsafe program
         Finding::SoundnessCandidate => 2,
         // the spec judged the program safe while the kernel rejected

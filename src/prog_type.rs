@@ -133,6 +133,18 @@ impl ProgType {
             "LSM" => ProgType::Lsm,
             "SK_LOOKUP" => ProgType::SkLookup,
             "SYSCALL" => ProgType::Syscall,
+            "UNSPEC" => ProgType::from_id(0),
+            "LWT_IN" => ProgType::from_id(10),
+            "LWT_OUT" => ProgType::from_id(11),
+            "LWT_XMIT" => ProgType::from_id(12),
+            "SK_MSG" => ProgType::from_id(16),
+            "LWT_SEG6LOCAL" => ProgType::from_id(19),
+            "LIRC_MODE2" => ProgType::from_id(20),
+            "SK_REUSEPORT" => ProgType::from_id(21),
+            "FLOW_DISSECTOR" => ProgType::from_id(22),
+            "RAW_TRACEPOINT_WRITABLE" => ProgType::from_id(24),
+            "STRUCT_OPS" => ProgType::from_id(27),
+            "NETFILTER" => ProgType::from_id(32),
             _ => return None,
         })
     }
