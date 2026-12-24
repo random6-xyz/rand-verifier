@@ -18,16 +18,17 @@
 //!   additionally keep the kernel reason category; verdict-flip findings
 //!   keep the recorded flip direction (the program's own mini verdict).
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::diff::{SideVerdict, categorize_mini_reason, kernel_side};
-use crate::env::BpfVerifierEnv;
+use crate::env::{BpfVerifierEnv, MapInfo, maps_to_sidecar_json, parse_maps_sidecar};
 use crate::error::Verdict;
 use crate::fuzz::oracle::{ConcreteSide, Finding, OracleInput, classify, concrete_side};
 use crate::klog::ReasonCategory;
-use crate::krun::load_with_kernel;
+use crate::krun::load_with_kernel_maps;
 
 /// Errors of the reduce pipeline — replay, invariant, and (later)
 /// passes and the driver. Everything is a hard, reportable condition:
@@ -266,13 +267,26 @@ fn qemu_name() -> String {
     format!("rv-{}", QEMU_SEQ.fetch_add(1, Ordering::Relaxed))
 }
 
-pub fn evaluate_bytes(
+/// Map metadata sidecar for a finding directory (#204): `maps.json`,
+/// `prog.maps`, or `prog.bin.maps` next to `prog.bin`. Old finding
+/// dirs without a sidecar yield an empty registry (legacy behaviour).
+pub fn finding_maps(dir: &Path) -> HashMap<u32, MapInfo> {
+    parse_maps_sidecar(&dir.join("prog.bin").to_string_lossy())
+}
+
+/// Evaluate a program with an explicit map registry (finding replay and
+/// reduction, #204). `evaluate_bytes` keeps the legacy empty registry.
+pub fn evaluate_bytes_with_maps(
     bytes: &[u8],
+    maps: &HashMap<u32, MapInfo>,
     kernel: bool,
     _strict: bool,
     qemu: Option<&mut crate::fuzz::qemu::QemuBatch>,
 ) -> Result<Sides, ReduceError> {
     let mut env = BpfVerifierEnv::new();
+    for (fd, info) in maps {
+        env.register_map(*fd, *info);
+    }
     env.setup_prog_bytes(bytes)
         .map_err(|e| ReduceError::Pipeline(e.to_string()))?;
     let verdict = env
@@ -295,13 +309,17 @@ pub fn evaluate_bytes(
     let (kernel, kernel_reason) = if kernel {
         match qemu {
             Some(q) => {
-                let (side, reason, _) = q.ask(&qemu_name(), bytes).map_err(|e| {
+                let meta = crate::fuzz::qemu::QemuJobMeta {
+                    maps: (!maps.is_empty()).then(|| maps_to_sidecar_json(maps).into_bytes()),
+                    ..Default::default()
+                };
+                let res = q.ask_meta(&qemu_name(), bytes, meta, false).map_err(|e| {
                     ReduceError::KernelRequired(format!("qemu verdict failed: {e}"))
                 })?;
-                (side, reason)
+                (res.verdict, res.message)
             }
             None => {
-                let outcome = load_with_kernel(bytes);
+                let outcome = load_with_kernel_maps(bytes, maps);
                 let reason = match &outcome {
                     crate::krun::KernelOutcome::Reject { message, .. } => Some(message.clone()),
                     _ => None,
@@ -331,6 +349,16 @@ pub fn evaluate_bytes(
         kernel_reason,
         spec,
     })
+}
+
+/// Evaluate a program with the legacy empty map registry.
+pub fn evaluate_bytes(
+    bytes: &[u8],
+    kernel: bool,
+    strict: bool,
+    qemu: Option<&mut crate::fuzz::qemu::QemuBatch>,
+) -> Result<Sides, ReduceError> {
+    evaluate_bytes_with_maps(bytes, &HashMap::new(), kernel, strict, qemu)
 }
 
 /// Why the kernel side was skipped — guidance for the KernelRequired
@@ -435,7 +463,8 @@ pub fn load_and_replay(
     qemu: Option<&mut crate::fuzz::qemu::QemuBatch>,
 ) -> Result<Baseline, ReduceError> {
     let (spec, bytes) = load_finding(dir)?;
-    let sides = evaluate_bytes(&bytes, kernel, strict, qemu)?;
+    let maps = finding_maps(dir);
+    let sides = evaluate_bytes_with_maps(&bytes, &maps, kernel, strict, qemu)?;
     replay_check(&spec, &sides, strict)?;
     let invariant = invariant_for(&spec)?;
     Ok(Baseline {

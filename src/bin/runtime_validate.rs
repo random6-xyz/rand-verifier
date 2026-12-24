@@ -16,7 +16,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
-use rand_verifier::env::{MapInfo, MapType};
+use rand_verifier::env::{MapInfo, MapType, maps_sidecar_paths};
 use rand_verifier::fuzz::prng::mix_seed;
 use rand_verifier::fuzz::qemu::{QemuBatch, QemuJobMeta};
 use rand_verifier::insn::{BpfInsn, decode_program};
@@ -250,25 +250,28 @@ fn default_maps_for(program: &[u8]) -> HashMap<u32, MapInfo> {
 type LoadedMaps = (HashMap<u32, MapInfo>, Option<Vec<u8>>);
 
 fn load_maps(program_path: &str, raw: &[u8]) -> Result<LoadedMaps, String> {
-    let sidecar = format!("{program_path}.maps");
-    match fs::read(&sidecar) {
-        Ok(bytes) => {
-            let entries: HashMap<String, MapInfo> = serde_json::from_slice(&bytes)
-                .map_err(|e| format!("invalid maps sidecar {sidecar}: {e}"))?;
-            let mut maps = HashMap::new();
-            for (fd, info) in entries {
-                if let Ok(fd) = fd.parse::<u32>() {
-                    maps.insert(fd, info);
+    for sidecar in maps_sidecar_paths(Path::new(program_path)) {
+        let sidecar_str = sidecar.to_string_lossy().into_owned();
+        match fs::read(&sidecar) {
+            Ok(bytes) => {
+                let entries: HashMap<String, MapInfo> = serde_json::from_slice(&bytes)
+                    .map_err(|e| format!("invalid maps sidecar {sidecar_str}: {e}"))?;
+                let mut maps = HashMap::new();
+                for (fd, info) in entries {
+                    if let Ok(fd) = fd.parse::<u32>() {
+                        maps.insert(fd, info);
+                    }
                 }
+                if maps.is_empty() {
+                    maps = default_maps_for(raw);
+                }
+                return Ok((maps, Some(bytes)));
             }
-            if maps.is_empty() {
-                maps = default_maps_for(raw);
-            }
-            Ok((maps, Some(bytes)))
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("cannot read maps sidecar {sidecar_str}: {e}")),
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((default_maps_for(raw), None)),
-        Err(e) => Err(format!("cannot read maps sidecar {sidecar}: {e}")),
     }
+    Ok((default_maps_for(raw), None))
 }
 
 fn prog_flags_spec(flags: ProgFlags) -> String {
@@ -645,6 +648,26 @@ mod tests {
         assert_eq!(a.len(), 64);
         assert_ne!(a, vec![0u8; 64]);
         assert_ne!(default_data(Some(8)), a);
+    }
+
+    /// #204: a finding/program directory's maps.json sidecar is picked up
+    /// when the explicit `<program>.maps` sidecar is absent.
+    #[test]
+    fn load_maps_reads_sibling_maps_json() {
+        let dir = std::env::temp_dir().join(format!("rv-runtime-validate-maps-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let prog_path = dir.join("prog.bin");
+        fs::write(&prog_path, [0u8; 8]).unwrap();
+        fs::write(
+            dir.join("maps.json"),
+            r#"{"1":{"map_type":"ringbuf","key_size":0,"value_size":0,"max_entries":4096}}"#,
+        )
+        .unwrap();
+        let (maps, raw) = load_maps(prog_path.to_str().unwrap(), &[0u8; 8]).unwrap();
+        assert_eq!(maps.get(&1).map(|m| m.map_type), Some(MapType::Ringbuf));
+        assert!(raw.is_some());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

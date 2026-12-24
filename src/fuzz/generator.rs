@@ -50,6 +50,24 @@ pub struct GenMeta {
     pub maps: Vec<(u32, MapInfo)>,
 }
 
+impl GenMeta {
+    /// The map registry (`fd -> MapInfo`) a runtime config or kernel
+    /// loader needs to load this program (#204).
+    pub fn map_registry(&self) -> std::collections::HashMap<u32, MapInfo> {
+        self.maps.iter().copied().collect()
+    }
+
+    /// Deterministic sidecar JSON for the generated maps, or `None` when
+    /// the program references no maps.
+    pub fn maps_sidecar_json(&self) -> Option<String> {
+        if self.maps.is_empty() {
+            None
+        } else {
+            Some(crate::env::maps_to_sidecar_json(&self.map_registry()))
+        }
+    }
+}
+
 /// Metadata required by one idiom template: map-dependent idioms
 /// register the ARRAY map at `idiom::ARRAY_MAP_FD` or the RINGBUF map
 /// at `idiom::RINGBUF_MAP_FD`; every other idiom runs with the default
@@ -540,6 +558,85 @@ mod tests {
                 assert!(env.concrete_report.as_ref().unwrap().violations.is_empty());
             }
         }
+    }
+
+    /// #204: the map metadata returned by generation is exactly what a
+    /// runtime config (and the sidecar JSON) carries — every map idiom's
+    /// fd -> MapInfo survives the GenMeta -> RuntimeConfig conversion.
+    #[test]
+    fn gen_meta_maps_match_runtime_config() {
+        let mut saw_maps = false;
+        for idiom in crate::fuzz::idiom::ALL_IDIOMS {
+            let (_, meta) = Generator::new(3).gen_idiom_program_with_meta(*idiom);
+            let maps = meta.map_registry();
+            let cfg = crate::runtime::RuntimeConfig {
+                prog_type: meta.prog_type,
+                maps: maps.clone(),
+                ..crate::runtime::RuntimeConfig::default()
+            };
+            let expected: std::collections::HashMap<u32, MapInfo> =
+                meta.maps.iter().copied().collect();
+            assert_eq!(cfg.maps, expected, "{idiom:?}");
+            match meta.maps_sidecar_json() {
+                Some(text) => {
+                    saw_maps = true;
+                    let parsed = crate::env::parse_maps_json(&text)
+                        .unwrap_or_else(|| panic!("{idiom:?}: invalid sidecar {text}"));
+                    assert_eq!(parsed, expected, "{idiom:?}");
+                }
+                None => assert!(meta.maps.is_empty(), "{idiom:?}"),
+            }
+        }
+        assert!(saw_maps, "no idiom reported map metadata");
+    }
+
+    /// #204 regression for the helper-197 G4 shape: a generated
+    /// `map_lookup_elem` + `bpf_dynptr_from_mem` program must see the
+    /// lookup result as a map-value pointer when the runtime config
+    /// carries the generated map metadata — no helper-arg G4 false
+    /// positive.
+    #[test]
+    fn dynptr_idiom_with_map_metadata_has_no_g4_false_positive() {
+        let (insns, meta) = Generator::new(1)
+            .gen_idiom_program_with_meta(crate::fuzz::idiom::Idiom::DynptrRoundtrip);
+        let cfg = crate::runtime::RuntimeConfig {
+            prog_type: meta.prog_type,
+            maps: meta.map_registry(),
+            ..crate::runtime::RuntimeConfig::default()
+        };
+        let search = crate::runtime::input::SearchConfig {
+            max_enum_inputs: 0,
+            fuzz_iters: 0,
+            concolic: false,
+            max_smt_queries: 0,
+            ..crate::runtime::input::SearchConfig::default()
+        };
+        let result = crate::runtime::input::search_runtime(&insns, &cfg, &search);
+        assert!(
+            result.violation().is_none(),
+            "map_lookup_elem + dynptr_from_mem must not report a violation: {:?}",
+            result.violation()
+        );
+        assert!(
+            result
+                .outcome
+                .trace
+                .helper_calls
+                .iter()
+                .any(|(_, id)| *id == 1),
+            "map_lookup_elem must have executed: {:?}",
+            result.outcome.trace.helper_calls
+        );
+        assert!(
+            result
+                .outcome
+                .trace
+                .helper_calls
+                .iter()
+                .any(|(_, id)| *id == 197),
+            "dynptr_from_mem must have executed: {:?}",
+            result.outcome.trace.helper_calls
+        );
     }
 
     /// `gen_mixed_program` avoids map-dependent idioms (legacy callers

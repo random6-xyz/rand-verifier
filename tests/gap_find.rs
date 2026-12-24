@@ -4,6 +4,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use rand_verifier::fuzz::generator::Generator;
+use rand_verifier::fuzz::idiom::Idiom;
 use rand_verifier::fuzz::insn_lib::encode;
 use rand_verifier::insn::{BpfInsn, MemSize};
 
@@ -272,6 +274,107 @@ fn stored_input_replays_the_finding() {
         serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap();
     assert_eq!(clean["replay"], serde_json::Value::Bool(true));
     assert_eq!(clean["verdict"], "no-gap-found");
+}
+
+/// #204 regression: a generated map_lookup_elem + bpf_dynptr_from_mem
+/// (helper 197) program whose maps.json sidecar makes the runtime treat
+/// the lookup result as a map-value pointer — no helper-arg G4 false
+/// positive, and the helper calls actually execute.
+#[test]
+fn map_sidecar_keeps_dynptr_lookup_a_map_value_pointer() {
+    let dir = scratch("map-dynptr");
+    let (insns, meta) = Generator::new(1).gen_idiom_program_with_meta(Idiom::DynptrRoundtrip);
+    let prog = write_prog(&dir, "dynptr.bin", &insns);
+    std::fs::write(
+        dir.join("maps.json"),
+        meta.maps_sidecar_json().expect("map idiom sidecar"),
+    )
+    .unwrap();
+    let out = Command::new(gap_bin())
+        .args([
+            prog.to_str().unwrap(),
+            "--assume-accept",
+            "--kernel",
+            "none",
+            "--no-fuzz",
+            "--no-concolic",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{:?}", out.status);
+    let report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    assert_eq!(report["verdict"], "no-gap-found", "{report}");
+    assert!(report["violation"].is_null(), "{report}");
+    let helpers: Vec<i64> = report["trace"]["helper_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["id"].as_i64().unwrap())
+        .collect();
+    assert!(helpers.contains(&1), "map_lookup_elem missing: {helpers:?}");
+    assert!(
+        helpers.contains(&197),
+        "dynptr_from_mem missing: {helpers:?}"
+    );
+}
+
+/// #204: gap_find writes maps.json alongside prog.bin and reloads it
+/// when the saved program is run again without --maps.
+#[test]
+fn gap_find_artifacts_roundtrip_maps_json() {
+    let dir = scratch("map-artifacts");
+    let (insns, meta) = Generator::new(2).gen_idiom_program_with_meta(Idiom::DynptrRoundtrip);
+    let prog = write_prog(&dir, "dynptr.bin", &insns);
+    std::fs::write(
+        dir.join("maps.json"),
+        meta.maps_sidecar_json().expect("map idiom sidecar"),
+    )
+    .unwrap();
+    let out_dir = dir.join("out");
+    let out = Command::new(gap_bin())
+        .args([
+            prog.to_str().unwrap(),
+            "--assume-accept",
+            "--kernel",
+            "none",
+            "--no-fuzz",
+            "--no-concolic",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{:?}", out.status);
+    let saved_maps = std::fs::read_to_string(out_dir.join("maps.json"))
+        .expect("maps.json must be written into the artifact directory");
+    let parsed: std::collections::HashMap<u32, rand_verifier::env::MapInfo> =
+        rand_verifier::env::parse_maps_json(&saved_maps).unwrap();
+    assert_eq!(parsed, meta.map_registry());
+
+    let saved_prog = out_dir.join("prog.bin");
+    let replay = Command::new(gap_bin())
+        .args([
+            saved_prog.to_str().unwrap(),
+            "--assume-accept",
+            "--kernel",
+            "none",
+            "--no-fuzz",
+            "--no-concolic",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(replay.status.code(), Some(0), "{:?}", replay.status);
+    let report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&replay.stdout)).unwrap();
+    assert_eq!(
+        report["verdict"], "no-gap-found",
+        "maps.json next to prog.bin must be reloaded: {report}"
+    );
+    assert!(report["violation"].is_null(), "{report}");
 }
 
 #[test]

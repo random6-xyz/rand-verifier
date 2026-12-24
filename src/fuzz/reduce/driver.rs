@@ -24,7 +24,9 @@ use std::path::Path;
 use crate::fuzz::reduce::ddmin::{OracleCache, ddmin};
 use crate::fuzz::reduce::operand::operand_candidates;
 use crate::fuzz::reduce::passes::{dead_code, failure_anchor, simplify_dead_side, slice_to_anchor};
-use crate::fuzz::reduce::replay::{Baseline, ReduceError, Sides, evaluate_bytes, load_and_replay};
+use crate::fuzz::reduce::replay::{
+    Baseline, ReduceError, Sides, evaluate_bytes_with_maps, finding_maps, load_and_replay,
+};
 use crate::insn::parse_insn;
 
 /// The reducer configuration.
@@ -75,10 +77,11 @@ pub fn reduce_finding(
         .map(|d| crate::fuzz::qemu::QemuBatch::new(d, config.strict));
     let baseline = load_and_replay(dir, config.kernel, config.strict, qemu.as_mut())?;
     let original = read_prog(dir)?;
+    let maps = finding_maps(dir);
 
     // the oracle: the candidate must re-classify to the finding
     let mut oracle = |bytes: &[u8]| -> bool {
-        match evaluate_bytes(bytes, config.kernel, config.strict, qemu.as_mut()) {
+        match evaluate_bytes_with_maps(bytes, &maps, config.kernel, config.strict, qemu.as_mut()) {
             Ok(sides) => baseline
                 .invariant
                 .preserves(&baseline.spec.name, &sides, config.strict),
@@ -139,7 +142,8 @@ pub fn reduce_finding(
 
     // mandatory final re-check: the reduced program must still exhibit
     // the finding — anything else is a reducer bug
-    let final_sides = evaluate_bytes(&current, config.kernel, config.strict, qemu.as_mut())?;
+    let final_sides =
+        evaluate_bytes_with_maps(&current, &maps, config.kernel, config.strict, qemu.as_mut())?;
     if !baseline
         .invariant
         .preserves(&baseline.spec.name, &final_sides, config.strict)
@@ -240,10 +244,14 @@ fn write_artifacts(
     fs::write(target.join("prog.bin"), reduced)
         .map_err(|e| ReduceError::Pipeline(e.to_string()))?;
     // the map sidecar from the finding travels with the reduced program
-    // (#134): without it the reduced replay cannot recreate the maps
-    let maps = dir.join("prog.maps");
-    if maps.is_file() {
-        fs::copy(&maps, target.join("prog.maps"))
+    // (#134/#204): without it the reduced replay cannot recreate the maps
+    if let Some((_, text)) = crate::env::load_maps_sidecar_text(&dir.join("prog.bin")) {
+        fs::write(target.join("maps.json"), text)
+            .map_err(|e| ReduceError::Pipeline(e.to_string()))?;
+    }
+    let legacy_maps = dir.join("prog.maps");
+    if legacy_maps.is_file() {
+        fs::copy(&legacy_maps, target.join("prog.maps"))
             .map_err(|e| ReduceError::Pipeline(e.to_string()))?;
     }
 

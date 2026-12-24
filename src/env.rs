@@ -1,7 +1,8 @@
 // ── BPF program loading and the verification environment ────────────────────
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
@@ -16,29 +17,89 @@ use crate::error::{Verdict, VerificationFailure};
 use crate::insn::{BpfInsn, decode_program};
 use crate::mini::{VerifierLimits, verify_mini_with_states};
 
-/// Parse a `<name>.maps` JSON sidecar into a map registry (fd → info).
-pub fn parse_maps_sidecar(name: &str) -> HashMap<u32, MapInfo> {
-    let sidecar = format!("{}.maps", name);
-    let Ok(text) = fs::read_to_string(&sidecar) else {
-        return HashMap::new();
-    };
-    let Ok(entries) = serde_json::from_str::<HashMap<String, MapInfo>>(&text) else {
-        eprintln!("warning: ignoring unparseable maps sidecar {}", sidecar);
-        return HashMap::new();
-    };
+/// Candidate map sidecar paths for a program path, in precedence order:
+/// `<path>.maps`, `<path-without-.bin>.maps` (the manifest-id sidecar
+/// convention), then `maps.json` in the program's directory (the finding
+/// artifact convention, #204).
+pub fn maps_sidecar_paths(path: &Path) -> Vec<PathBuf> {
+    let mut out = vec![PathBuf::from(format!("{}.maps", path.display()))];
+    let text = path.to_string_lossy();
+    if let Some(base) = text.strip_suffix(".bin") {
+        let alt = PathBuf::from(format!("{base}.maps"));
+        if !out.contains(&alt) {
+            out.push(alt);
+        }
+    }
+    if let Some(parent) = path.parent() {
+        let sibling = parent.join("maps.json");
+        if !out.contains(&sibling) {
+            out.push(sibling);
+        }
+    }
+    out
+}
+
+/// Parse maps sidecar JSON text into a map registry (fd → info).
+pub fn parse_maps_json(text: &str) -> Option<HashMap<u32, MapInfo>> {
+    let entries = serde_json::from_str::<HashMap<String, MapInfo>>(text).ok()?;
     let mut maps = HashMap::new();
     for (fd, info) in entries {
         if let Ok(fd) = fd.parse::<u32>() {
             maps.insert(fd, info);
         }
     }
-    maps
+    Some(maps)
+}
+
+/// Serialize a map registry into deterministic compact sidecar JSON with
+/// sorted fd keys (`{"1":{"map_type":"array",...}}`).
+pub fn maps_to_sidecar_json(maps: &HashMap<u32, MapInfo>) -> String {
+    let sorted: BTreeMap<String, MapInfo> = maps
+        .iter()
+        .map(|(fd, info)| (fd.to_string(), *info))
+        .collect();
+    serde_json::to_string(&sorted).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// Load the first existing map sidecar for a program path, returning the
+/// parsed registry and the raw JSON text. `None` when no sidecar exists;
+/// an unparseable sidecar warns and returns `None` (matching the legacy
+/// behaviour of `parse_maps_sidecar`).
+pub fn load_maps_sidecar_text(path: &Path) -> Option<(HashMap<u32, MapInfo>, String)> {
+    for sidecar in maps_sidecar_paths(path) {
+        if !sidecar.is_file() {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&sidecar) else {
+            continue;
+        };
+        match parse_maps_json(&text) {
+            Some(maps) => return Some((maps, text)),
+            None => {
+                eprintln!(
+                    "warning: ignoring unparseable maps sidecar {}",
+                    sidecar.display()
+                );
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// Parse a map sidecar for `name` into a map registry (fd → info): the
+/// explicit `<name>.maps`, the `<name-without-.bin>.maps` sibling, or a
+/// `maps.json` next to the program (finding artifact directory, #204).
+pub fn parse_maps_sidecar(name: &str) -> HashMap<u32, MapInfo> {
+    load_maps_sidecar_text(Path::new(name))
+        .map(|(maps, _)| maps)
+        .unwrap_or_default()
 }
 
 /// Map metadata carried by `PtrToMap` and needed for key/value argument
 /// validation and map-value access bounds (#89). Mirrors the kernel's
 /// `struct bpf_map` attributes relevant to verification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
 pub struct MapInfo {
     /// Kernel map type (only ARRAY is implemented so far).
     pub map_type: MapType,
@@ -51,7 +112,7 @@ pub struct MapInfo {
 }
 
 /// The subset of kernel `enum bpf_map_type` supported by the model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MapType {
     #[default]
