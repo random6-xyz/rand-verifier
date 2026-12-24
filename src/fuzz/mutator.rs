@@ -54,18 +54,14 @@ pub const KERNEL_LOG_IMMEDIATES: &[i32] = &[
 /// Whether `imm` is decodable for the immediate field of `insn`
 /// (DIV/MOD immediate zero is a decode rejection, not a fuzz input).
 fn imm_decodable(insn: &BpfInsn, imm: i32) -> bool {
-    if imm == 0
+    !(imm == 0
         && matches!(
             insn,
             BpfInsn::DivImm { .. }
                 | BpfInsn::ModImm { .. }
                 | BpfInsn::Div32Imm { .. }
                 | BpfInsn::Mod32Imm { .. }
-        )
-    {
-        return false;
-    }
-    true
+        ))
 }
 
 /// A complete structural validation of a BpfInsn program: encode and
