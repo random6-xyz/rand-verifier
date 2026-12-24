@@ -3472,6 +3472,28 @@ pub(crate) fn branch_target(pc: u32, offset: i16) -> u32 {
     (pc as i32 + 1 + offset as i32) as u32
 }
 
+/// PC-relative target of a `BPF_PSEUDO_CALL`: the kernel stores the call
+/// offset in `imm` as an `i32`, so it does not fit in `branch_target`'s
+/// `i16`. Widened to `i64` to avoid overflow/truncation (the CFG has
+/// already validated that the target is a subprogram entry).
+pub(crate) fn call_branch_target(pc: u32, offset: i32) -> u32 {
+    (pc as i64 + 1 + offset as i64) as u32
+}
+
+#[cfg(test)]
+mod call_target_tests {
+    use super::call_branch_target;
+
+    #[test]
+    fn call_target_beyond_i16() {
+        // a BPF_PSEUDO_CALL offset is an i32 in imm; truncating to i16
+        // would land at 0 here instead of 40001.
+        assert_eq!(call_branch_target(0, 40000), 40001);
+        assert_eq!(call_branch_target(40001, -40001), 1);
+        assert_eq!(call_branch_target(1, i32::MAX), 0x8000_0001u32);
+    }
+}
+
 /// Static verdict of a comparison over two scalar ranges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BranchVerdict {
@@ -3617,7 +3639,7 @@ pub(crate) fn successors(
             callee
                 .call_subprog(pc + 1)
                 .map_err(|msg| VerificationFailure::new(pc, msg.to_string()))?;
-            Ok(vec![(branch_target(pc, *offset as i16), callee)])
+            Ok(vec![(call_branch_target(pc, *offset), callee)])
         }
         BpfInsn::Jeq { dst, src, offset } => {
             cond_branch(pc, *dst, *src, *offset, CondOp::Eq, state)

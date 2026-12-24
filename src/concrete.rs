@@ -12,7 +12,9 @@
 use std::collections::HashMap;
 
 use crate::env::MapInfo;
-use crate::exec::{AluOp, AluWidth, CondOp, alu_const32, alu_const64, branch_target};
+use crate::exec::{
+    AluOp, AluWidth, CondOp, alu_const32, alu_const64, branch_target, call_branch_target,
+};
 use crate::helper::{ArgType, HelperPrototype, helper_prototype};
 use crate::insn::{BpfInsn, disassemble};
 use crate::liveness::{Liveness, analyze};
@@ -1765,7 +1767,7 @@ fn concrete_successors(
         BpfInsn::CallSub { offset } => {
             let mut callee = *state;
             callee.call_subprog(pc + 1)?;
-            Ok(vec![((pc as i32 + 1 + *offset) as u32, callee)])
+            Ok(vec![(call_branch_target(pc, *offset), callee)])
         }
         BpfInsn::CallKfunc { .. } => Err(ConcreteFailure::UnsupportedKfunc { pc }),
         BpfInsn::Jmp { offset } => Ok(vec![(branch_target(pc, *offset), *state)]),

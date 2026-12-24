@@ -149,6 +149,38 @@ fn unknown_kfunc_is_an_unsupported_runtime_surface() {
     assert!(reason.contains("no runtime contract"), "{reason}");
 }
 
+/// A pseudo-call with an `i32::MAX` relative offset (bpf-next selftest
+/// calls-50) must be rejected as an out-of-program target, not overflow
+/// `pc + 1 + imm` in the call-target arithmetic.
+#[test]
+fn call_target_overflow_is_rejected_not_panicking() {
+    let mut prog = Vec::new();
+    prog.extend_from_slice(&[0x85, 0x10, 0, 0, 1, 0, 0, 0]); // call sub pc2
+    prog.extend_from_slice(&[0x95, 0, 0, 0, 0, 0, 0, 0]); // exit
+    prog.extend_from_slice(&[0x85, 0x10, 0, 0, 0xff, 0xff, 0xff, 0x7f]); // imm i32::MAX
+    prog.extend_from_slice(&[0x95, 0, 0, 0, 0, 0, 0, 0]); // exit
+
+    let mut env = BpfVerifierEnv::new();
+    env.setup_prog_bytes(&prog).expect("calls-50 must decode");
+    let verdict = env.verify().expect("verify must not panic or error");
+    let note = format!("{verdict:?}");
+    assert!(
+        note.contains("out of the program"),
+        "unexpected verdict {note}"
+    );
+
+    let spec =
+        rand_verifier::spec::verify_spec_with(env.program_insns(), env.maps(), env.prog_type());
+    assert!(
+        matches!(
+            spec,
+            rand_verifier::spec::SpecVerdict::Inconclusive
+                | rand_verifier::spec::SpecVerdict::Reject(_)
+        ),
+        "spec must not accept the program: {spec:?}"
+    );
+}
+
 /// The runtime config is built from the environment's map registry: a
 /// program using a map that is missing from the runtime config reports an
 /// unmodeled map surface (never a fabricated verdict).

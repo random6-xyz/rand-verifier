@@ -3,6 +3,15 @@
 use crate::error::VerificationFailure;
 use crate::insn::BpfInsn;
 
+/// Relative target of a `BPF_PSEUDO_CALL`: the kernel encodes the
+/// offset in `imm` as an `i32` and the target is `pc + 1 + imm`. The
+/// sum is computed in `i64` so a huge immediate (e.g. `i32::MAX`, the
+/// `calls-50` selftest) cannot overflow `i32`; callers range-check the
+/// result against the program length.
+pub(crate) fn call_target(pc: u32, offset: i32) -> i64 {
+    pc as i64 + 1 + offset as i64
+}
+
 /// Collect subprogram entry points (#100): the main program at index 0
 /// plus every BPF_PSEUDO_CALL target, sorted (the kernel's
 /// `subprog_info` / find_subprog). A call target beyond the program or
@@ -11,13 +20,14 @@ pub fn add_subprog(insns: &[BpfInsn]) -> Result<Vec<u32>, VerificationFailure> {
     let mut starts = vec![0u32];
     for (pc, insn) in insns.iter().enumerate() {
         if let BpfInsn::CallSub { offset } = insn {
-            let target = (pc as i32 + 1 + *offset) as u32;
-            if target as usize >= insns.len() {
+            let target = call_target(pc as u32, *offset);
+            if target < 0 || target as usize >= insns.len() {
                 return Err(VerificationFailure::new(
                     pc as u32,
                     format!("call target {} is out of the program", target),
                 ));
             }
+            let target = target as u32;
             if !starts.contains(&target) {
                 starts.push(target);
             }
@@ -96,8 +106,8 @@ fn check_stack_call_chains(
         let (start, end) = find_subprog_range(subprogs[idx], subprogs, insn_cnt);
         for pc in start..end {
             if let BpfInsn::CallSub { offset } = &insns[pc as usize] {
-                let target = pc as i32 + 1 + *offset;
-                let Some(callee) = subprogs.iter().position(|&s| s as i32 == target) else {
+                let target = call_target(pc, *offset);
+                let Some(callee) = subprogs.iter().position(|&s| s as i64 == target) else {
                     continue;
                 };
                 if chain.contains(&callee) {
@@ -252,11 +262,10 @@ pub(crate) fn visit_insn(
             } else {
                 let mut returns = Vec::new();
                 for (pc, insn) in insns.iter().enumerate() {
-                    if let BpfInsn::CallSub { offset } = insn {
-                        let target = (pc as i32 + 1 + *offset) as u32;
-                        if target == start {
-                            returns.push(pc as u32 + 1);
-                        }
+                    if let BpfInsn::CallSub { offset } = insn
+                        && call_target(pc as u32, *offset) == start as i64
+                    {
+                        returns.push(pc as u32 + 1);
                     }
                 }
                 returns
@@ -323,8 +332,9 @@ pub(crate) fn visit_insn(
         // BPF-to-BPF calls: the target must be a subprogram entry
         // (#100); the call itself falls into the callee
         BpfInsn::CallSub { offset } => {
-            let target = (idx as i32 + 1 + *offset) as u32;
-            if !subprogs.contains(&target) {
+            let target = call_target(idx, *offset);
+            if target < 0 || target as usize >= insns.len() || !subprogs.contains(&(target as u32))
+            {
                 return Err(VerificationFailure::new(
                     idx,
                     format!(
@@ -333,7 +343,7 @@ pub(crate) fn visit_insn(
                     ),
                 ));
             }
-            vec![target]
+            vec![target as u32]
         }
         // everything else — straight-line fall-through
         _ => vec![idx + 1],
@@ -599,6 +609,50 @@ mod tests {
         ];
         let subprogs = add_subprog(&insns).unwrap();
         assert_eq!(subprogs, vec![0]);
+    }
+
+    #[test]
+    fn add_subprog_rejects_i32_max_call_offset_without_overflow() {
+        // bpf-next selftest calls-50: a valid subprogram call followed by a
+        // call whose imm is i32::MAX. pc + 1 + imm overflows i32 in debug;
+        // the kernel rejects this ("invalid destination"), so must we.
+        let insns = vec![
+            BpfInsn::CallSub { offset: 1 },
+            BpfInsn::Exit,
+            BpfInsn::CallSub { offset: i32::MAX },
+            BpfInsn::Exit,
+        ];
+        let err = add_subprog(&insns).unwrap_err();
+        assert!(
+            err.message.contains("out of the program"),
+            "unexpected message {:?}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn add_subprog_rejects_i32_min_call_offset_without_overflow() {
+        let insns = vec![BpfInsn::CallSub { offset: i32::MIN }, BpfInsn::Exit];
+        let err = add_subprog(&insns).unwrap_err();
+        assert!(
+            err.message.contains("out of the program"),
+            "unexpected message {:?}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn add_subprog_resolves_call_offsets_beyond_i16() {
+        // A subprogram 39999 instructions away is valid for the kernel (the
+        // call offset is an i32 in imm); the target must not be truncated
+        // through an i16.
+        let n = 40000usize;
+        let mut insns = vec![BpfInsn::Exit; n];
+        insns[0] = BpfInsn::CallSub {
+            offset: (n as i32) - 2,
+        };
+        let subprogs = add_subprog(&insns).unwrap();
+        assert_eq!(subprogs, vec![0, (n - 1) as u32]);
     }
 
     // ── find_subprog_range ───────────────────────────────────────────────────
