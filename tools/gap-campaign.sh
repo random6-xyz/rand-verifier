@@ -13,6 +13,9 @@
 # kernel ground truth). gen mode delegates to the gap_campaign binary.
 set -euo pipefail
 
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+GAP_REPORT="$ROOT/tools/gap-report.sh"
+
 BIN_DIR="${GAP_BIN_DIR:-}"
 if [ -z "$BIN_DIR" ]; then
     if [ -x target/release/gap_find ]; then
@@ -64,7 +67,7 @@ if [ "$MODE" = "gen" ]; then
     "$GAP_CAMPAIGN" --seed "$SEED" --iters "$ITERS" \
         --max-enum "$MAX_ENUM" --fuzz-iters "$FUZZ_ITERS" \
         --out-dir "$OUT" "${EXTRA[@]}"
-    tools/gap-report.sh "$OUT"
+    "$GAP_REPORT" "$OUT"
     exit 0
 fi
 
@@ -111,4 +114,4 @@ else
     done < <(find "$INPUT" -maxdepth 1 -type f ! -name '*.maps' ! -name '*.json' | sort)
 fi
 
-python3 tools/gap-report.sh "$OUT"
+"$GAP_REPORT" "$OUT"
