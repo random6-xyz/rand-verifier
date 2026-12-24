@@ -35,7 +35,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rand_verifier::diff::SideVerdict;
-use rand_verifier::env::{BpfVerifierEnv, MapInfo};
+use rand_verifier::env::{BpfVerifierEnv, MapInfo, MapType};
 use rand_verifier::error::Verdict;
 use rand_verifier::fuzz::oracle::{
     Finding, SurfaceGapKind, classify_env_with_gap, surface_gap_kind,
@@ -57,6 +57,10 @@ struct Row {
     result_unpriv: Option<String>,
     #[serde(default)]
     prog_type: Option<String>,
+    /// Selftest fixup names (e.g. `fixup_map_array_48b`) — used to give
+    /// the models the real map type/sizes instead of `array_default()`.
+    #[serde(default)]
+    fixups: Vec<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -150,7 +154,7 @@ fn main() {
 
         let mut env = BpfVerifierEnv::new();
         env.set_prog_type(prog_type);
-        register_default_maps(&mut env, &bytes);
+        register_default_maps(&mut env, &bytes, &row.fixups);
         if let Err(err) = env.setup_prog_bytes(&bytes) {
             let message = format!("{err:#}");
             let kind = surface_gap_kind(&message).unwrap_or(SurfaceGapKind::Other);
@@ -525,11 +529,66 @@ fn write_baseline(args: &Args, findings: &BTreeSet<String>, counts: &BTreeMap<&s
 }
 
 /// The kernel selftest harness assigns map fds at load time; mirror it by
-/// registering the default ARRAY map for every referenced fd (the guest
-/// agent does the same, so the kernel column and the models agree).
-fn register_default_maps(env: &mut BpfVerifierEnv, bytes: &[u8]) {
+/// registering a map description for every referenced fd.
+fn register_default_maps(env: &mut BpfVerifierEnv, bytes: &[u8], fixups: &[String]) {
+    let info = map_info_for_fixups(fixups);
     for fd in referenced_map_fds(bytes) {
-        env.register_map(fd, MapInfo::array_default());
+        env.register_map(fd, info);
+    }
+}
+
+/// Map metadata for a selftest program, derived from its fixup names
+/// (`tools/testing/selftests/bpf/test_verifier.c` creates each map with
+/// fixed sizes). The manifest records the fixup *set* per program, not
+/// the fd→fixup assignment; every pinned corpus program has at most one
+/// map fixup, so a single description covers all referenced fds. A
+/// program with several map fixups falls back to `array_default()`
+/// rather than guessing which fd is which.
+fn map_info_for_fixups(fixups: &[String]) -> MapInfo {
+    let maps: Vec<&str> = fixups
+        .iter()
+        .map(String::as_str)
+        .filter(|name| name.starts_with("fixup_map_"))
+        .collect();
+    if maps.len() != 1 {
+        return MapInfo::array_default();
+    }
+    map_info_for_fixup(maps[0])
+}
+
+/// The map created for each `fixup_map_*` name in test_verifier.c. The
+/// model only distinguishes ARRAY and RINGBUF map types, so the HASH /
+/// PERF_EVENT_ARRAY / REUSEPORT_SOCKARRAY maps keep the ARRAY type but
+/// carry their real key/value sizes (which the bounds checks use).
+fn map_info_for_fixup(name: &str) -> MapInfo {
+    let array = |key_size: u32, value_size: u32| MapInfo {
+        map_type: MapType::Array,
+        key_size,
+        value_size,
+        max_entries: 1,
+    };
+    match name {
+        // create_map(BPF_MAP_TYPE_HASH, sizeof(long long), ...)
+        "fixup_map_hash_8b" => array(8, 8),
+        "fixup_map_hash_16b" => array(8, 16),
+        "fixup_map_hash_48b" => array(8, 48),
+        // create_map(BPF_MAP_TYPE_ARRAY, sizeof(int), ...)
+        "fixup_map_array_48b" | "fixup_map_array_ro" | "fixup_map_array_wo" => array(4, 48),
+        "fixup_map_array_small" => array(4, 1),
+        "fixup_map_spin_lock" => array(4, 8),
+        "fixup_map_timer" => array(4, 16),
+        "fixup_map_kptr" => array(4, 24),
+        // __create_map(BPF_MAP_TYPE_PERF_EVENT_ARRAY, sizeof(int), sizeof(int), ...)
+        "fixup_map_event_output" => array(4, 4),
+        "fixup_map_reuseport_array" => array(4, 8),
+        // create_map(BPF_MAP_TYPE_RINGBUF, 0, 0, getpagesize())
+        "fixup_map_ringbuf" => MapInfo {
+            map_type: MapType::Ringbuf,
+            key_size: 0,
+            value_size: 0,
+            max_entries: 4096,
+        },
+        _ => MapInfo::array_default(),
     }
 }
 
@@ -625,6 +684,67 @@ mod tests {
 
     fn set(items: &[&str]) -> BTreeSet<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn fixup_map_names_carry_real_map_metadata() {
+        let array48 = map_info_for_fixups(&["fixup_map_array_48b".to_string()]);
+        assert_eq!(array48.map_type, MapType::Array);
+        assert_eq!((array48.key_size, array48.value_size), (4, 48));
+        let hash48 = map_info_for_fixups(&["fixup_map_hash_48b".to_string()]);
+        assert_eq!((hash48.key_size, hash48.value_size), (8, 48));
+        let kptr = map_info_for_fixups(&["fixup_map_kptr".to_string()]);
+        assert_eq!(kptr.value_size, 24);
+        let ringbuf = map_info_for_fixups(&["fixup_map_ringbuf".to_string()]);
+        assert_eq!(ringbuf.map_type, MapType::Ringbuf);
+
+        // no map fixup, several map fixups, or an unknown name fall back
+        assert_eq!(map_info_for_fixups(&[]), MapInfo::array_default());
+        assert_eq!(
+            map_info_for_fixups(&[
+                "fixup_map_array_48b".to_string(),
+                "fixup_map_kptr".to_string(),
+            ]),
+            MapInfo::array_default()
+        );
+        assert_eq!(
+            map_info_for_fixups(&["fixup_map_unknown".to_string()]),
+            MapInfo::array_default()
+        );
+
+        // non-map fixups do not prevent using the map fixup
+        let timer = map_info_for_fixups(&["fixup_map_timer".to_string(), "kfunc_call".to_string()]);
+        assert_eq!(timer.value_size, 16);
+    }
+
+    #[test]
+    fn manifest_rows_parse_fixups() {
+        let row: Row = serde_json::from_str(
+            r#"{"id":"x","name":"n","file":"f.c","expected":"ACCEPT","fixups":["fixup_map_array_48b"]}"#,
+        )
+        .unwrap();
+        assert_eq!(row.fixups, vec!["fixup_map_array_48b"]);
+        let legacy: Row =
+            serde_json::from_str(r#"{"id":"x","name":"n","file":"f.c","expected":"ACCEPT"}"#)
+                .unwrap();
+        assert!(legacy.fixups.is_empty());
+    }
+
+    #[test]
+    fn registered_maps_use_the_fixup_metadata() {
+        // ldimm64 map_fd 0 + exit: one referenced map fd
+        let mut bytes = vec![0x18, 0x11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        bytes.extend_from_slice(&[0x95, 0, 0, 0, 0, 0, 0, 0]);
+        let mut env = BpfVerifierEnv::new();
+        register_default_maps(&mut env, &bytes, &["fixup_map_array_48b".to_string()]);
+        let maps = env.maps();
+        assert_eq!(maps.len(), 1);
+        assert_eq!(maps[&0].value_size, 48);
+        assert_eq!(maps[&0].key_size, 4);
+
+        let mut env = BpfVerifierEnv::new();
+        register_default_maps(&mut env, &bytes, &[]);
+        assert_eq!(env.maps()[&0], MapInfo::array_default());
     }
 
     #[test]
