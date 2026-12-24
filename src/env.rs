@@ -1067,5 +1067,167 @@ mod tests {
         );
     }
 
+    #[test]
+    fn calls_shared_subprog_map_lookups_get_distinct_ids() {
+        // calls__073 (calls: two calls that return map_value, #200):
+        // main calls subprog1, which calls the shared subprog2 twice;
+        // subprog2 does a map_lookup_elem and stores the nullable result
+        // into the caller's stack slot passed as arg1. Main then
+        // NULL-checks the two spilled results independently: the first
+        // lookup non-null, the second NULL. Both lookup executions are at
+        // the same pc, so a pc-derived id made the first NULL check refine
+        // the second result's spill to non-null PTR_TO_MAP_VALUE — an
+        // abstract under-approximation the concrete run caught at the
+        // store (#199). With the per-execution id counter each lookup gets
+        // its own id and the coverage check is clean.
+        const ST_MEM_DW: u8 = 0x7a; // BPF_ST | BPF_MEM | BPF_DW
+        const STX_MEM_DW: u8 = 0x7b; // BPF_STX | BPF_MEM | BPF_DW
+        const PSEUDO_CALL: u8 = 1;
+        let insns = [
+            insn_bytes(opcode::MOV_REG, 1, 10, 0, 0),       // 0: r1 = fp
+            insn_bytes(opcode::ADD_IMM, 1, 0, 0, -8),       // 1: r1 = fp-8
+            insn_bytes(opcode::MOV_REG, 2, 10, 0, 0),       // 2: r2 = fp
+            insn_bytes(opcode::ADD_IMM, 2, 0, 0, -16),      // 3: r2 = fp-16
+            insn_bytes(opcode::CALL, 0, PSEUDO_CALL, 0, 8), // 4: call subprog1 (pc 13)
+            insn_bytes(opcode::LD_STACK, 0, 10, -8, 0),     // 5: r0 = [fp-8]
+            insn_bytes(opcode::JEQ_IMM, 0, 0, 1, 0),        // 6: if r0 == 0 goto 8
+            insn_bytes(ST_MEM_DW, 0, 0, 0, 0),              // 7: *(u64 *)(r0) = 0
+            insn_bytes(opcode::LD_STACK, 0, 10, -16, 0),    // 8: r0 = [fp-16]
+            insn_bytes(opcode::JEQ_IMM, 0, 0, 1, 0),        // 9: if r0 == 0 goto 11
+            insn_bytes(ST_MEM_DW, 0, 0, 0, 0),              // 10: *(u64 *)(r0) = 0
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 0),        // 11: r0 = 0
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),           // 12: exit
+            insn_bytes(opcode::MOV_REG, 6, 1, 0, 0),        // 13: subprog1: r6 = r1
+            insn_bytes(opcode::MOV_REG, 7, 2, 0, 0),        // 14: r7 = r2
+            insn_bytes(opcode::CALL, 0, PSEUDO_CALL, 0, 3), // 15: call subprog2 (pc 19)
+            insn_bytes(opcode::MOV_REG, 1, 7, 0, 0),        // 16: r1 = r7
+            insn_bytes(opcode::CALL, 0, PSEUDO_CALL, 0, 1), // 17: call subprog2 (pc 19)
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),           // 18: return
+            insn_bytes(opcode::MOV_REG, 6, 1, 0, 0),        // 19: subprog2: r6 = r1 (caller slot)
+            insn_bytes(ST_MEM_DW, 10, 0, -8, 0),            // 20: [fp-8] = 0 (key)
+            insn_bytes(opcode::MOV_REG, 2, 10, 0, 0),       // 21: r2 = fp
+            insn_bytes(opcode::ADD_IMM, 2, 0, 0, -8),       // 22: r2 = fp-8
+            insn_bytes(opcode::LD_IMM64, 1, opcode::PSEUDO_MAP_FD, 0, 1), // 23: r1 = map fd 1
+            insn_bytes(0, 0, 0, 0, 0),                      // 24: ldimm64 second slot
+            insn_bytes(opcode::CALL, 0, 0, 0, 1),           // 25: map_lookup_elem
+            insn_bytes(STX_MEM_DW, 6, 0, 0, 0),             // 26: *r6 = r0
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 0),        // 27: r0 = 0
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),           // 28: return
+        ];
+        let mut env = BpfVerifierEnv::new();
+        // fixup_map_hash_8b: HASH map with 8-byte key and 8-byte value
+        env.register_map(
+            1,
+            MapInfo {
+                map_type: MapType::Array,
+                key_size: 8,
+                value_size: 8,
+                max_entries: 1,
+            },
+        );
+        env.set_prog_type(crate::prog_type::ProgType::Xdp);
+        env.setup_prog_bytes(&prog_bytes(&insns)).unwrap();
+        let verdict = env.verify().unwrap();
+        assert!(matches!(verdict, Verdict::Safe), "{verdict:?}");
+        let report = env.concrete_report.as_ref().expect("concrete report");
+        assert!(report.violations.is_empty(), "{:?}", report.violations);
+        assert!(!report.inconclusive);
+        assert!(report.unexpected_failure.is_none());
+
+        // the two lookup executions at pc 25 have distinct ids, and the
+        // first NULL check (pc 6) leaves the second lookup's spill slot
+        // ([fp-16] = slot 1) nullable
+        let limits = VerifierLimits {
+            prog_type: crate::prog_type::ProgType::Xdp,
+            ..VerifierLimits::default()
+        };
+        let (_, states) = verify_mini_with_states(env.program_insns(), &[], &limits).unwrap();
+        let at_store = states.get(&7).expect("abstract state at the store pc");
+        let state = at_store
+            .iter()
+            .find(|s| matches!(s.regs[0], crate::state::RegState::PtrToMapValue { .. }))
+            .expect("a state with the non-null first lookup reaches the store");
+        let crate::state::RegState::PtrToMapValue { id: first_id, .. } = state.regs[0] else {
+            unreachable!()
+        };
+        let Some(crate::state::RegState::PtrToMapValueOrNull { id: second_id, .. }) =
+            state.stack.spilled[1]
+        else {
+            panic!(
+                "[fp-16] must stay nullable, got {:?}",
+                state.stack.spilled[1]
+            );
+        };
+        assert_ne!(first_id, second_id);
+    }
+
+    #[test]
+    fn map_lookup_in_loop_gets_fresh_ids_and_converges() {
+        // a bounded loop that executes map_lookup_elem each iteration and
+        // spills the nullable result into [fp-16] (live at the loop head).
+        // Each iteration allocates a new lookup id (#200); the state
+        // equality must still prune the loop through the idmap (check_ids)
+        // instead of rejecting it for non-convergence.
+        const ST_MEM_DW: u8 = 0x7a; // BPF_ST | BPF_MEM | BPF_DW
+        const STX_MEM_DW: u8 = 0x7b; // BPF_STX | BPF_MEM | BPF_DW
+        let insns = [
+            insn_bytes(opcode::LD_IMM64, 6, opcode::PSEUDO_MAP_FD, 0, 1), // 0: r6 = map fd 1
+            insn_bytes(0, 0, 0, 0, 0),                                    // 1: ldimm64 second slot
+            insn_bytes(opcode::MOV_IMM, 7, 0, 0, 0),                      // 2: r7 = 0 (i)
+            insn_bytes(opcode::MOV_IMM, 8, 0, 0, 10),                     // 3: r8 = 10 (limit)
+            insn_bytes(ST_MEM_DW, 10, 0, -8, 0),                          // 4: [fp-8] = 0 (key)
+            insn_bytes(opcode::MOV_REG, 1, 6, 0, 0),                      // 5: loop head: r1 = r6
+            insn_bytes(opcode::MOV_REG, 2, 10, 0, 0),                     // 6: r2 = fp
+            insn_bytes(opcode::ADD_IMM, 2, 0, 0, -8),                     // 7: r2 = fp-8
+            insn_bytes(opcode::CALL, 0, 0, 0, 1),                         // 8: map_lookup_elem
+            insn_bytes(STX_MEM_DW, 10, 0, -16, 0),                        // 9: [fp-16] = r0
+            insn_bytes(opcode::ADD_IMM, 7, 0, 0, 1),                      // 10: r7 += 1
+            insn_bytes(opcode::JLT, 7, 8, -7, 0),                         // 11: if r7 < r8 goto 5
+            insn_bytes(opcode::LD_STACK, 0, 10, -16, 0),                  // 12: r0 = [fp-16]
+            insn_bytes(opcode::JEQ_IMM, 0, 0, 1, 0),                      // 13: if r0 == 0 goto 15
+            insn_bytes(ST_MEM_DW, 0, 0, 0, 0),                            // 14: *(u64 *)(r0) = 0
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 0),                      // 15: r0 = 0
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),                         // 16: exit
+        ];
+        let mut env = BpfVerifierEnv::new();
+        env.register_map(
+            1,
+            MapInfo {
+                map_type: MapType::Array,
+                key_size: 8,
+                value_size: 8,
+                max_entries: 1,
+            },
+        );
+        env.set_prog_type(crate::prog_type::ProgType::Xdp);
+        env.setup_prog_bytes(&prog_bytes(&insns)).unwrap();
+        let limits = VerifierLimits {
+            prog_type: crate::prog_type::ProgType::Xdp,
+            ..VerifierLimits::default()
+        };
+        let (checkpoints, states) =
+            verify_mini_with_states(env.program_insns(), &[5], &limits).unwrap();
+        assert!(
+            checkpoints < 20,
+            "the loop must prune through the idmap, stored {checkpoints} checkpoints"
+        );
+        // the abstract side accepts and covers the concrete run
+        let verdict = env.verify().unwrap();
+        assert!(matches!(verdict, Verdict::Safe), "{verdict:?}");
+        let report = env.concrete_report.as_ref().expect("concrete report");
+        assert!(report.violations.is_empty(), "{:?}", report.violations);
+        assert!(!report.inconclusive);
+        assert!(report.unexpected_failure.is_none());
+        // the spilled lookup result is tracked as a nullable map value
+        // (pc 10 is the arrival after the spill at pc 9)
+        assert!(
+            states.get(&10).into_iter().flatten().any(|s| matches!(
+                s.stack.spilled[1],
+                Some(crate::state::RegState::PtrToMapValueOrNull { .. })
+            )),
+            "the loop body spills a nullable lookup result"
+        );
+    }
+
     // ── Worklist (v0.3) ──────────────────────────────────────────────────────
 }

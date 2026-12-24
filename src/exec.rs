@@ -232,7 +232,12 @@ pub(crate) fn step(
                 && b.id == 0
                 && !b.is_constant()
             {
-                let linked = RegState::Scalar(ScalarBounds { id: pc + 1, ..b });
+                // the link id comes from the per-verification counter
+                // (kernel assign_scalar_id_before_mov: `id = ++env->id_gen`),
+                // not from the pc, so a loop or repeated subprog call
+                // never reuses a link group id (#200)
+                let id = next.alloc_id();
+                let linked = RegState::Scalar(ScalarBounds { id, ..b });
                 next.regs[*src as usize] = linked;
                 next.regs[*dst as usize] = linked;
             } else {
@@ -542,11 +547,14 @@ pub(crate) fn step(
             if *imm == 1
                 && let RegState::PtrToMap { value_size, .. } = state.regs[1]
             {
-                next.regs[0] = RegState::PtrToMapValueOrNull {
-                    value_size,
-                    // the lookup identity: pc-derived (0 is "no id")
-                    id: pc + 1,
-                };
+                // the lookup identity comes from the per-verification
+                // counter (kernel `regs[BPF_REG_0].id = bpf_new_id(env)`),
+                // not from the pc: a shared subprogram called twice or a
+                // loop iteration must not share an id with the previous
+                // lookup, or a NULL check on one result refines the
+                // other's aliases (#200)
+                let id = next.alloc_id();
+                next.regs[0] = RegState::PtrToMapValueOrNull { value_size, id };
             }
             Ok(next)
         }
@@ -1284,7 +1292,11 @@ fn dynptr_helper_call(
                     *b = StackByte::Dynptr;
                 }
             }
-            next.stack.dynptr[spi] = Some(crate::state::DynptrState { size, id: pc + 1 });
+            // the dynptr identity is allocated per execution like the
+            // kernel's bpf_new_id(env), so repeated subprog calls or
+            // loop iterations create distinct dynptrs (#200)
+            let id = next.alloc_id();
+            next.stack.dynptr[spi] = Some(crate::state::DynptrState { size, id });
         }
         // read(dst, len, src, offset, flags): the src must be a live
         // dynptr and the access must stay in bounds; the dst buffer is
@@ -8890,9 +8902,10 @@ mod review_fix_tests {
 
     #[test]
     fn dynptr_id_never_collides_with_ref_ids() {
-        // the dynptr ids are pc-derived (small); the reference ids live
-        // in the REF_ID_BASE space — a dynptr created right after a
-        // reserve never aliases the reference (review blocker 1)
+        // the dynptr ids come from the per-verification counter (small,
+        // allocated per execution, #200); the reference ids live in the
+        // REF_ID_BASE space — a dynptr created right after a reserve
+        // never aliases the reference (review blocker 1)
         let mut state = VerifierState::initial();
         state.regs[1] = ringbuf_map();
         state.regs[2] = RegState::Scalar(ScalarBounds::constant(8));
@@ -8903,25 +8916,36 @@ mod review_fix_tests {
             _ => unreachable!(),
         };
         assert!(ref_id >= crate::state::REF_ID_BASE);
-        // a dynptr created at pc 1 gets the id 2 — never the ref id
-        let mut s = state;
-        s.regs[1] = RegState::PtrToMapValue {
-            min_offset: 0,
-            max_offset: 0,
-            align_off: 0,
-            value_size: 8,
-            id: 1,
+        let args = |mut s: VerifierState| {
+            s.regs[1] = RegState::PtrToMapValue {
+                min_offset: 0,
+                max_offset: 0,
+                align_off: 0,
+                value_size: 8,
+                id: 1,
+            };
+            s.regs[2] = RegState::Scalar(ScalarBounds::constant(8));
+            s.regs[3] = RegState::Scalar(ScalarBounds::constant(0));
+            s.regs[4] = ptr_stack(-32);
+            s.regs[6] = s.regs[4];
+            s
         };
-        s.regs[2] = RegState::Scalar(ScalarBounds::constant(8));
-        s.regs[3] = RegState::Scalar(ScalarBounds::constant(0));
-        s.regs[4] = ptr_stack(-32);
-        s.regs[6] = s.regs[4];
+        // two executions of the same dynptr_from_mem pc get distinct
+        // ids, neither of which is the reference id
+        let s = args(state);
         let after = step(1, &s, &BpfInsn::Call { imm: 197 }).unwrap();
-        assert!(matches!(
-            after.stack.dynptr[3],
-            Some(DynptrState { id: 2, .. })
-        ));
-        assert_ne!(after.stack.dynptr[3].unwrap().id, ref_id);
+        let Some(DynptrState { id: first_id, .. }) = after.stack.dynptr[3] else {
+            panic!("the dynptr slot is initialized");
+        };
+        assert_ne!(first_id, 0);
+        assert_ne!(first_id, ref_id);
+        let s = args(after);
+        let again = step(1, &s, &BpfInsn::Call { imm: 197 }).unwrap();
+        let Some(DynptrState { id: second_id, .. }) = again.stack.dynptr[3] else {
+            panic!("the dynptr slot is re-initialized");
+        };
+        assert_ne!(second_id, first_id);
+        assert_ne!(second_id, ref_id);
     }
 
     #[test]
