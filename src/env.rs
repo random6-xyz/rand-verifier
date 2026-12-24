@@ -1229,5 +1229,81 @@ mod tests {
         );
     }
 
+    // ── BPF_PSEUDO_FUNC / BPF_JMP32 JSET (#189) ──────────────────────────────
+
+    #[test]
+    fn pseudo_func_program_accepts_with_concrete_coverage() {
+        // 0: r2 = func_ref +8 (target 9); 1: second slot;
+        // 2: r3 = r2; 3: [r10-8] = r3; 4: r4 = [r10-8]; 5: r0 = 0;
+        // 6: if r4 == r2 goto +1; 7: exit; 8: exit;
+        // 9: r0 = 1; 10: exit
+        let insns = [
+            insn_bytes(opcode::LD_IMM64, 2, opcode::PSEUDO_FUNC, 0, 8),
+            insn_bytes(0x00, 0, 0, 0, 0),
+            insn_bytes(opcode::MOV_REG, 3, 2, 0, 0),
+            insn_bytes(0x7b, 10, 3, -8, 0),
+            insn_bytes(0x79, 4, 10, -8, 0),
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 0),
+            insn_bytes(opcode::JEQ, 4, 2, 1, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 1),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let mut env = BpfVerifierEnv::new();
+        env.setup_prog_bytes(&prog_bytes(&insns)).unwrap();
+        let verdict = env.verify().unwrap();
+        assert!(matches!(verdict, Verdict::Safe), "{verdict:?}");
+        let report = env.concrete_report.as_ref().expect("concrete report");
+        assert!(report.violations.is_empty(), "{:?}", report.violations);
+        assert!(report.unexpected_failure.is_none());
+    }
+
+    #[test]
+    fn pseudo_func_in_r0_at_exit_is_rejected() {
+        // 0: r0 = func_ref +2 (target 3); 1: second slot; 2: exit;
+        // 3: r0 = 1; 4: exit
+        let insns = [
+            insn_bytes(opcode::LD_IMM64, 0, opcode::PSEUDO_FUNC, 0, 2),
+            insn_bytes(0x00, 0, 0, 0, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 1),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let mut env = BpfVerifierEnv::new();
+        env.setup_prog_bytes(&prog_bytes(&insns)).unwrap();
+        let verdict = env.verify().unwrap();
+        assert!(
+            matches!(verdict, Verdict::Unsafe(ref f) if f.message == "r0 is not a scalar value at exit"),
+            "{verdict:?}"
+        );
+    }
+
+    #[test]
+    fn jmp32_jset_corpus_shape_accepts() {
+        // the jmp32__002 shape: r7 = r8 = 0x8000_0000_0000_0000; the
+        // 64-bit JSET is taken, the 32-bit JSET tests the low 32 bits
+        // (both zero) and falls through to r0 = 2
+        let insns = [
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 0),
+            insn_bytes(opcode::LD_IMM64, 7, 0, 0, 0),
+            insn_bytes(0x00, 0, 0, 0, i32::MIN),
+            insn_bytes(opcode::LD_IMM64, 8, 0, 0, 0),
+            insn_bytes(0x00, 0, 0, 0, i32::MIN),
+            insn_bytes(opcode::JSET, 7, 8, 1, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+            insn_bytes(opcode::JMP32_JSET, 7, 8, 1, 0),
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 2),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let mut env = BpfVerifierEnv::new();
+        env.setup_prog_bytes(&prog_bytes(&insns)).unwrap();
+        let verdict = env.verify().unwrap();
+        assert!(matches!(verdict, Verdict::Safe), "{verdict:?}");
+        let report = env.concrete_report.as_ref().expect("concrete report");
+        assert!(report.violations.is_empty(), "{:?}", report.violations);
+        assert!(report.unexpected_failure.is_none());
+    }
+
     // ── Worklist (v0.3) ──────────────────────────────────────────────────────
 }

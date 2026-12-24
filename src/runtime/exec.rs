@@ -1958,6 +1958,10 @@ impl Exec<'_> {
                 self.set_sym_reg(*dst, sym);
                 Ok(Step::Next(pc + 1))
             }
+            BpfInsn::LdPseudoFunc { .. } => Err(self.unsupported(
+                pc,
+                "BPF_PSEUDO_FUNC function references are not supported by the runtime model",
+            )),
             BpfInsn::LdImm64Second { .. } => Ok(Step::Next(pc + 1)),
             BpfInsn::LdMapFd { dst, fd, .. } => {
                 self.check_reg(pc, *dst)?;
@@ -4274,6 +4278,7 @@ fn jmp32_branch_op(op: Jmp32Op) -> BranchOp {
         Jmp32Op::Sge => BranchOp::Sge,
         Jmp32Op::Slt => BranchOp::Slt,
         Jmp32Op::Sle => BranchOp::Sle,
+        Jmp32Op::Jset => BranchOp::Set,
     }
 }
 
@@ -4304,6 +4309,7 @@ fn eval_cmp32(op: Jmp32Op, a: u32, b: u32) -> bool {
         Jmp32Op::Sge => (a as i32) >= (b as i32),
         Jmp32Op::Slt => (a as i32) < (b as i32),
         Jmp32Op::Sle => (a as i32) <= (b as i32),
+        Jmp32Op::Jset => (a & b) != 0,
     }
 }
 

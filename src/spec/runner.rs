@@ -135,6 +135,7 @@ enum SpecAuxPtrKind {
     MapValueOrNull,
     Mem,
     MemOrNull,
+    Func,
 }
 
 impl SpecAuxPtrKind {
@@ -152,6 +153,7 @@ fn spec_ptr_kind(v: SpecValue) -> Option<SpecAuxPtrKind> {
         SpecValue::PtrToMapValueOrNull { .. } => Some(SpecAuxPtrKind::MapValueOrNull),
         SpecValue::PtrToMem { .. } => Some(SpecAuxPtrKind::Mem),
         SpecValue::PtrToMemOrNull { .. } => Some(SpecAuxPtrKind::MemOrNull),
+        SpecValue::PtrToFunc { .. } => Some(SpecAuxPtrKind::Func),
         SpecValue::Scalar { .. } | SpecValue::Uninit => None,
     }
 }
@@ -738,6 +740,30 @@ impl<'a> SpecRunner<'a> {
                     );
                     self.push(&mut worklist, pc + 2, state);
                 }
+                // BPF_PSEUDO_FUNC: the address of a static subprogram
+                // (kernel PTR_TO_FUNC). The spec does not follow the
+                // reference: the callback body's argument contract comes
+                // from the helper, which is outside the spec's surface.
+                // Mov/spill/fill are allowed, arithmetic and R0 at exit
+                // are rejected (mirroring the mini model).
+                BpfInsn::LdPseudoFunc { dst, offset } => {
+                    let target = pc as i64 + 1 + offset as i64;
+                    if target < 0 || target as usize >= self.program.len() {
+                        return self.failure(pc, "callback target is out of the program");
+                    }
+                    // kernel check_ld_imm: the main program is not a
+                    // valid callback (pseudo_func__000)
+                    if target == 0 {
+                        return self.failure(pc, "callback function cannot be the main program");
+                    }
+                    state.set_reg(
+                        dst,
+                        SpecValue::PtrToFunc {
+                            subprog_pc: target as u32,
+                        },
+                    );
+                    self.push(&mut worklist, pc + 2, state);
+                }
                 BpfInsn::LdImm64Second { .. } => {
                     return self.failure(pc, "jump into the middle of ldimm64 insn");
                 }
@@ -912,6 +938,7 @@ impl<'a> SpecRunner<'a> {
                                 Jmp32Op::Sge => (d as i32) >= (s as i32),
                                 Jmp32Op::Slt => (d as i32) < (s as i32),
                                 Jmp32Op::Sle => (d as i32) <= (s as i32),
+                                Jmp32Op::Jset => (d & s) != 0,
                             };
                             let target = if taken {
                                 branch_target(pc, offset)
@@ -2426,6 +2453,18 @@ impl<'a> SpecRunner<'a> {
                 }
                 SpecVerdict::Accept
             }
+            // two function references: equality/inequality only (kernel
+            // check_cond_jmp_op; ordering on pointers is prohibited)
+            (SpecValue::PtrToFunc { .. }, SpecValue::PtrToFunc { .. }) => {
+                match cmp {
+                    Cmp::Eq | Cmp::Ne => {
+                        self.push(worklist, target, state);
+                        self.push(worklist, pc + 1, state);
+                    }
+                    _ => return self.failure(pc, "ordering comparison of pointers is not allowed"),
+                }
+                SpecVerdict::Accept
+            }
             // A pointer compared with an arbitrary scalar is allowed for
             // privileged loaders (allow_ptr_leaks); the unprivileged
             // kernel rejects it with "R%d pointer comparison prohibited"
@@ -3757,5 +3796,77 @@ mod tests {
             insn_bytes(opcode::EXIT, 0, 0, 0, 0),
         ]);
         assert!(matches!(v, SpecVerdict::Accept), "ptr diff: {v:?}");
+    }
+
+    // ── BPF_PSEUDO_FUNC / BPF_JMP32 JSET (#189) ──────────────────────────────
+
+    #[test]
+    fn spec_pseudo_func_mov_spill_fill_accepts() {
+        // 0: r2 = func_ref +8 (target 9); 1: second slot;
+        // 2: r3 = r2; 3: [r10-8] = r3; 4: r4 = [r10-8]; 5: r0 = 0;
+        // 6: if r4 == r2 goto +1; 7: exit; 8: exit;
+        // 9: r0 = 1; 10: exit
+        let v = run(&[
+            insn_bytes(opcode::LD_IMM64, 2, opcode::PSEUDO_FUNC, 0, 8),
+            insn_bytes(0x00, 0, 0, 0, 0),
+            insn_bytes(opcode::MOV_REG, 3, 2, 0, 0),
+            insn_bytes(0x7b, 10, 3, -8, 0),
+            insn_bytes(0x79, 4, 10, -8, 0),
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 0),
+            insn_bytes(opcode::JEQ, 4, 2, 1, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 1),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+        ]);
+        assert!(matches!(v, SpecVerdict::Accept), "pseudo func: {v:?}");
+    }
+
+    #[test]
+    fn spec_pseudo_func_in_r0_rejected() {
+        let insns = [
+            insn_bytes(opcode::LD_IMM64, 0, opcode::PSEUDO_FUNC, 0, 2),
+            insn_bytes(0x00, 0, 0, 0, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 1),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+        ];
+        assert!(reject_contains(&insns, "R0 is not a scalar value at exit"));
+    }
+
+    #[test]
+    fn spec_pseudo_func_callback_to_main_rejected() {
+        // kernel check_ld_imm: "callback function cannot be the main
+        // program" (pseudo_func__000)
+        let insns = [
+            insn_bytes(opcode::LD_IMM64, 2, opcode::PSEUDO_FUNC, 0, -1),
+            insn_bytes(0x00, 0, 0, 0, 0),
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+        ];
+        assert!(reject_contains(
+            &insns,
+            "callback function cannot be the main program"
+        ));
+    }
+
+    #[test]
+    fn spec_jmp32_jset_uses_the_low_32_bits() {
+        // r7 = r8 = 0x8000_0000_0000_0000: the 64-bit JSET is taken to
+        // the JMP32 JSET, which tests the low 32 bits (zero) and falls
+        // through to r0 = 2
+        let v = run(&[
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 0),
+            insn_bytes(opcode::LD_IMM64, 7, 0, 0, 0),
+            insn_bytes(0x00, 0, 0, 0, i32::MIN),
+            insn_bytes(opcode::LD_IMM64, 8, 0, 0, 0),
+            insn_bytes(0x00, 0, 0, 0, i32::MIN),
+            insn_bytes(opcode::JSET, 7, 8, 1, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+            insn_bytes(opcode::JMP32_JSET, 7, 8, 1, 0),
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 2),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+        ]);
+        assert!(matches!(v, SpecVerdict::Accept), "jmp32 jset: {v:?}");
     }
 }

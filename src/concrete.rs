@@ -101,6 +101,13 @@ pub(crate) enum ConcreteValue {
     /// A referenced memory buffer (#101): the concrete counterpart of
     /// `PtrToMem` / `PtrToMemOrNull`. NULL is `Scalar(0)`.
     MemPtr(u64),
+    /// A static subprogram address (kernel PTR_TO_FUNC): the concrete
+    /// counterpart of `PtrToFunc`, carrying the referenced subprogram
+    /// entry pc. Never executed: the callback body is only reachable
+    /// through a helper's callback contract, which is not modelled.
+    FuncPtr {
+        subprog_pc: u32,
+    },
 }
 
 impl ConcreteValue {
@@ -114,6 +121,7 @@ impl ConcreteValue {
                 ((fd as u64) << 32) ^ index.unwrap_or(0).rotate_left(11) ^ offset as u64
             }
             ConcreteValue::MemPtr(v) => v,
+            ConcreteValue::FuncPtr { subprog_pc } => 0xF000_0000u64 + subprog_pc as u64,
         }
     }
 }
@@ -506,6 +514,10 @@ pub(crate) fn abstract_covers(reg: RegState, value: ConcreteValue) -> bool {
         (RegState::PtrToMem { .. } | RegState::PtrToMemOrNull { .. }, ConcreteValue::Scalar(0)) => {
             true
         }
+        // function references: the same callee identity only
+        (RegState::PtrToFunc { subprog_pc }, ConcreteValue::FuncPtr { subprog_pc: pc }) => {
+            subprog_pc == pc
+        }
         // type mismatches are never covered
         (RegState::Scalar(_), _)
         | (RegState::PtrToStack { .. }, _)
@@ -515,7 +527,8 @@ pub(crate) fn abstract_covers(reg: RegState, value: ConcreteValue) -> bool {
         | (RegState::PtrToMapValueOrNull { .. }, _)
         | (RegState::PtrToMem { .. }, _)
         | (RegState::PtrToMemOrNull { .. }, _)
-        | (RegState::PtrToBtfId { .. }, _) => false,
+        | (RegState::PtrToBtfId { .. }, _)
+        | (RegState::PtrToFunc { .. }, _) => false,
     }
 }
 
@@ -914,6 +927,9 @@ fn concrete_alu_imm(
         // side rejects it first; the concrete mirrors for the
         // exhaustiveness)
         ConcreteValue::MemPtr(_) => Err(ConcreteFailure::PointerArithmetic { pc, reg: dst }),
+        // function references reject arithmetic (the abstract side
+        // rejects it first; the concrete mirrors for the exhaustiveness)
+        ConcreteValue::FuncPtr { .. } => Err(ConcreteFailure::PointerArithmetic { pc, reg: dst }),
     }
 }
 
@@ -1421,6 +1437,20 @@ pub(crate) fn concrete_step(
                 fd: *fd,
                 index: Some(0),
                 offset: *offset as i64,
+            });
+            Ok(next)
+        }
+        // BPF_PSEUDO_FUNC: the concrete counterpart of the abstract
+        // PtrToFunc (the callee identity only)
+        BpfInsn::LdPseudoFunc { dst, offset } => {
+            check_concrete_reg(pc, *dst)?;
+            let target = crate::cfg::call_target(pc, *offset);
+            if !(0..=u32::MAX as i64).contains(&target) {
+                return Err(ConcreteFailure::InternalError { pc });
+            }
+            let mut next = *state;
+            next.regs[*dst as usize] = Some(ConcreteValue::FuncPtr {
+                subprog_pc: target as u32,
             });
             Ok(next)
         }
@@ -1935,6 +1965,7 @@ fn concrete_successors(
                 Jmp32Op::Sge => (d as i32) >= (s as i32),
                 Jmp32Op::Slt => (d as i32) < (s as i32),
                 Jmp32Op::Sle => (d as i32) <= (s as i32),
+                Jmp32Op::Jset => (d & s) != 0,
             };
             Ok(vec![if taken {
                 (branch_target(pc, *offset), *state)
@@ -2080,6 +2111,13 @@ fn concrete_cond(
             CondOp::Ne => d != s,
             _ => return Err(ConcreteFailure::InvalidComparison { pc, dst, src }),
         },
+        (ConcreteValue::FuncPtr { subprog_pc: d }, ConcreteValue::FuncPtr { subprog_pc: s }) => {
+            match op {
+                CondOp::Eq => d == s,
+                CondOp::Ne => d != s,
+                _ => return Err(ConcreteFailure::InvalidComparison { pc, dst, src }),
+            }
+        }
         (a @ ConcreteValue::MapPtr { .. }, b @ ConcreteValue::MapPtr { .. }) => match op {
             CondOp::Eq => a == b,
             CondOp::Ne => a != b,
@@ -2607,6 +2645,7 @@ fn render_concrete_value(value: &ConcreteValue) -> String {
             format!("MapPtr(fd={fd}, index={index:?}, offset={offset})")
         }
         ConcreteValue::MemPtr(v) => format!("MemPtr({:#x})", v),
+        ConcreteValue::FuncPtr { subprog_pc } => format!("FuncPtr({subprog_pc})"),
     }
 }
 

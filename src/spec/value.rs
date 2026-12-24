@@ -58,6 +58,9 @@ pub(crate) enum SpecValue {
     },
     /// The nullable acquire result.
     PtrToMemOrNull { size: u32, id: u32 },
+    /// The address of a static subprogram (kernel PTR_TO_FUNC), loaded
+    /// by a BPF_PSEUDO_FUNC ldimm64. Carries the subprogram entry pc.
+    PtrToFunc { subprog_pc: u32 },
 }
 
 /// A scalar interval — the wrapping-aware u64 interval.
@@ -141,6 +144,7 @@ impl SpecValue {
                 | SpecValue::PtrToMapValueOrNull { .. }
                 | SpecValue::PtrToMem { .. }
                 | SpecValue::PtrToMemOrNull { .. }
+                | SpecValue::PtrToFunc { .. }
         )
     }
 }

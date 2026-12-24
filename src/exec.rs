@@ -332,6 +332,27 @@ pub(crate) fn step(
             };
             Ok(next)
         }
+        // BPF_PSEUDO_FUNC: the address of the static subprogram at
+        // pc + 1 + offset (kernel PTR_TO_FUNC). The cfg pass has already
+        // validated the target (in program, a subprogram entry, not the
+        // main program). The register carries the callee identity only;
+        // mov/spill/fill are allowed, arithmetic and R0 at exit are
+        // rejected.
+        BpfInsn::LdPseudoFunc { dst, offset } => {
+            check_reg(pc, *dst)?;
+            let target = crate::cfg::call_target(pc, *offset);
+            if !(0..=u32::MAX as i64).contains(&target) {
+                return Err(VerificationFailure::new(
+                    pc,
+                    format!("callback target {target} is out of the program"),
+                ));
+            }
+            let mut next = state.clone();
+            next.regs[*dst as usize] = RegState::PtrToFunc {
+                subprog_pc: target as u32,
+            };
+            Ok(next)
+        }
         // the second slot of an ldimm64 is transparent — it never
         // carries state (jumps into it are rejected by the CFG checks)
         BpfInsn::LdImm64Second { .. } => Ok(state.clone()),
@@ -811,6 +832,14 @@ fn alu_imm(
             pc,
             format!("arithmetic on BTF object pointer r{} is not allowed", dst),
         )),
+        // The kernel's adjust_ptr_min_max_vals permits a bounded known
+        // offset on PTR_TO_FUNC, but such a pointer can never be called
+        // (check_ptr_off_reg requires off == 0) or used for anything
+        // else; the safe core rejects the arithmetic outright.
+        RegState::PtrToFunc { .. } => Err(VerificationFailure::new(
+            pc,
+            format!("arithmetic on function pointer r{} is not allowed", dst),
+        )),
         RegState::Uninit => unreachable!("read_reg rejects uninitialized registers"),
     }
 }
@@ -838,6 +867,15 @@ fn alu_reg(
     // shows both operands come from the same base/object family; otherwise
     // it keeps rejecting. Keep the result in small locals so the debug
     // binary's stack usage does not grow a VerifierState copy here.
+    // PTR_TO_FUNC arithmetic: rejected like the immediate form (the
+    // safe core; the kernel allows a bounded offset that can never be
+    // called — see alu_imm).
+    if let RegState::PtrToFunc { .. } = dst_state {
+        return Err(VerificationFailure::new(
+            pc,
+            format!("arithmetic on function pointer r{} is not allowed", dst),
+        ));
+    }
     let mut pointer_sub_bounds: Option<ScalarBounds> = None;
     if op == AluOp::Sub && width == AluWidth::W64 && !matches!(dst_state, RegState::Scalar(_)) {
         let src_state = read_reg(pc, state, src)?;
@@ -1010,6 +1048,12 @@ fn alu_reg(
                 off: off.saturating_add(d.smin as i32),
             };
             return Ok(next);
+        }
+        if let RegState::PtrToFunc { .. } = read_reg(pc, state, src)? {
+            return Err(VerificationFailure::new(
+                pc,
+                format!("arithmetic on function pointer r{} is not allowed", src),
+            ));
         }
     }
     let next_bounds = if let Some(bounds) = pointer_sub_bounds {
@@ -3885,6 +3929,7 @@ fn jmp32_verdict(dst: ScalarBounds, src: ScalarBounds, op: crate::insn::Jmp32Op)
         Jmp32Op::Sge => (d as i32) >= (s as i32),
         Jmp32Op::Slt => (d as i32) < (s as i32),
         Jmp32Op::Sle => (d as i32) <= (s as i32),
+        Jmp32Op::Jset => (d & s) != 0,
     })
 }
 
@@ -4339,24 +4384,23 @@ fn cond_branch_impl(
         | (RegState::PtrToCtx { .. }, RegState::PtrToCtx { .. })
         | (RegState::PtrToMap { .. }, RegState::PtrToMap { .. })
         | (RegState::PtrToMapValue { .. }, RegState::PtrToMapValue { .. })
-        | (RegState::PtrToMapValueOrNull { .. }, RegState::PtrToMapValueOrNull { .. }) => {
-            match op {
-                CondOp::Eq | CondOp::Ne => {
-                    vec![(taken_pc, state.clone()), (fall_pc, state.clone())]
-                }
-                _ => {
-                    return Err(VerificationFailure::new(
-                        pc,
-                        format!(
-                            "comparing pointers r{} {} {} is not allowed",
-                            dst,
-                            op.symbol(),
-                            src_name
-                        ),
-                    ));
-                }
+        | (RegState::PtrToMapValueOrNull { .. }, RegState::PtrToMapValueOrNull { .. })
+        | (RegState::PtrToFunc { .. }, RegState::PtrToFunc { .. }) => match op {
+            CondOp::Eq | CondOp::Ne => {
+                vec![(taken_pc, state.clone()), (fall_pc, state.clone())]
             }
-        }
+            _ => {
+                return Err(VerificationFailure::new(
+                    pc,
+                    format!(
+                        "comparing pointers r{} {} {} is not allowed",
+                        dst,
+                        op.symbol(),
+                        src_name
+                    ),
+                ));
+            }
+        },
         // Privileged loaders may compare a pointer with a scalar
         // (allow_ptr_leaks): the unprivileged kernel rejects it with
         // "R%d pointer comparison prohibited", the privileged one allows
@@ -4369,7 +4413,8 @@ fn cond_branch_impl(
             | RegState::PtrToMap { .. }
             | RegState::PtrToMapValue { .. }
             | RegState::PtrToMapValueOrNull { .. }
-            | RegState::PtrToMem { .. },
+            | RegState::PtrToMem { .. }
+            | RegState::PtrToFunc { .. },
             RegState::Scalar(_),
         )
         | (
@@ -4379,7 +4424,8 @@ fn cond_branch_impl(
             | RegState::PtrToMap { .. }
             | RegState::PtrToMapValue { .. }
             | RegState::PtrToMapValueOrNull { .. }
-            | RegState::PtrToMem { .. },
+            | RegState::PtrToMem { .. }
+            | RegState::PtrToFunc { .. },
         ) => vec![(taken_pc, state.clone()), (fall_pc, state.clone())],
         // read_reg rejects uninitialized registers before we get here
         (RegState::Uninit, _) | (_, RegState::Uninit) => {
@@ -8762,7 +8808,7 @@ mod parent_id_tests {
 #[cfg(test)]
 mod review_fix_tests {
     use super::*;
-    use crate::insn::BpfInsn;
+    use crate::insn::{BpfInsn, MemSize};
     use crate::state::{DynptrState, RegState, ScalarBounds, VerifierState};
 
     fn ringbuf_map() -> RegState {
@@ -8988,5 +9034,127 @@ mod review_fix_tests {
         };
         let err = step(0, &state, &BpfInsn::SubReg { dst: 2, src: 3 }).unwrap_err();
         assert!(err.message.contains("two pointers"));
+    }
+
+    // ── BPF_PSEUDO_FUNC (#189) ───────────────────────────────────────────────
+
+    #[test]
+    fn step_pseudo_func_loads_a_function_pointer() {
+        let state = VerifierState::initial();
+        let next = step(4, &state, &BpfInsn::LdPseudoFunc { dst: 2, offset: 3 }).unwrap();
+        // target = pc + 1 + offset = 4 + 1 + 3 = 8
+        assert_eq!(next.regs[2], RegState::PtrToFunc { subprog_pc: 8 });
+    }
+
+    #[test]
+    fn pseudo_func_mov_spill_fill_allowed() {
+        let mut state = VerifierState::initial();
+        state.regs[2] = RegState::PtrToFunc { subprog_pc: 12 };
+        let moved = step(0, &state, &BpfInsn::MovReg { dst: 3, src: 2 }).unwrap();
+        assert_eq!(moved.regs[3], RegState::PtrToFunc { subprog_pc: 12 });
+        let spilled = step(
+            1,
+            &moved,
+            &BpfInsn::StMem {
+                src: 3,
+                base: 10,
+                offset: -8,
+                size: MemSize::DW,
+            },
+        )
+        .unwrap();
+        let filled = step(
+            2,
+            &spilled,
+            &BpfInsn::LdMem {
+                dst: 4,
+                base: 10,
+                offset: -8,
+                size: MemSize::DW,
+                sign_extend: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(filled.regs[4], RegState::PtrToFunc { subprog_pc: 12 });
+    }
+
+    #[test]
+    fn pseudo_func_arithmetic_rejected() {
+        let mut state = VerifierState::initial();
+        state.regs[2] = RegState::PtrToFunc { subprog_pc: 12 };
+        state.regs[3] = RegState::Scalar(ScalarBounds::constant(8));
+        for insn in [
+            BpfInsn::AddImm { dst: 2, imm: 8 },
+            BpfInsn::SubImm { dst: 2, imm: 8 },
+            BpfInsn::Add32Imm { dst: 2, imm: 1 },
+            BpfInsn::AddReg { dst: 2, src: 3 },
+            BpfInsn::AddReg { dst: 3, src: 2 },
+        ] {
+            let err = step(0, &state, &insn).unwrap_err();
+            assert!(
+                err.message.contains("function pointer"),
+                "{insn:?}: {}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn pseudo_func_comparison_rules() {
+        let mut state = VerifierState::initial();
+        state.regs[2] = RegState::PtrToFunc { subprog_pc: 12 };
+        state.regs[3] = RegState::PtrToFunc { subprog_pc: 20 };
+        state.regs[4] = RegState::Scalar(ScalarBounds::constant(0));
+        // same-type equality keeps both successors
+        let nexts = cond_branch(0, 2, 3, 1, CondOp::Eq, &state).unwrap();
+        assert_eq!(nexts.len(), 2);
+        // ordering on pointers is rejected
+        let err = cond_branch(0, 2, 3, 1, CondOp::Ugt, &state).unwrap_err();
+        assert!(err.message.contains("comparing pointers"));
+        // a pointer/scalar compare is the privileged leniency: both kept
+        let nexts = cond_branch(0, 2, 4, 1, CondOp::Eq, &state).unwrap();
+        assert_eq!(nexts.len(), 2);
+    }
+
+    // ── BPF_JMP32 JSET (#189) ────────────────────────────────────────────────
+
+    #[test]
+    fn jmp32_jset_uses_the_low_32_bits() {
+        // the high halves match but the low halves do not: a 64-bit JSET
+        // would be taken, the 32-bit form is not
+        let mut state = VerifierState::initial();
+        state.regs[7] = RegState::Scalar(ScalarBounds::constant(0x1_0000_0000));
+        state.regs[8] = RegState::Scalar(ScalarBounds::constant(0x8000_0000));
+        let insn = BpfInsn::Jmp32 {
+            dst: 7,
+            src: Some(8),
+            imm: None,
+            offset: 1,
+            op: crate::insn::Jmp32Op::Jset,
+        };
+        let nexts = successors(0, &insn, &state).unwrap();
+        assert_eq!(nexts.len(), 1);
+        assert_eq!(nexts[0].0, 1);
+        // low-32 overlap: taken
+        state.regs[7] = RegState::Scalar(ScalarBounds::constant(0xffff_ffff_8000_0000u64 as i64));
+        let nexts = successors(0, &insn, &state).unwrap();
+        assert_eq!(nexts.len(), 1);
+        assert_eq!(nexts[0].0, 2);
+        // immediate form: the low-32 mask is applied
+        let insn = BpfInsn::Jmp32 {
+            dst: 7,
+            src: None,
+            imm: Some(0x7fff_ffff),
+            offset: 1,
+            op: crate::insn::Jmp32Op::Jset,
+        };
+        state.regs[7] = RegState::Scalar(ScalarBounds::constant(0xffff_ffff_8000_0000u64 as i64));
+        let nexts = successors(0, &insn, &state).unwrap();
+        assert_eq!(nexts.len(), 1);
+        assert_eq!(nexts[0].0, 1);
+        // unknown operands keep both successors (sound, no refinement)
+        state.regs[7] = RegState::Scalar(ScalarBounds::unknown());
+        let nexts = successors(0, &insn, &state).unwrap();
+        assert_eq!(nexts.len(), 2);
     }
 }

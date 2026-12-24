@@ -181,6 +181,11 @@ pub(crate) fn regs_exact(old: &RegState, new: &RegState) -> bool {
                 value_size: b_size, ..
             },
         ) => a_size == b_size,
+        // kernel PTR_TO_FUNC: regs_exact compares the callee identity
+        // (subprogno) — two different subprograms are never equal
+        (RegState::PtrToFunc { subprog_pc: a_pc }, RegState::PtrToFunc { subprog_pc: b_pc }) => {
+            a_pc == b_pc
+        }
         _ => false,
     }
 }
@@ -333,6 +338,9 @@ pub(crate) fn regsafe(
                 ref_obj_id: new_ref,
             },
         ) => old_btf == new_btf && check_ids(idmap, *old_ref, *new_ref),
+        // function pointers: the kernel's default regsafe case falls back
+        // to regs_exact, so the callee identity must match exactly
+        (RegState::PtrToFunc { .. }, RegState::PtrToFunc { .. }) => old == new,
         // different types are never comparable
         _ => false,
     }

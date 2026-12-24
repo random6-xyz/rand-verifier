@@ -130,11 +130,14 @@ fn write_slots_for(base: u8, offset: i16, size: crate::insn::MemSize) -> u64 {
 fn subprog_entry_at(i: usize, program: &[BpfInsn]) -> Option<u32> {
     let mut starts = vec![0u32];
     for (pc, insn) in program.iter().enumerate() {
-        if let BpfInsn::CallSub { offset } = insn {
-            let target = call_target(pc as u32, *offset);
-            if target >= 0 && target as usize <= i && !starts.contains(&(target as u32)) {
-                starts.push(target as u32);
-            }
+        let offset = match insn {
+            BpfInsn::CallSub { offset } => *offset,
+            BpfInsn::LdPseudoFunc { offset, .. } => *offset,
+            _ => continue,
+        };
+        let target = call_target(pc as u32, offset);
+        if target >= 0 && target as usize <= i && !starts.contains(&(target as u32)) {
+            starts.push(target as u32);
         }
     }
     starts.retain(|&s| (s as usize) <= i);
@@ -242,7 +245,8 @@ fn use_def(insn: &BpfInsn) -> InsnUseDef {
         // BPF_LD|BPF_IMM: `def = dst`); the second slot is a no-op.
         BpfInsn::LdImm64 { dst, .. }
         | BpfInsn::LdMapFd { dst, .. }
-        | BpfInsn::LdMapValue { dst, .. } => ud.def_regs = reg_bit(*dst),
+        | BpfInsn::LdMapValue { dst, .. }
+        | BpfInsn::LdPseudoFunc { dst, .. } => ud.def_regs = reg_bit(*dst),
         BpfInsn::LdImm64Second { .. } => {}
         // helper calls and BPF-to-BPF calls read the argument
         // registers R1..R5 and clobber all caller-saved registers
@@ -341,6 +345,17 @@ fn static_successors(i: usize, program: &[BpfInsn]) -> Vec<usize> {
             }
         }
         BpfInsn::CallSub { offset } => {
+            let tgt = i as i64 + 1 + *offset as i64;
+            if tgt >= 0 && (tgt as usize) < program.len() {
+                succ.push(tgt as usize);
+            }
+        }
+        // a function reference has the fall-through plus the edge to the
+        // referenced subprogram (kernel visit_func_call_insn)
+        BpfInsn::LdPseudoFunc { offset, .. } => {
+            if i + 1 < program.len() {
+                succ.push(i + 1);
+            }
             let tgt = i as i64 + 1 + *offset as i64;
             if tgt >= 0 && (tgt as usize) < program.len() {
                 succ.push(tgt as usize);

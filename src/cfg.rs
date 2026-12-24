@@ -13,24 +13,29 @@ pub(crate) fn call_target(pc: u32, offset: i32) -> i64 {
 }
 
 /// Collect subprogram entry points (#100): the main program at index 0
-/// plus every BPF_PSEUDO_CALL target, sorted (the kernel's
-/// `subprog_info` / find_subprog). A call target beyond the program or
-/// inside a function body (not an entry) is rejected here.
+/// plus every BPF_PSEUDO_CALL and BPF_PSEUDO_FUNC target, sorted (the
+/// kernel's add_subprogs / `subprog_info` / find_subprog — it scans
+/// both `bpf_pseudo_call` and `bpf_pseudo_func` insns). A target
+/// beyond the program is rejected here (kernel: "call to invalid
+/// destination").
 pub fn add_subprog(insns: &[BpfInsn]) -> Result<Vec<u32>, VerificationFailure> {
     let mut starts = vec![0u32];
     for (pc, insn) in insns.iter().enumerate() {
-        if let BpfInsn::CallSub { offset } = insn {
-            let target = call_target(pc as u32, *offset);
-            if target < 0 || target as usize >= insns.len() {
-                return Err(VerificationFailure::new(
-                    pc as u32,
-                    format!("call target {} is out of the program", target),
-                ));
-            }
-            let target = target as u32;
-            if !starts.contains(&target) {
-                starts.push(target);
-            }
+        let (offset, what) = match insn {
+            BpfInsn::CallSub { offset } => (*offset, "call"),
+            BpfInsn::LdPseudoFunc { offset, .. } => (*offset, "callback"),
+            _ => continue,
+        };
+        let target = call_target(pc as u32, offset);
+        if target < 0 || target as usize >= insns.len() {
+            return Err(VerificationFailure::new(
+                pc as u32,
+                format!("{what} target {target} is out of the program"),
+            ));
+        }
+        let target = target as u32;
+        if !starts.contains(&target) {
+            starts.push(target);
         }
     }
     starts.sort_unstable();
@@ -111,10 +116,14 @@ fn check_stack_call_chains(
                     continue;
                 };
                 if chain.contains(&callee) {
-                    return Err(VerificationFailure::new(
-                        pc,
-                        format!("recursive subprogram call to entry {}", subprogs[callee]),
-                    ));
+                    // the kernel's mark_recursive_subprogs names a call of
+                    // the main program with its own message
+                    let message = if subprogs[callee] == 0 {
+                        "recursive call of the main program".to_string()
+                    } else {
+                        format!("recursive subprogram call to entry {}", subprogs[callee])
+                    };
+                    return Err(VerificationFailure::new(pc, message));
                 }
                 chain.push(callee);
                 if chain.len() > crate::state::MAX_CALL_FRAMES {
@@ -330,7 +339,10 @@ pub(crate) fn visit_insn(
         // straight through
         BpfInsn::Call { .. } => vec![idx + 1],
         // BPF-to-BPF calls: the target must be a subprogram entry
-        // (#100); the call itself falls into the callee
+        // (#100); the call itself falls into the callee. The main
+        // program is not callable: the kernel's mark_recursive_subprogs
+        // rejects a pseudo call naming it ("recursive call of the main
+        // program").
         BpfInsn::CallSub { offset } => {
             let target = call_target(idx, *offset);
             if target < 0 || target as usize >= insns.len() || !subprogs.contains(&(target as u32))
@@ -343,7 +355,42 @@ pub(crate) fn visit_insn(
                     ),
                 ));
             }
+            if target == 0 {
+                return Err(VerificationFailure::new(
+                    idx,
+                    "recursive call of the main program",
+                ));
+            }
             vec![target as u32]
+        }
+        // BPF_PSEUDO_FUNC: the ldimm64 references a static subprogram.
+        // The kernel's cfg visits it as a call-like insn (fall-through
+        // plus an edge to the callee, visit_func_call_insn), so the
+        // callback body is reachable; check_ld_imm rejects a callback
+        // that names the main program ("callback function cannot be the
+        // main program"). Its BTF func_info / static-linkage checks are
+        // not modelled here (there is no BTF).
+        BpfInsn::LdPseudoFunc { offset, .. } => {
+            let target = call_target(idx, *offset);
+            if target < 0 || target as usize >= insns.len() || !subprogs.contains(&(target as u32))
+            {
+                return Err(VerificationFailure::new(
+                    idx,
+                    format!(
+                        "callback target {} is not a subprogram entry {:?}",
+                        target, subprogs
+                    ),
+                ));
+            }
+            let target = target as u32;
+            if target == 0 {
+                return Err(VerificationFailure::new(
+                    idx,
+                    "callback function cannot be the main program",
+                ));
+            }
+            check_ldimm64_target(idx, target, insns)?;
+            vec![target, idx + 1]
         }
         // everything else — straight-line fall-through
         _ => vec![idx + 1],
@@ -461,7 +508,9 @@ pub(crate) fn unwind_placement_violation(insns: &[BpfInsn]) -> Option<UnwindPlac
     let mut targets: Vec<u32> = Vec::new();
     for (pc, insn) in insns.iter().enumerate() {
         let target = match insn {
-            BpfInsn::CallSub { offset } => Some(pc as i64 + 1 + *offset as i64),
+            BpfInsn::CallSub { offset } | BpfInsn::LdPseudoFunc { offset, .. } => {
+                Some(pc as i64 + 1 + *offset as i64)
+            }
             _ => jump_offset(insn).map(|off| pc as i64 + 1 + off as i64),
         };
         if let Some(target) = target
@@ -1065,5 +1114,92 @@ mod tests {
             BpfInsn::Exit,
         ];
         assert!(check_unwind_placement(&insns).is_ok());
+    }
+
+    // ── BPF_PSEUDO_FUNC (#189) ───────────────────────────────────────────────
+
+    #[test]
+    fn add_subprog_collects_pseudo_func_targets() {
+        // kernel add_subprogs scans bpf_pseudo_func as well as
+        // bpf_pseudo_call: the callback body is a subprogram entry
+        let insns = vec![
+            BpfInsn::LdPseudoFunc { dst: 2, offset: 2 }, // target = 3
+            BpfInsn::LdImm64Second { imm_hi: 0 },
+            BpfInsn::Exit,
+            BpfInsn::MovImm { dst: 0, imm: 1 },
+            BpfInsn::Exit,
+        ];
+        assert_eq!(add_subprog(&insns).unwrap(), vec![0, 3]);
+        // an out-of-program callback target is rejected
+        let insns = vec![
+            BpfInsn::LdPseudoFunc { dst: 2, offset: 10 },
+            BpfInsn::LdImm64Second { imm_hi: 0 },
+            BpfInsn::Exit,
+        ];
+        let err = add_subprog(&insns).unwrap_err();
+        assert!(
+            err.message.contains("out of the program"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn visit_insn_pseudo_func_has_target_and_fallthrough() {
+        let insns = vec![
+            BpfInsn::LdPseudoFunc { dst: 2, offset: 2 }, // target = 3
+            BpfInsn::LdImm64Second { imm_hi: 0 },
+            BpfInsn::Exit,
+            BpfInsn::MovImm { dst: 0, imm: 1 },
+            BpfInsn::Exit,
+        ];
+        let nexts = visit_insn(0, &insns, &[0, 3]).unwrap();
+        assert_eq!(nexts, vec![3, 1]);
+        assert!(check_cfg(&insns, &[0, 3]).is_ok());
+    }
+
+    #[test]
+    fn visit_insn_rejects_callback_of_the_main_program() {
+        // kernel check_ld_imm: "callback function cannot be the main
+        // program" (pseudo_func__000)
+        let insns = vec![
+            BpfInsn::LdPseudoFunc { dst: 2, offset: -1 }, // target = 0 (main)
+            BpfInsn::LdImm64Second { imm_hi: 0 },
+            BpfInsn::Exit,
+        ];
+        let err = visit_insn(0, &insns, &[0]).unwrap_err();
+        assert_eq!(err.message, "callback function cannot be the main program");
+        let err = check_cfg(&insns, &[0]).unwrap_err();
+        assert_eq!(err.message, "callback function cannot be the main program");
+    }
+
+    #[test]
+    fn visit_insn_rejects_call_of_the_main_program() {
+        // kernel mark_recursive_subprogs: a BPF_PSEUDO_CALL naming the
+        // main program is "recursive call of the main program"
+        // (calls__025: a callback subprog calls back into main)
+        let insns = vec![
+            BpfInsn::LdPseudoFunc { dst: 2, offset: 2 }, // target = 3
+            BpfInsn::LdImm64Second { imm_hi: 0 },
+            BpfInsn::Exit,
+            BpfInsn::CallSub { offset: -4 }, // target = 0 (main)
+            BpfInsn::Exit,
+        ];
+        let err = visit_insn(3, &insns, &[0, 3]).unwrap_err();
+        assert_eq!(err.message, "recursive call of the main program");
+        let err = check_cfg(&insns, &[0, 3]).unwrap_err();
+        assert_eq!(err.message, "recursive call of the main program");
+    }
+
+    #[test]
+    fn check_combined_stack_depth_names_main_recursion() {
+        let insns = vec![
+            BpfInsn::CallSub { offset: -1 }, // target = 0 (main)
+            BpfInsn::Exit,
+        ];
+        let subprogs = add_subprog(&insns).unwrap();
+        assert_eq!(subprogs, vec![0]);
+        let err = check_combined_stack_depth(&insns, &subprogs).unwrap_err();
+        assert_eq!(err.message, "recursive call of the main program");
     }
 }

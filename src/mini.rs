@@ -282,7 +282,8 @@ fn backtrack_insn(
         // ldimm64 family: constants/pointers resolve the requirement
         BpfInsn::LdImm64 { dst, .. }
         | BpfInsn::LdMapFd { dst, .. }
-        | BpfInsn::LdMapValue { dst, .. } => bt.regs &= !dst_bit(*dst),
+        | BpfInsn::LdMapValue { dst, .. }
+        | BpfInsn::LdPseudoFunc { dst, .. } => bt.regs &= !dst_bit(*dst),
         BpfInsn::LdImm64Second { .. } => {}
         // A subprogram's returned R0 depends on its arguments and the
         // callee's execution history, which is not present in this path
@@ -577,6 +578,7 @@ fn insn_dst(insn: &BpfInsn) -> u8 {
         | BpfInsn::LdImm64 { dst, .. }
         | BpfInsn::LdMapFd { dst, .. }
         | BpfInsn::LdMapValue { dst, .. }
+        | BpfInsn::LdPseudoFunc { dst, .. }
         | BpfInsn::Jeq { dst, .. }
         | BpfInsn::Jne { dst, .. }
         | BpfInsn::Jgt { dst, .. }
@@ -659,6 +661,7 @@ enum AuxPtrKind {
     Mem,
     MemOrNull,
     BtfId,
+    Func,
 }
 
 impl AuxPtrKind {
@@ -680,6 +683,7 @@ fn aux_ptr_kind(reg: RegState) -> Option<AuxPtrKind> {
         RegState::PtrToMem { .. } => Some(AuxPtrKind::Mem),
         RegState::PtrToMemOrNull { .. } => Some(AuxPtrKind::MemOrNull),
         RegState::PtrToBtfId { .. } => Some(AuxPtrKind::BtfId),
+        RegState::PtrToFunc { .. } => Some(AuxPtrKind::Func),
         RegState::Uninit | RegState::Scalar(_) => None,
     }
 }
@@ -2471,5 +2475,79 @@ mod loop_fixed_point_tests {
             id: 2,
         };
         note_aux_ptr_type(0, &insn, &state2, &mut aux2).unwrap();
+    }
+
+    // ── BPF_PSEUDO_FUNC (#189) ───────────────────────────────────────────────
+
+    fn pseudo_func_program() -> Vec<BpfInsn> {
+        // 0: r2 = func_ref +8 (target 9); 1: second slot;
+        // 2: r3 = r2; 3: [r10-8] = r3; 4: r4 = [r10-8]; 5: r0 = 0;
+        // 6: if r4 == r2 goto +1 (target 8); 7: exit; 8: exit;
+        // 9: r0 = 1; 10: exit   (the referenced callback subprog)
+        vec![
+            BpfInsn::LdPseudoFunc { dst: 2, offset: 8 },
+            BpfInsn::LdImm64Second { imm_hi: 0 },
+            BpfInsn::MovReg { dst: 3, src: 2 },
+            BpfInsn::StMem {
+                src: 3,
+                base: 10,
+                offset: -8,
+                size: crate::insn::MemSize::DW,
+            },
+            BpfInsn::LdMem {
+                dst: 4,
+                base: 10,
+                offset: -8,
+                size: crate::insn::MemSize::DW,
+                sign_extend: false,
+            },
+            BpfInsn::MovImm { dst: 0, imm: 0 },
+            BpfInsn::Jeq {
+                dst: 4,
+                src: 2,
+                offset: 1,
+            },
+            BpfInsn::Exit,
+            BpfInsn::Exit,
+            BpfInsn::MovImm { dst: 0, imm: 1 },
+            BpfInsn::Exit,
+        ]
+    }
+
+    #[test]
+    fn verify_mini_pseudo_func_mov_spill_fill_accepted() {
+        let program = pseudo_func_program();
+        let subprogs = crate::cfg::add_subprog(&program).unwrap();
+        assert_eq!(subprogs, vec![0, 9]);
+        let heads = crate::cfg::check_cfg(&program, &subprogs).unwrap();
+        let (_, states) =
+            verify_mini_with_states(&program, &heads, &VerifierLimits::default()).unwrap();
+        // the fill restores the function pointer (r4 and r2 are live at
+        // the equality compare)
+        let arrival = states.get(&6).expect("pc 6 analyzed");
+        assert!(
+            arrival
+                .iter()
+                .all(|st| st.regs[4] == RegState::PtrToFunc { subprog_pc: 9 }),
+            "{arrival:?}"
+        );
+        assert!(verify_mini(&program, &heads).is_ok());
+    }
+
+    #[test]
+    fn verify_mini_pseudo_func_in_r0_at_exit_rejected() {
+        // 0: r0 = func_ref +2 (target 3); 1: second slot; 2: exit;
+        // 3: r0 = 1; 4: exit
+        let program = vec![
+            BpfInsn::LdPseudoFunc { dst: 0, offset: 2 },
+            BpfInsn::LdImm64Second { imm_hi: 0 },
+            BpfInsn::Exit,
+            BpfInsn::MovImm { dst: 0, imm: 1 },
+            BpfInsn::Exit,
+        ];
+        let subprogs = crate::cfg::add_subprog(&program).unwrap();
+        let heads = crate::cfg::check_cfg(&program, &subprogs).unwrap();
+        let err = verify_mini(&program, &heads).unwrap_err();
+        assert_eq!(err.message, "r0 is not a scalar value at exit");
     }
 }

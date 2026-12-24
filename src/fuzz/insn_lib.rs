@@ -48,6 +48,7 @@ pub fn encode(insn: &BpfInsn) -> [u8; 8] {
                 crate::insn::Jmp32Op::Sge => (opcode::JMP32_JSGE, opcode::JMP32_JSGE_IMM),
                 crate::insn::Jmp32Op::Slt => (opcode::JMP32_JSLT, opcode::JMP32_JSLT_IMM),
                 crate::insn::Jmp32Op::Sle => (opcode::JMP32_JSLE, opcode::JMP32_JSLE_IMM),
+                crate::insn::Jmp32Op::Jset => (opcode::JMP32_JSET, opcode::JMP32_JSET_IMM),
             };
             match (src, imm) {
                 (Some(s), _) => (o.0, *dst, *s, *offset, 0),
@@ -217,6 +218,9 @@ pub fn encode(insn: &BpfInsn) -> [u8; 8] {
             0,
             *fd as i32,
         ),
+        BpfInsn::LdPseudoFunc { dst, offset } => {
+            (opcode::LD_IMM64, *dst, opcode::PSEUDO_FUNC, 0, *offset)
+        }
         BpfInsn::LdImm64Second { imm_hi } => (0x00, 0, 0, 0, *imm_hi as i32),
         // compares — register and immediate forms
         BpfInsn::Jeq { dst, src, offset } => (opcode::JEQ, *dst, *src, *offset, 0),
@@ -480,6 +484,16 @@ pub fn jset_imm(dst: u8, imm: i32, offset: i16) -> BpfInsn {
     BpfInsn::JsetImm { dst, imm, offset }
 }
 
+/// `if (u32)(DST & SRC) != 0 goto off` (`BPF_JMP32 | BPF_JSET | BPF_X`).
+pub fn jset32(dst: u8, src: u8, offset: i16) -> BpfInsn {
+    jmp32_reg(dst, src, offset, crate::insn::Jmp32Op::Jset)
+}
+
+/// `if (u32)(DST & IMM) != 0 goto off` (`BPF_JMP32 | BPF_JSET | BPF_K`).
+pub fn jset32_imm(dst: u8, imm: i32, offset: i16) -> BpfInsn {
+    jmp32_imm(dst, imm, offset, crate::insn::Jmp32Op::Jset)
+}
+
 /// `BPF_JMP32` compare with a register source.
 pub fn jmp32_reg(dst: u8, src: u8, offset: i16, op: crate::insn::Jmp32Op) -> BpfInsn {
     BpfInsn::Jmp32 {
@@ -591,6 +605,15 @@ pub fn ld_map_fd(dst: u8, fd: u32) -> [BpfInsn; 2] {
             value_size: 0,
             map_type: 0,
         },
+        BpfInsn::LdImm64Second { imm_hi: 0 },
+    ]
+}
+
+/// A function-reference `ldimm64` pair (`BPF_PSEUDO_FUNC`): the target
+/// is `pc + 1 + offset`.
+pub fn ld_pseudo_func(dst: u8, offset: i32) -> [BpfInsn; 2] {
+    [
+        BpfInsn::LdPseudoFunc { dst, offset },
         BpfInsn::LdImm64Second { imm_hi: 0 },
     ]
 }
@@ -712,6 +735,7 @@ pub fn opcode_family(insn: &BpfInsn) -> &'static str {
         BpfInsn::LdImm64 { .. }
         | BpfInsn::LdMapFd { .. }
         | BpfInsn::LdMapValue { .. }
+        | BpfInsn::LdPseudoFunc { .. }
         | BpfInsn::LdImm64Second { .. } => "ldimm64",
         BpfInsn::Call { .. } => "helper",
         BpfInsn::CallSub { .. } | BpfInsn::CallKfunc { .. } => "subcall",
@@ -807,6 +831,8 @@ mod tests {
             jset_imm(0, 0, 1),
             jmp32_reg(0, 1, 1, crate::insn::Jmp32Op::Sgt),
             jmp32_imm(0, 0, 1, crate::insn::Jmp32Op::Gt),
+            jset32(0, 1, 1),
+            jset32_imm(0, 0, 1),
             atomic(
                 10,
                 1,
@@ -953,6 +979,8 @@ mod tests {
             opcode::JSET_IMM,
             opcode::JMP32_JGT_IMM,
             opcode::JMP32_JSGT,
+            opcode::JMP32_JSET_IMM,
+            opcode::JMP32_JSET,
             opcode::ATOMIC_DW,
             opcode::ATOMIC_W,
             opcode::LD_ABS,
@@ -979,7 +1007,11 @@ mod tests {
     /// ldimm64 forms.
     #[test]
     fn pair_builder_roundtrip() {
-        for pair in [ld_imm64(2, 0x1234_5678_9abc_def0), ld_map_fd(1, 7)] {
+        for pair in [
+            ld_imm64(2, 0x1234_5678_9abc_def0),
+            ld_map_fd(1, 7),
+            ld_pseudo_func(2, -3),
+        ] {
             let bytes: Vec<u8> = pair.iter().flat_map(encode).collect();
             let decoded = crate::insn::decode_program(&bytes).expect("decode pair");
             assert_eq!(decoded, pair);
