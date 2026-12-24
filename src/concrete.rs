@@ -32,12 +32,41 @@ pub(crate) const STACK_BASE: u64 = 0x1000;
 /// Fixed virtual address of the program context (R1 at entry).
 pub(crate) const CTX_BASE: u64 = 0x2000;
 
-/// Concrete map memory (#89): cells are keyed by map identity, array
+/// Concrete map memory (#89): bytes are keyed by map identity, array
 /// element, and byte offset. Keeping identity separate from offset avoids
-/// address-window collisions between large maps.
+/// address-window collisions between large maps. Byte granularity lets
+/// narrow accesses at natural offsets (B/H/W/DW) work like the kernel.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct MapMem {
-    pub(crate) cells: HashMap<(u32, u64, i64), u64>,
+    pub(crate) cells: HashMap<(u32, u64, i64), u8>,
+}
+
+impl MapMem {
+    /// Read `size` bytes (≤ 8) little-endian starting at `addr`,
+    /// zero-extending unwritten bytes.
+    fn read(&self, addr: (u32, u64, i64), size: usize) -> u64 {
+        let mut value = 0u64;
+        for i in 0..size {
+            let byte = self
+                .cells
+                .get(&(addr.0, addr.1, addr.2 + i as i64))
+                .copied()
+                .unwrap_or(0);
+            value |= (byte as u64) << (8 * i);
+        }
+        value
+    }
+
+    /// Write the low `size` bytes (≤ 8) of `value` little-endian
+    /// starting at `addr`.
+    fn write(&mut self, addr: (u32, u64, i64), size: usize, value: u64) {
+        for i in 0..size {
+            self.cells.insert(
+                (addr.0, addr.1, addr.2 + i as i64),
+                (value >> (8 * i)) as u8,
+            );
+        }
+    }
 }
 
 /// A concrete register value, with the pointer-ness the abstract side
@@ -260,6 +289,9 @@ pub(crate) enum ConcreteFailure {
     /// A memory access outside the map value (mirrors the abstract
     /// "invalid access to map value", #89).
     MapValueOutOfBounds { pc: u32, offset: i64 },
+    /// A wider-than-byte map value access that is not aligned to its
+    /// size (mirrors the abstract "misaligned map value access", #198).
+    MisalignedMapValueAccess { pc: u32, offset: i64, size: u32 },
     /// A context read the model does not represent (a pointer-typed
     /// field such as `__sk_buff.data`); a surface gap (#135).
     CtxReadUnsupported { pc: u32, field: &'static str },
@@ -358,6 +390,11 @@ impl std::fmt::Display for ConcreteFailure {
                 f,
                 "at insn {}: invalid access to map value at offset {}",
                 pc, offset
+            ),
+            Self::MisalignedMapValueAccess { pc, offset, size } => write!(
+                f,
+                "at insn {}: misaligned map value access at offset {} (size {})",
+                pc, offset, size
             ),
             Self::InternalError { pc } => write!(f, "at insn {}: internal error", pc),
         }
@@ -1935,14 +1972,22 @@ fn concrete_successors(
             Ok(vec![(pc + 1, next)])
         }
         BpfInsn::LdMem {
-            dst, base, offset, ..
+            dst,
+            base,
+            offset,
+            size,
+            sign_extend,
         } => {
             if let Some(ConcreteValue::MapPtr { .. }) = state.regs[*base as usize] {
                 concrete_map_access(
                     pc,
-                    MapAccess::Load { dst: *dst },
+                    MapAccess::Load {
+                        dst: *dst,
+                        sign_extend: *sign_extend,
+                    },
                     *base,
                     *offset,
+                    size.bytes(),
                     state,
                     maps,
                     mem,
@@ -1952,7 +1997,10 @@ fn concrete_successors(
             }
         }
         BpfInsn::StMem {
-            src, base, offset, ..
+            src,
+            base,
+            offset,
+            size,
         } => {
             if let Some(ConcreteValue::MapPtr { .. }) = state.regs[*base as usize] {
                 concrete_map_access(
@@ -1960,6 +2008,28 @@ fn concrete_successors(
                     MapAccess::Store { src: *src },
                     *base,
                     *offset,
+                    size.bytes(),
+                    state,
+                    maps,
+                    mem,
+                )
+            } else {
+                Ok(vec![(pc + 1, concrete_step(pc, state, insn)?)])
+            }
+        }
+        BpfInsn::StMemImm {
+            imm,
+            base,
+            offset,
+            size,
+        } => {
+            if let Some(ConcreteValue::MapPtr { .. }) = state.regs[*base as usize] {
+                concrete_map_access(
+                    pc,
+                    MapAccess::StoreImm { imm: *imm },
+                    *base,
+                    *offset,
+                    size.bytes(),
                     state,
                     maps,
                     mem,
@@ -2243,7 +2313,7 @@ fn concrete_map_call(
                 if !matches!(state.regs[4], Some(ConcreteValue::Scalar(_))) {
                     return Err(ConcreteFailure::HelperArgMismatch { pc, arg: 4 });
                 }
-                mem.cells.insert((fd, index, 0), value);
+                mem.write((fd, index, 0), info.value_size as usize, value);
             }
             let mut next = base_state;
             next.regs[0] = Some(ConcreteValue::Scalar(0));
@@ -2295,20 +2365,25 @@ fn concrete_map_buffer(
     }
 }
 
-/// A memory access through a map value pointer (#89): bounds against
-/// `value_size`, alignment, and the read/write on the concrete map
-/// memory. `store_src` is the value register for stores.
-/// A load or a store through a map value pointer (#89).
+/// A load, a register store, or an immediate store through a map value
+/// pointer (#89, #198).
 enum MapAccess {
-    Load { dst: u8 },
+    Load { dst: u8, sign_extend: bool },
     Store { src: u8 },
+    StoreImm { imm: i32 },
 }
 
+/// A memory access through a map value pointer (#89): bounds against
+/// `value_size`, natural alignment for the access size (#198, matching
+/// the abstract `map_value_access_check`), and the read/write on the
+/// byte-granular concrete map memory.
+#[allow(clippy::too_many_arguments)] // the access signature (base, off, size, state, maps, mem)
 fn concrete_map_access(
     pc: u32,
     access: MapAccess,
     base: u8,
     off: i16,
+    size: usize,
     state: &ConcreteState,
     maps: &HashMap<u32, MapInfo>,
     mem: &mut MapMem,
@@ -2332,15 +2407,18 @@ fn concrete_map_access(
     };
     if offset < 0
         || offset
-            .checked_add(8)
+            .checked_add(size as i64)
             .is_none_or(|end| end > info.value_size as i64)
     {
         return Err(ConcreteFailure::MapValueOutOfBounds { pc, offset });
     }
-    if offset % 8 != 0 {
-        return Err(ConcreteFailure::MisalignedStackAccess {
+    // A 1-byte access is always allowed; wider accesses must be aligned
+    // to their size (the kernel's check_generic_ptr_alignment).
+    if size > 1 && offset.rem_euclid(size as i64) != 0 {
+        return Err(ConcreteFailure::MisalignedMapValueAccess {
             pc,
-            offset: offset as i32,
+            offset,
+            size: size as u32,
         });
     }
     let addr = (fd, index, offset);
@@ -2349,16 +2427,25 @@ fn concrete_map_access(
         MapAccess::Store { src } => {
             let value = read_concrete_reg(pc, state, src)?;
             // privileged loaders may store pointers into map values
-            // (allow_ptr_leaks); the cell keeps the address bits
+            // (allow_ptr_leaks); the bytes keep the address bits
             let v = match value {
                 ConcreteValue::Scalar(v) => v,
                 other => other.bits(),
             };
-            mem.cells.insert(addr, v);
+            mem.write(addr, size, v);
             Ok(vec![(pc + 1, next)])
         }
-        MapAccess::Load { dst } => {
-            let value = mem.cells.get(&addr).copied().unwrap_or(0);
+        MapAccess::StoreImm { imm } => {
+            mem.write(addr, size, imm as i64 as u64);
+            Ok(vec![(pc + 1, next)])
+        }
+        MapAccess::Load { dst, sign_extend } => {
+            let raw = mem.read(addr, size);
+            let ConcreteValue::Scalar(value) =
+                concrete_extract(ConcreteValue::Scalar(raw), 0, size, sign_extend)
+            else {
+                unreachable!("concrete_extract always yields a scalar")
+            };
             next.regs[dst as usize] = Some(ConcreteValue::Scalar(value));
             Ok(vec![(pc + 1, next)])
         }
@@ -2589,6 +2676,7 @@ pub(crate) fn render_coverage_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::insn::MemSize;
     use crate::state::ScalarBounds;
     use crate::state_eq::clean_state;
 
@@ -3153,8 +3241,20 @@ mod tests {
         });
         let maps = map_env();
         let mut mem = MapMem::default();
-        let err = concrete_map_access(0, MapAccess::Load { dst: 4 }, 0, 0, &state, &maps, &mut mem)
-            .unwrap_err();
+        let err = concrete_map_access(
+            0,
+            MapAccess::Load {
+                dst: 4,
+                sign_extend: false,
+            },
+            0,
+            0,
+            8,
+            &state,
+            &maps,
+            &mut mem,
+        )
+        .unwrap_err();
         assert!(
             matches!(err, ConcreteFailure::MapValueOutOfBounds { .. }),
             "{err}"
@@ -3182,8 +3282,20 @@ mod tests {
         let mut mem = MapMem::default();
 
         assert!(
-            concrete_map_access(0, MapAccess::Load { dst: 4 }, 0, 0, &state, &maps, &mut mem,)
-                .is_ok()
+            concrete_map_access(
+                0,
+                MapAccess::Load {
+                    dst: 4,
+                    sign_extend: false,
+                },
+                0,
+                0,
+                8,
+                &state,
+                &maps,
+                &mut mem,
+            )
+            .is_ok()
         );
     }
 
@@ -3200,10 +3312,251 @@ mod tests {
         let mut mem = MapMem::default();
 
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            concrete_map_access(0, MapAccess::Load { dst: 4 }, 0, 0, &state, &maps, &mut mem)
+            concrete_map_access(
+                0,
+                MapAccess::Load {
+                    dst: 4,
+                    sign_extend: false,
+                },
+                0,
+                0,
+                8,
+                &state,
+                &maps,
+                &mut mem,
+            )
         }));
         assert!(result.is_ok(), "out-of-region map access panicked");
         assert!(result.unwrap().is_err());
+    }
+
+    fn map_env_48() -> HashMap<u32, MapInfo> {
+        HashMap::from([(
+            1,
+            MapInfo {
+                key_size: 4,
+                value_size: 48,
+                max_entries: 1,
+                ..MapInfo::default()
+            },
+        )])
+    }
+
+    #[test]
+    fn concrete_map_value_narrow_store_load_roundtrip() {
+        // direct map value pointers with B/H/W/DW accesses at the end of
+        // a 48-byte array value (#198, selftest write tests 9/10)
+        let cases: &[(MemSize, i16, i32, u64)] = &[
+            (MemSize::B, 47, 0xab, 0xab),
+            (MemSize::H, 46, 0x1234, 0x1234),
+            (MemSize::W, 44, 0x1234_5678, 0x1234_5678),
+            (MemSize::DW, 40, 0x1122_3344, 0x1122_3344),
+        ];
+        let maps = map_env_48();
+        for &(size, offset, imm, expected) in cases {
+            let program = [
+                BpfInsn::LdMapValue {
+                    dst: 1,
+                    fd: 1,
+                    offset: 0,
+                    key_size: 4,
+                    value_size: 48,
+                },
+                BpfInsn::LdImm64Second { imm_hi: 0 },
+                BpfInsn::MovImm { dst: 2, imm },
+                BpfInsn::StMem {
+                    src: 2,
+                    base: 1,
+                    offset,
+                    size,
+                },
+                BpfInsn::LdMem {
+                    dst: 3,
+                    base: 1,
+                    offset,
+                    size,
+                    sign_extend: false,
+                },
+                BpfInsn::MovReg { dst: 0, src: 3 },
+                BpfInsn::Exit,
+            ];
+            let run = run_concrete_with_maps(&program, &[], &ConcreteLimits::default(), &maps)
+                .expect("concrete run");
+            assert_eq!(run.outcomes.len(), 1, "{size:?} at offset {offset}");
+            assert_eq!(
+                run.outcomes[0].state.regs[0],
+                Some(ConcreteValue::Scalar(expected)),
+                "{size:?} at offset {offset}"
+            );
+        }
+    }
+
+    #[test]
+    fn concrete_map_value_store_imm_accepted() {
+        // ST_MEM DW imm at offset 0 through a direct map value pointer
+        // (selftest write test 1 shape, #198)
+        let program = [
+            BpfInsn::LdMapValue {
+                dst: 1,
+                fd: 1,
+                offset: 0,
+                key_size: 4,
+                value_size: 48,
+            },
+            BpfInsn::LdImm64Second { imm_hi: 0 },
+            BpfInsn::StMemImm {
+                imm: 4242,
+                base: 1,
+                offset: 0,
+                size: MemSize::DW,
+            },
+            BpfInsn::LdMem {
+                dst: 0,
+                base: 1,
+                offset: 0,
+                size: MemSize::DW,
+                sign_extend: false,
+            },
+            BpfInsn::Exit,
+        ];
+        let run = run_concrete_with_maps(&program, &[], &ConcreteLimits::default(), &map_env_48())
+            .expect("concrete run");
+        assert!(!run.inconclusive);
+        assert_eq!(run.outcomes.len(), 1);
+        assert_eq!(
+            run.outcomes[0].state.regs[0],
+            Some(ConcreteValue::Scalar(4242))
+        );
+    }
+
+    #[test]
+    fn concrete_map_value_byte_past_end_rejected() {
+        let mut state = ConcreteState::initial();
+        state.regs[0] = Some(ConcreteValue::MapPtr {
+            fd: 1,
+            index: Some(0),
+            offset: 0,
+        });
+        let maps = map_env_48();
+        let mut mem = MapMem::default();
+        let err = concrete_map_access(
+            0,
+            MapAccess::StoreImm { imm: 1 },
+            0,
+            48,
+            1,
+            &state,
+            &maps,
+            &mut mem,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ConcreteFailure::MapValueOutOfBounds { .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn concrete_map_value_misaligned_word_rejected() {
+        let mut state = ConcreteState::initial();
+        state.regs[0] = Some(ConcreteValue::MapPtr {
+            fd: 1,
+            index: Some(0),
+            offset: 0,
+        });
+        let maps = map_env_48();
+        let mut mem = MapMem::default();
+        let err = concrete_map_access(
+            0,
+            MapAccess::Load {
+                dst: 4,
+                sign_extend: false,
+            },
+            0,
+            1,
+            4,
+            &state,
+            &maps,
+            &mut mem,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ConcreteFailure::MisalignedMapValueAccess {
+                pc: 0,
+                offset: 1,
+                size: 4
+            }
+        );
+    }
+
+    #[test]
+    fn concrete_map_update_elem_visible_to_direct_load() {
+        let program = [
+            BpfInsn::LdMapFd {
+                dst: 1,
+                fd: 1,
+                key_size: 4,
+                value_size: 4,
+                map_type: 0,
+            },
+            BpfInsn::LdImm64Second { imm_hi: 0 },
+            BpfInsn::MovReg { dst: 2, src: 10 },
+            BpfInsn::AddImm { dst: 2, imm: -8 },
+            BpfInsn::MovImm { dst: 3, imm: 0 },
+            BpfInsn::StMem {
+                src: 3,
+                base: 10,
+                offset: -8,
+                size: MemSize::W,
+            },
+            BpfInsn::MovReg { dst: 3, src: 10 },
+            BpfInsn::AddImm { dst: 3, imm: -16 },
+            BpfInsn::MovImm {
+                dst: 4,
+                imm: 0xaa_bbccdd_u32 as i32,
+            },
+            BpfInsn::StMem {
+                src: 4,
+                base: 10,
+                offset: -16,
+                size: MemSize::W,
+            },
+            BpfInsn::MovImm { dst: 4, imm: 0 },
+            BpfInsn::Call { imm: 2 },
+            BpfInsn::LdMapValue {
+                dst: 1,
+                fd: 1,
+                offset: 0,
+                key_size: 4,
+                value_size: 4,
+            },
+            BpfInsn::LdImm64Second { imm_hi: 0 },
+            BpfInsn::LdMem {
+                dst: 0,
+                base: 1,
+                offset: 0,
+                size: MemSize::W,
+                sign_extend: false,
+            },
+            BpfInsn::Exit,
+        ];
+        let maps = HashMap::from([(
+            1,
+            MapInfo {
+                key_size: 4,
+                value_size: 4,
+                max_entries: 1,
+                ..MapInfo::default()
+            },
+        )]);
+        let run = run_concrete_with_maps(&program, &[], &ConcreteLimits::default(), &maps)
+            .expect("concrete run");
+        assert_eq!(run.outcomes.len(), 1);
+        assert_eq!(
+            run.outcomes[0].state.regs[0],
+            Some(ConcreteValue::Scalar(0xaa_bbccdd))
+        );
     }
 
     #[test]
