@@ -26,6 +26,7 @@
 // alive, which only makes cleaning and pruning more conservative — it can
 // never erase state that a later instruction actually reads.
 
+use crate::cfg::call_target;
 use crate::insn::BpfInsn;
 use crate::state::STACK_SLOTS;
 
@@ -130,9 +131,9 @@ fn subprog_entry_at(i: usize, program: &[BpfInsn]) -> Option<u32> {
     let mut starts = vec![0u32];
     for (pc, insn) in program.iter().enumerate() {
         if let BpfInsn::CallSub { offset } = insn {
-            let target = (pc as i32 + 1 + *offset) as u32;
-            if target as usize <= i && !starts.contains(&target) {
-                starts.push(target);
+            let target = call_target(pc as u32, *offset);
+            if target >= 0 && target as usize <= i && !starts.contains(&(target as u32)) {
+                starts.push(target as u32);
             }
         }
     }
@@ -331,11 +332,10 @@ fn static_successors(i: usize, program: &[BpfInsn]) -> Vec<usize> {
                 && let Some(start) = subprog_entry_at(i, program)
             {
                 for (pc, insn) in program.iter().enumerate() {
-                    if let BpfInsn::CallSub { offset } = insn {
-                        let target = (pc as i32 + 1 + *offset) as u32;
-                        if target == start {
-                            succ.push(pc + 1);
-                        }
+                    if let BpfInsn::CallSub { offset } = insn
+                        && call_target(pc as u32, *offset) == start as i64
+                    {
+                        succ.push(pc + 1);
                     }
                 }
             }
