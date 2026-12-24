@@ -512,12 +512,16 @@ impl Exec<'_> {
             match self.step(pc, insn) {
                 Ok(Step::Next(next)) => {
                     prev = Some(pc);
-                    // Both successors of a branch are pushed on the verifier
-                    // worklist and popped as fresh state instances, so the
-                    // kernel cleans each of them before checking anything at
-                    // that pc (the log prints `from <branch> to <target>`
-                    // followed by a state with the dead slots already gone).
-                    // Straight-line fall-through keeps the current instance.
+                    // The kernel cleans a state when it is delivered to a
+                    // basic-block start (`bpf_flow_deliver()`,
+                    // kernel/bpf/flow.c:1402): both successors of a branch, the
+                    // caller's return pc after a callee exit, and a subprogram
+                    // entry (the log prints `from <br> to <target>` followed by
+                    // a state with the dead slots already gone). Straight-line
+                    // fall-through keeps the current instance. `next` is the pc
+                    // the fresh state instance starts at, and liveness is judged
+                    // *before* that instruction, so a reload at `next` itself
+                    // counts as a fill (see `clean_dead_stack_slots`).
                     if insn.is_control_flow() {
                         self.clean_dead_stack_slots(next);
                     }
@@ -978,17 +982,30 @@ impl Exec<'_> {
 
     /// Drop spill provenance for stack slots the verifier no longer tracks.
     ///
-    /// The kernel cleans a state when it pops one off the worklist, which
-    /// happens at a branch target (the log prints `from <br> to <target>`
-    /// followed by a state whose dead slot markers are already gone) — not at
-    /// each straight-line instruction. `__clean_func_state()`
-    /// (kernel/bpf/states.c:230-259) then decides, per 4-byte half slot,
-    /// whether a future instruction can still bring the spilled value back
-    /// into a register. `bpf_stack_slot_filled()` (kernel/bpf/liveness.c:595)
-    /// is explicit that only an 8-byte load fills a pointer: "a load of less
-    /// than 8 bytes doesn't fill a pointer". A narrow read keeps the *bytes*
-    /// live but not the spilled pointer, so `bpf_is_spilled_reg()` goes false
-    /// and `check_stack_write_fixed_off()`'s partial-store check is skipped.
+    /// The kernel cleans a state when it is delivered to an instruction that
+    /// starts a basic block (`bpf_flow_deliver()`, kernel/bpf/flow.c:1402, and
+    /// `bpf_flow_is_bb_start()`: a branch target, the pc after a call, a
+    /// subprogram entry) — never on straight-line fall-through. The log prints
+    /// `from <br> to <target>` followed by a state whose dead slot markers are
+    /// already gone. `__clean_func_state()` (kernel/bpf/states.c:170-262) then
+    /// decides, per 4-byte half slot, whether a future instruction can still
+    /// bring the spilled value back into a register. `bpf_stack_slot_filled()`
+    /// (kernel/bpf/liveness.c:595) is explicit that only an 8-byte load fills a
+    /// pointer: "a load of less than 8 bytes doesn't fill a pointer". A narrow
+    /// read keeps the *bytes* live but not the spilled pointer, so
+    /// `bpf_is_spilled_reg()` goes false and `check_stack_write_fixed_off()`'s
+    /// partial-store check is skipped.
+    ///
+    /// `pc` is the instruction the cleaned state instance starts at: the branch
+    /// target, or the caller's return pc (`call pc + 1`) after a callee exit.
+    /// The kernel's liveness query is `FM_LIVE_BEFORE` / `FM_FILL_BEFORE`
+    /// ("stack slots that may be read by this insn and its successors",
+    /// kernel/bpf/liveness.c:21-27), so it includes the instruction at `pc`
+    /// itself: a reload at `pc` keeps the slot alive (`load_pc >= pc`). The
+    /// caller frame is judged against its own continuation (`call pc + 1`),
+    /// never against the callee entry pc; a caller that reloads the slot right
+    /// after the return would otherwise lose the spilled pointer and read it
+    /// back as a scalar (a G3 false positive).
     ///
     /// Modeling that distinction is what separates the programs the kernel
     /// rejects from the ones it accepts:
@@ -1014,9 +1031,12 @@ impl Exec<'_> {
             let Some(live_index) = top.checked_sub(slot + 1) else {
                 break;
             };
+            // `FM_FILL_BEFORE` at `pc` counts the instruction at `pc` itself:
+            // the state instance delivered to `pc` is still a spilled pointer
+            // when `pc` is the 8-byte reload.
             let refilled = full_loads
                 .get(live_index)
-                .is_some_and(|pcs| pcs.iter().any(|&load_pc| load_pc > pc));
+                .is_some_and(|pcs| pcs.iter().any(|&load_pc| load_pc >= pc));
             if !refilled {
                 frame_mem.slot_ptrs[slot] = None;
             }
@@ -4542,6 +4562,309 @@ mod tests {
             assert!(
                 matches!(status(&prog), RuntimeStatus::Violation(_)),
                 "an 8-byte load fills the pointer (kernel REJECTs)"
+            );
+        }
+
+        fn load_reg(dst: u8, base: u8, offset: i16, size: MemSize) -> BpfInsn {
+            BpfInsn::LdMem {
+                dst,
+                base,
+                offset,
+                size,
+                sign_extend: false,
+            }
+        }
+
+        fn call_sub(offset: i32) -> BpfInsn {
+            BpfInsn::CallSub { offset }
+        }
+
+        /// Spill the ctx pointer into fp-8, call a subprogram that never
+        /// touches the slot, and reload the slot at the return pc
+        /// (`call pc + 1`). The caller state instance resumes at that pc and
+        /// its liveness includes the reload itself, so the slot stays a
+        /// spilled pointer and reading through it is Clean. Judging the caller
+        /// frame against the callee entry pc (pc 7, after the reload) would
+        /// drop the provenance and turn the reload into a scalar (G3 false
+        /// positive).
+        fn call_reload_after_return_prog() -> Vec<BpfInsn> {
+            vec![
+                BpfInsn::MovReg { dst: 6, src: 1 }, // 0: r6 = ctx
+                spill_ctx_at(-8),                   // 1: spill
+                call_sub(4),                        // 2 -> 7
+                load_reg(1, 10, -8, MemSize::DW),   // 3: reload at the return pc
+                load_reg(0, 1, 0, MemSize::W),      // 4: dereference ctx
+                exit(),                             // 5
+                exit(),                             // 6 (unused)
+                BpfInsn::MovImm { dst: 0, imm: 0 }, // 7: callee, slot untouched
+                exit(),                             // 8
+            ]
+        }
+
+        /// Same shape with the branch the campaign mutants have: the caller
+        /// branches right after the call and the branch target is the 8-byte
+        /// reload (`if r0 == 0 goto exit; r1 = *(u64 *)(r10-8); ...`).
+        fn call_branch_reload_prog() -> Vec<BpfInsn> {
+            vec![
+                BpfInsn::MovReg { dst: 6, src: 1 }, // 0
+                spill_ctx_at(-8),                   // 1
+                call_sub(5),                        // 2 -> 8
+                BpfInsn::JeqImm {
+                    dst: 0,
+                    imm: 0,
+                    offset: 2,
+                }, // 3 -> 6; r0 = 1 so the fall-through (pc 4) is taken
+                load_reg(1, 10, -8, MemSize::DW),   // 4: reload at the branch target
+                load_reg(0, 1, 0, MemSize::W),      // 5: dereference ctx
+                exit(),                             // 6
+                exit(),                             // 7 (unused)
+                BpfInsn::MovImm { dst: 0, imm: 1 }, // 8: callee returns 1
+                exit(),                             // 9
+            ]
+        }
+
+        /// The selftest `calls.c` campaign mutant shape
+        /// (`G3|pc=5|insn=[r4#] = u32 #`): the callee reads the packet
+        /// `data`/`data_end` ctx fields, spills the packet pointer into the
+        /// caller's fp-8 through the stack pointer the caller passed in r4,
+        /// and the caller branches then reloads fp-8 and stores through it.
+        fn campaign_calls_mutant_prog() -> Vec<BpfInsn> {
+            vec![
+                BpfInsn::MovReg { dst: 4, src: 10 }, // 0: r4 = fp
+                BpfInsn::AddImm { dst: 4, imm: -8 }, // 1: r4 = fp-8
+                call_sub(4),                         // 2 -> 7
+                BpfInsn::JeqImm {
+                    dst: 0,
+                    imm: 0,
+                    offset: 2,
+                }, // 3 -> 6
+                load_reg(4, 10, -8, MemSize::DW),    // 4: r4 = *(u64 *)(r10-8)
+                BpfInsn::StMemImm {
+                    imm: 0,
+                    base: 4,
+                    offset: 0,
+                    size: MemSize::W,
+                }, // 5: store through r4
+                exit(),                              // 6
+                // callee at 7
+                load_reg(2, 1, 76, MemSize::W), // 7: r2 = data (packet ptr)
+                load_reg(3, 1, 80, MemSize::W), // 8: r3 = data_end
+                BpfInsn::MovReg { dst: 0, src: 2 }, // 9
+                BpfInsn::AddImm { dst: 0, imm: 8 }, // 10
+                BpfInsn::StMem {
+                    src: 2,
+                    base: 4,
+                    offset: 0,
+                    size: MemSize::DW,
+                }, // 11: spill the packet pointer into the caller's fp-8
+                BpfInsn::MovImm { dst: 5, imm: 0 }, // 12
+                BpfInsn::Jgt {
+                    dst: 0,
+                    src: 3,
+                    offset: 2,
+                }, // 13 -> 16
+                BpfInsn::MovImm { dst: 5, imm: 1 }, // 14
+                BpfInsn::StMemImm {
+                    imm: 0,
+                    base: 2,
+                    offset: 0,
+                    size: MemSize::W,
+                }, // 15: packet store
+                BpfInsn::MovReg { dst: 0, src: 5 }, // 16
+                exit(),                         // 17
+            ]
+        }
+
+        /// Partial 4-byte store into the slot at the return pc, with no 8-byte
+        /// reload at or after it. The caller state instance at `call pc + 1`
+        /// is cleaned like a branch target: the slot is dead, loses its
+        /// spilled-pointer metadata, and the partial store is accepted (the
+        /// same rule the branch-reached shapes follow).
+        fn call_partial_store_no_reload_prog() -> Vec<BpfInsn> {
+            vec![
+                BpfInsn::MovReg { dst: 6, src: 1 }, // 0
+                spill_ctx_at(-8),                   // 1
+                call_sub(4),                        // 2 -> 7
+                partial_store_at(-8),               // 3: partial store at return pc
+                BpfInsn::MovImm { dst: 0, imm: 0 }, // 4
+                exit(),                             // 5
+                exit(),                             // 6 (unused)
+                BpfInsn::MovImm { dst: 0, imm: 0 }, // 7: callee
+                exit(),                             // 8
+            ]
+        }
+
+        /// Same, with an 8-byte reload after the partial store: the fill keeps
+        /// the slot a spilled pointer across the call edge, so the partial
+        /// store is still rejected (the partial-store rule is intact).
+        fn call_partial_store_with_reload_prog() -> Vec<BpfInsn> {
+            vec![
+                BpfInsn::MovReg { dst: 6, src: 1 }, // 0
+                spill_ctx_at(-8),                   // 1
+                call_sub(5),                        // 2 -> 8
+                partial_store_at(-8),               // 3: partial store
+                load_reg(6, 10, -8, MemSize::DW),   // 4: 8-byte reload
+                BpfInsn::MovImm { dst: 0, imm: 0 }, // 5
+                exit(),                             // 6
+                exit(),                             // 7 (unused)
+                BpfInsn::MovImm { dst: 0, imm: 0 }, // 8: callee
+                exit(),                             // 9
+            ]
+        }
+
+        /// The return pc starts a fresh state instance, so a spill made there
+        /// and the partial store that follows it (same instance) are still
+        /// rejected: cleaning on the call edge never touches slots written
+        /// after the return.
+        fn spill_after_call_straight_line_partial_store_prog() -> Vec<BpfInsn> {
+            vec![
+                BpfInsn::MovReg { dst: 6, src: 1 }, // 0
+                call_sub(4),                        // 1 -> 6
+                spill_ctx_at(-8),                   // 2: spill at the return pc
+                partial_store_at(-8),               // 3: same instance, no branch
+                BpfInsn::MovImm { dst: 0, imm: 0 }, // 4
+                exit(),                             // 5
+                BpfInsn::MovImm { dst: 0, imm: 0 }, // 6: callee
+                exit(),                             // 7
+            ]
+        }
+
+        /// A subprogram's own spill/branch/reload uses the callee's own flow:
+        /// the callee frame is cleaned with the callee's pcs, and a reload at
+        /// the branch target keeps the spilled pointer (Clean, no G3).
+        fn callee_own_spill_branch_reload_prog() -> Vec<BpfInsn> {
+            vec![
+                call_sub(1),                        // 0 -> 2
+                exit(),                             // 1: main exit after the call returns
+                BpfInsn::MovReg { dst: 6, src: 1 }, // 2: callee entry, r1 = ctx
+                spill_ctx_at(-8),                   // 3: spill into callee fp-8
+                BpfInsn::MovImm { dst: 0, imm: 1 }, // 4
+                BpfInsn::JeqImm {
+                    dst: 0,
+                    imm: 0,
+                    offset: 2,
+                }, // 5 -> 8; r0 = 1 so fall through to 6
+                load_reg(1, 10, -8, MemSize::DW),   // 6: reload at the branch target
+                load_reg(0, 1, 0, MemSize::W),      // 7: dereference ctx
+                exit(),                             // 8
+                BpfInsn::MovImm { dst: 0, imm: 0 }, // 9 (unused branch target)
+                exit(),                             // 10
+            ]
+        }
+
+        /// A subprogram's own straight-line spill then partial store is still
+        /// a violation (the callee frame follows the same liveness rule).
+        fn callee_own_spill_straight_line_partial_store_prog() -> Vec<BpfInsn> {
+            vec![
+                call_sub(1),                        // 0 -> 2
+                exit(),                             // 1
+                BpfInsn::MovReg { dst: 6, src: 1 }, // 2
+                spill_ctx_at(-8),                   // 3
+                BpfInsn::MovImm { dst: 0, imm: 0 }, // 4
+                partial_store_at(-8),               // 5
+                exit(),                             // 6
+            ]
+        }
+
+        /// The callee frame's liveness is applied with the callee's own flow:
+        /// a branch target with no 8-byte fill clears the callee's own spill
+        /// provenance, so the partial store is accepted.
+        fn callee_own_spill_branch_partial_store_prog() -> Vec<BpfInsn> {
+            vec![
+                call_sub(1),                        // 0 -> 2
+                exit(),                             // 1
+                BpfInsn::MovReg { dst: 6, src: 1 }, // 2
+                spill_ctx_at(-8),                   // 3
+                BpfInsn::MovImm { dst: 0, imm: 1 }, // 4
+                BpfInsn::JeqImm {
+                    dst: 0,
+                    imm: 0,
+                    offset: 1,
+                }, // 5 -> 7; r0 = 1 so fall through to 6
+                BpfInsn::MovImm { dst: 0, imm: 0 }, // 6: new state instance, no fill
+                partial_store_at(-8),               // 7
+                exit(),                             // 8
+            ]
+        }
+
+        #[test]
+        fn call_edge_reload_after_return_keeps_the_spilled_pointer() {
+            let prog = call_reload_after_return_prog();
+            assert!(
+                matches!(status(&prog), RuntimeStatus::Clean),
+                "the caller reloads the slot it spilled before the call"
+            );
+        }
+
+        #[test]
+        fn call_edge_branch_reload_keeps_the_spilled_pointer() {
+            let prog = call_branch_reload_prog();
+            assert!(
+                matches!(status(&prog), RuntimeStatus::Clean),
+                "a reload at the branch target after the call keeps the pointer"
+            );
+        }
+
+        #[test]
+        fn campaign_calls_mutant_reload_is_not_a_scalar() {
+            let prog = campaign_calls_mutant_prog();
+            assert!(
+                matches!(status(&prog), RuntimeStatus::Clean),
+                "kernel ACCEPTs the calls.c mutant; the reload is a packet pointer"
+            );
+        }
+
+        #[test]
+        fn call_edge_partial_store_without_reload_is_clean() {
+            let prog = call_partial_store_no_reload_prog();
+            assert!(
+                matches!(status(&prog), RuntimeStatus::Clean),
+                "no 8-byte fill after the call edge: the slot is dead"
+            );
+        }
+
+        #[test]
+        fn call_edge_partial_store_with_reload_is_a_violation() {
+            let prog = call_partial_store_with_reload_prog();
+            assert!(
+                matches!(status(&prog), RuntimeStatus::Violation(_)),
+                "an 8-byte reload keeps the spilled pointer, so the partial store is rejected"
+            );
+        }
+
+        #[test]
+        fn spill_after_call_straight_line_partial_store_is_a_violation() {
+            let prog = spill_after_call_straight_line_partial_store_prog();
+            assert!(
+                matches!(status(&prog), RuntimeStatus::Violation(_)),
+                "same state instance: the partial store corrupts the spill"
+            );
+        }
+
+        #[test]
+        fn callee_own_spill_branch_reload_keeps_the_spilled_pointer() {
+            let prog = callee_own_spill_branch_reload_prog();
+            assert!(
+                matches!(status(&prog), RuntimeStatus::Clean),
+                "the callee reloads its own spill at a branch target"
+            );
+        }
+
+        #[test]
+        fn callee_own_spill_straight_line_partial_store_is_a_violation() {
+            let prog = callee_own_spill_straight_line_partial_store_prog();
+            assert!(
+                matches!(status(&prog), RuntimeStatus::Violation(_)),
+                "the callee frame follows the same straight-line rule"
+            );
+        }
+
+        #[test]
+        fn callee_own_spill_branch_partial_store_is_clean() {
+            let prog = callee_own_spill_branch_partial_store_prog();
+            assert!(
+                matches!(status(&prog), RuntimeStatus::Clean),
+                "the callee frame's liveness uses the callee's own flow"
             );
         }
     }
