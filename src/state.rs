@@ -362,9 +362,9 @@ pub(crate) const MAX_REFS: usize = 8;
 
 /// The base of the reference id space: the kernel allocates every id
 /// (pointer ids, dynptr ids, reference ids) from one global counter,
-/// so the mini's pc-derived ids (small) must never collide with the
-/// reference ids — they live in a disjoint high space (#101 review
-/// fix).
+/// so the mini's per-execution ids (small, from [`VerifierState::id_gen`])
+/// must never collide with the reference ids — they live in a disjoint
+/// high space (#101 review fix).
 pub(crate) const REF_ID_BASE: u32 = 0x1000_0000;
 
 impl std::fmt::Display for RegState {
@@ -588,6 +588,14 @@ pub(crate) struct VerifierState {
     /// Part of the kernel state equality so a returning and an
     /// unwinding path are never pruned into one another.
     pub(crate) unwound: bool,
+    /// Per-verification identity counter (kernel `env->id_gen`): every
+    /// execution of an instruction that allocates a pointer/scalar
+    /// identity takes the next value, so repeated executions of the same
+    /// pc (a loop iteration or a shared subprogram called more than
+    /// once) never share an id (#200). Not part of the state equality —
+    /// the idmap in `state_eq.rs` compares the id relationships, like
+    /// the kernel's `check_ids`.
+    pub(crate) id_gen: u32,
 }
 
 impl VerifierState {
@@ -611,7 +619,20 @@ impl VerifierState {
             refs_cnt: 0,
             prog_type,
             unwound: false,
+            id_gen: 0,
         }
+    }
+
+    /// Allocate a fresh identity for a pointer or linked scalar (the
+    /// kernel's `env->id_gen` / `bpf_new_id`): the counter starts at 0
+    /// (id 0 means "no id") and pre-increments, so every execution of
+    /// the allocating instruction gets a distinct nonzero id (#200).
+    pub(crate) fn alloc_id(&mut self) -> u32 {
+        self.id_gen = self.id_gen.wrapping_add(1);
+        if self.id_gen == 0 {
+            self.id_gen = 1;
+        }
+        self.id_gen
     }
 
     /// Enter a subprogram call (#100): save the current frame and set

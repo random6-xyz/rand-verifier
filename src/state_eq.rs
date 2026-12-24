@@ -436,8 +436,21 @@ pub(crate) fn stacksafe(
             // both slots are fully spills: the spilled registers must
             // be comparable (kernel: "check that stored pointers types
             // are the same as well")
-            if o == StackByte::Dynptr && old.dynptr[spi] != new.dynptr[spi] {
-                return false;
+            if o == StackByte::Dynptr {
+                // dynptr metadata: same size, and the dynptr identity
+                // related through the idmap — the kernel renumbers ids
+                // at join points, so two dynptrs created by different
+                // loop iterations or subprogram calls compare equal
+                // (#200)
+                match (old.dynptr[spi], new.dynptr[spi]) {
+                    (Some(a), Some(b)) => {
+                        if a.size != b.size || !check_ids(idmap, a.id, b.id) {
+                            return false;
+                        }
+                    }
+                    (None, None) => {}
+                    _ => return false,
+                }
             }
             if o == StackByte::Spill {
                 let Some(old_spilled) = old.spilled[spi].as_ref() else {
@@ -943,6 +956,113 @@ mod tests {
         assert!(regsafe(
             &unk.regs[1],
             &narrow.regs[1],
+            ExactLevel::NotExact,
+            &mut IdMap::default()
+        ));
+    }
+
+    #[test]
+    fn idmap_equates_fresh_ids_across_iterations() {
+        // #200: each execution of map_lookup_elem allocates a fresh id;
+        // two states that differ only in the concrete id numbers still
+        // compare equal through the idmap (kernel check_ids), so a loop
+        // that allocates a new id per iteration converges.
+        let mut old = VerifierState::initial();
+        old.regs[0] = RegState::PtrToMapValueOrNull {
+            value_size: 8,
+            id: 1,
+        };
+        spill_slot(
+            &mut old,
+            1,
+            RegState::PtrToMapValueOrNull {
+                value_size: 8,
+                id: 1,
+            },
+        );
+        let mut new = VerifierState::initial();
+        new.regs[0] = RegState::PtrToMapValueOrNull {
+            value_size: 8,
+            id: 7,
+        };
+        spill_slot(
+            &mut new,
+            1,
+            RegState::PtrToMapValueOrNull {
+                value_size: 8,
+                id: 7,
+            },
+        );
+        assert!(regsafe(
+            &old.regs[0],
+            &new.regs[0],
+            ExactLevel::NotExact,
+            &mut IdMap::default()
+        ));
+        let mut idmap = IdMap::default();
+        assert!(regsafe(
+            &old.regs[0],
+            &new.regs[0],
+            ExactLevel::NotExact,
+            &mut idmap
+        ));
+        assert!(stacksafe(
+            &old.stack,
+            &new.stack,
+            ExactLevel::NotExact,
+            &mut idmap
+        ));
+        // an old id must map consistently: two aliases sharing id 1 in
+        // old cannot map to two different ids in new
+        let mut broken = VerifierState::initial();
+        broken.regs[0] = RegState::PtrToMapValueOrNull {
+            value_size: 8,
+            id: 7,
+        };
+        spill_slot(
+            &mut broken,
+            1,
+            RegState::PtrToMapValueOrNull {
+                value_size: 8,
+                id: 8,
+            },
+        );
+        let mut idmap = IdMap::default();
+        assert!(regsafe(
+            &old.regs[0],
+            &broken.regs[0],
+            ExactLevel::NotExact,
+            &mut idmap
+        ));
+        assert!(!stacksafe(
+            &old.stack,
+            &broken.stack,
+            ExactLevel::NotExact,
+            &mut idmap
+        ));
+
+        // dynptr ids are compared through the same idmap
+        let mut old_d = VerifierState::initial();
+        for b in old_d.stack.bytes[16..32].iter_mut() {
+            *b = StackByte::Dynptr;
+        }
+        old_d.stack.dynptr[3] = Some(crate::state::DynptrState { size: 8, id: 1 });
+        let mut new_d = VerifierState::initial();
+        for b in new_d.stack.bytes[16..32].iter_mut() {
+            *b = StackByte::Dynptr;
+        }
+        new_d.stack.dynptr[3] = Some(crate::state::DynptrState { size: 8, id: 9 });
+        assert!(stacksafe(
+            &old_d.stack,
+            &new_d.stack,
+            ExactLevel::NotExact,
+            &mut IdMap::default()
+        ));
+        // a different dynptr size is not equivalent
+        new_d.stack.dynptr[3] = Some(crate::state::DynptrState { size: 16, id: 9 });
+        assert!(!stacksafe(
+            &old_d.stack,
+            &new_d.stack,
             ExactLevel::NotExact,
             &mut IdMap::default()
         ));
