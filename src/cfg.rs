@@ -185,7 +185,7 @@ fn frame_subprog_entry(
     let return_pc = if frameno == state.curframe {
         state.ret_pc
     } else {
-        state.saved.get(frameno as usize)?.as_ref()?.ret_pc
+        state.saved.get(frameno as usize)?.ret_pc
     };
     let call_pc = return_pc.checked_sub(1)?;
     let BpfInsn::CallSub { offset } = insns.get(call_pc as usize)? else {

@@ -784,7 +784,7 @@ fn verify_mini_core(
 
         let live_regs = liveness.live_regs_before(pc);
         let live_stack = liveness.live_stack_before(pc);
-        let mut cleaned = item.state;
+        let mut cleaned = item.state.clone();
         clean_state(&mut cleaned, live_regs, live_stack);
 
         // ── is_state_visited (kernel/bpf/states.c) ────────────────────
@@ -879,7 +879,7 @@ fn verify_mini_core(
                 // and counts the pushed successors below
                 let cp_idx = checkpoints.len();
                 checkpoints.push(Checkpoint {
-                    state: cleaned,
+                    state: cleaned.clone(),
                     parent: item.last_cp,
                     branches: 0,
                     hit_cnt: 0,

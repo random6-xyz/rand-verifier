@@ -58,7 +58,7 @@ pub(crate) fn step(
         // same bits: -1 is -1 signed and u64::MAX unsigned, #40)
         BpfInsn::MovImm { dst, imm } => {
             check_reg(pc, *dst)?;
-            let mut next = *state;
+            let mut next = state.clone();
             next.regs[*dst as usize] = RegState::Scalar(ScalarBounds::constant(*imm as i64));
             Ok(next)
         }
@@ -66,7 +66,7 @@ pub(crate) fn step(
         // cleared (kernel: `wDST = IMM` / `wDST = wSRC`)
         BpfInsn::Mov32Imm { dst, imm } => {
             check_reg(pc, *dst)?;
-            let mut next = *state;
+            let mut next = state.clone();
             next.regs[*dst as usize] =
                 RegState::Scalar(ScalarBounds::from_signed(0, *imm as u32 as i64));
             Ok(next)
@@ -79,7 +79,7 @@ pub(crate) fn step(
             } else {
                 ScalarBounds::from_signed(0, u32::MAX as i64)
             };
-            let mut next = *state;
+            let mut next = state.clone();
             next.regs[*dst as usize] = RegState::Scalar(bounds);
             Ok(next)
         }
@@ -88,7 +88,7 @@ pub(crate) fn step(
         // the access width; only packet-capable program types may use it
         BpfInsn::LdAbs { size, .. } => {
             check_legacy_packet_load(pc, state)?;
-            let mut next = *state;
+            let mut next = state.clone();
             // the kernel's check_ld_abs clears the caller-saved
             // registers (the runtime helper may clobber them)
             for r in 1..=5 {
@@ -100,7 +100,7 @@ pub(crate) fn step(
         BpfInsn::LdInd { src, size, .. } => {
             check_legacy_packet_load(pc, state)?;
             let _ = read_scalar(pc, state, *src)?;
-            let mut next = *state;
+            let mut next = state.clone();
             for r in 1..=5 {
                 next.regs[r] = RegState::Uninit;
             }
@@ -181,7 +181,7 @@ pub(crate) fn step(
                         let _ = stack_read(pc, *dst, state, *offset, *size, false)?;
                         RegState::Scalar(scalar_for_width(size.bytes() as u32, false))
                     };
-                    let mut next = *state;
+                    let mut next = state.clone();
                     if frameno != next.curframe {
                         return Err(VerificationFailure::new(
                             pc,
@@ -200,7 +200,7 @@ pub(crate) fn step(
                 }
                 RegState::PtrToMapValue { .. } => {
                     map_value_access_check(pc, *dst, base_state, *offset)?;
-                    let mut next = *state;
+                    let mut next = state.clone();
                     store_old(
                         &mut next,
                         RegState::Scalar(scalar_for_width(size.bytes() as u32, false)),
@@ -221,7 +221,7 @@ pub(crate) fn step(
         BpfInsn::MovReg { dst, src } => {
             check_reg(pc, *dst)?;
             let src_state = read_reg(pc, state, *src)?;
-            let mut next = *state;
+            let mut next = state.clone();
             // the kernel's assign_scalar_id_before_mov (#99): a
             // non-constant scalar without a link id gets a fresh one
             // before the copy, and BOTH registers carry it, so they
@@ -243,7 +243,7 @@ pub(crate) fn step(
         // BPF-to-BPF call: save the current frame and enter the
         // subprogram with R1..R5 as arguments (#100)
         BpfInsn::CallSub { .. } => {
-            let mut next = *state;
+            let mut next = state.clone();
             next.call_subprog(pc + 1)
                 .map_err(|msg| VerificationFailure::new(pc, msg.to_string()))?;
             Ok(next)
@@ -286,7 +286,7 @@ pub(crate) fn step(
         // the second-slot marker are handled below.
         BpfInsn::LdImm64 { dst, imm } => {
             check_reg(pc, *dst)?;
-            let mut next = *state;
+            let mut next = state.clone();
             next.regs[*dst as usize] = RegState::Scalar(ScalarBounds::constant(*imm as i64));
             Ok(next)
         }
@@ -300,7 +300,7 @@ pub(crate) fn step(
             ..
         } => {
             check_reg(pc, *dst)?;
-            let mut next = *state;
+            let mut next = state.clone();
             next.regs[*dst as usize] = RegState::PtrToMap {
                 key_size: *key_size,
                 value_size: *value_size,
@@ -317,7 +317,7 @@ pub(crate) fn step(
             ..
         } => {
             check_reg(pc, *dst)?;
-            let mut next = *state;
+            let mut next = state.clone();
             next.regs[*dst as usize] = RegState::PtrToMapValue {
                 min_offset: *offset as i32,
                 max_offset: *offset as i32,
@@ -329,7 +329,7 @@ pub(crate) fn step(
         }
         // the second slot of an ldimm64 is transparent — it never
         // carries state (jumps into it are rejected by the CFG checks)
-        BpfInsn::LdImm64Second { .. } => Ok(*state),
+        BpfInsn::LdImm64Second { .. } => Ok(state.clone()),
         BpfInsn::AddReg { dst, src } => alu_reg(pc, state, *dst, *src, AluOp::Add, AluWidth::W64),
         BpfInsn::SubImm { dst, imm } => alu_imm(pc, state, *dst, *imm, AluOp::Sub, AluWidth::W64),
         BpfInsn::SubReg { dst, src } => alu_reg(pc, state, *dst, *src, AluOp::Sub, AluWidth::W64),
@@ -419,12 +419,12 @@ pub(crate) fn step(
             if let RegState::PtrToCtx { off: base_off } = state.regs[*base as usize] {
                 let off = base_off.saturating_add(*offset as i32);
                 let loaded = ctx_read(pc, state.prog_type, off, *size, *sign_extend)?;
-                let mut next = *state;
+                let mut next = state.clone();
                 next.regs[*dst as usize] = loaded;
                 return Ok(next);
             }
             let loaded = stack_read(pc, *base, state, *offset, *size, *sign_extend)?;
-            let mut next = *state;
+            let mut next = state.clone();
             next.regs[*dst as usize] = loaded;
             Ok(next)
         }
@@ -458,7 +458,7 @@ pub(crate) fn step(
                     "arg#0: ringbuf_reserve requires a RINGBUF map",
                 ));
             }
-            let mut next = *state;
+            let mut next = state.clone();
             // acquire helpers: push a fresh reference and return the
             // nullable pointer (kernel acquire_reference_state +
             // RET_PTR_TO_MEM_OR_NULL, #101)
@@ -596,7 +596,7 @@ fn mul_imm(
     } else {
         ScalarBounds::unknown()
     };
-    let mut next = *state;
+    let mut next = state.clone();
     next.regs[dst as usize] = RegState::Scalar(bounds);
     Ok(next)
 }
@@ -626,7 +626,7 @@ fn mul_reg(
     } else {
         ScalarBounds::unknown()
     };
-    let mut next = *state;
+    let mut next = state.clone();
     next.regs[dst as usize] = RegState::Scalar(bounds);
     Ok(next)
 }
@@ -656,7 +656,7 @@ fn alu_neg(
     } else {
         ScalarBounds::unknown()
     };
-    let mut next = *state;
+    let mut next = state.clone();
     next.regs[dst as usize] = RegState::Scalar(bounds);
     Ok(next)
 }
@@ -686,7 +686,7 @@ fn alu_imm(
     match dst_state {
         RegState::Scalar(d) => {
             let next_bounds = apply_alu(op, width, d, ScalarBounds::constant(imm as i64));
-            let mut next = *state;
+            let mut next = state.clone();
             next.regs[dst as usize] = RegState::Scalar(next_bounds);
             Ok(next)
         }
@@ -718,7 +718,7 @@ fn alu_imm(
             // any later access
             let new_min = min_offset.saturating_add(imm);
             let new_max = max_offset.saturating_add(imm);
-            let mut next = *state;
+            let mut next = state.clone();
             next.regs[dst as usize] = RegState::PtrToStack {
                 min_offset: new_min,
                 max_offset: new_max,
@@ -739,7 +739,7 @@ fn alu_imm(
             }
             check_sane_addend(pc, "ctx", ScalarBounds::constant(imm as i64))?;
             let delta = if op == AluOp::Add { imm } else { -imm };
-            let mut next = *state;
+            let mut next = state.clone();
             next.regs[dst as usize] = RegState::PtrToCtx {
                 off: off.saturating_add(delta),
             };
@@ -770,7 +770,7 @@ fn alu_imm(
             }
             check_sane_addend(pc, "map_value", ScalarBounds::constant(imm as i64))?;
             check_sane_result_offset(pc, "map_value", min_offset as i64 + imm as i64)?;
-            let mut next = *state;
+            let mut next = state.clone();
             next.regs[dst as usize] = RegState::PtrToMapValue {
                 min_offset: min_offset.saturating_add(imm),
                 max_offset: max_offset.saturating_add(imm),
@@ -917,7 +917,7 @@ fn alu_reg(
         } else {
             -(s.smin as i32)
         };
-        let mut next = *state;
+        let mut next = state.clone();
         next.regs[dst as usize] = RegState::PtrToCtx {
             off: off.saturating_add(delta),
         };
@@ -997,7 +997,7 @@ fn alu_reg(
                     "arithmetic on a context pointer with a variable addend is not allowed",
                 ));
             }
-            let mut next = *state;
+            let mut next = state.clone();
             next.regs[dst as usize] = RegState::PtrToCtx {
                 off: off.saturating_add(d.smin as i32),
             };
@@ -1010,7 +1010,7 @@ fn alu_reg(
         let s = read_scalar(pc, state, src)?;
         apply_alu(op, width, d, s)
     };
-    let mut next = *state;
+    let mut next = state.clone();
     next.regs[dst as usize] = RegState::Scalar(next_bounds);
     Ok(next)
 }
@@ -1227,7 +1227,7 @@ fn invalidate_reference_aliases_in_frame(
 
 fn invalidate_reference_aliases(state: &mut VerifierState, id: u32) {
     invalidate_reference_aliases_in_frame(&mut state.regs, &mut state.stack, id);
-    for frame in state.saved.iter_mut().flatten() {
+    for frame in std::sync::Arc::make_mut(&mut state.saved).iter_mut() {
         invalidate_reference_aliases_in_frame(&mut frame.regs, &mut frame.stack, id);
     }
 }
@@ -1429,7 +1429,7 @@ fn kfunc_call(
         ));
     };
     crate::helper::check_call_args(pc, proto.args, state)?;
-    let mut next = *state;
+    let mut next = state.clone();
     if proto.acquires_ref {
         if next.refs_cnt as usize >= crate::state::MAX_REFS {
             return Err(VerificationFailure::new(
@@ -2051,10 +2051,7 @@ fn frame_stack(state: &VerifierState, frameno: u8) -> &StackState {
     if frameno == state.curframe {
         &state.stack
     } else {
-        &state.saved[frameno as usize]
-            .as_ref()
-            .expect("a stack pointer always targets an active frame")
-            .stack
+        &state.saved[frameno as usize].stack
     }
 }
 
@@ -2062,10 +2059,7 @@ fn frame_stack_mut(state: &mut VerifierState, frameno: u8) -> &mut StackState {
     if frameno == state.curframe {
         &mut state.stack
     } else {
-        &mut state.saved[frameno as usize]
-            .as_mut()
-            .expect("a stack pointer always targets an active frame")
-            .stack
+        &mut std::sync::Arc::make_mut(&mut state.saved)[frameno as usize].stack
     }
 }
 
@@ -2139,7 +2133,7 @@ fn stack_write(
                 ));
             }
             let (lo, hi) = stack_byte_range(min_off, max_off);
-            let mut next = *state;
+            let mut next = state.clone();
             // a write covering a dynptr slot destroys the dynptr and
             // invalidates every slice derived from it (kernel
             // destroy_if_dynptr_stack_slot + the parent_id cascade,
@@ -2320,7 +2314,7 @@ fn stack_write(
         RegState::PtrToMapValue { .. } => {
             map_value_access_check(pc, base, base_state, offset)?;
             memory_store_scalar(pc, state, src, imm, "map value")?;
-            Ok(*state)
+            Ok(state.clone())
         }
         // stores into a referenced memory buffer stay within the
         // buffer's range (#101)
@@ -2338,7 +2332,7 @@ fn stack_write(
                 size.bytes() as i64,
             )?;
             memory_store_scalar(pc, state, src, imm, "referenced memory")?;
-            Ok(*state)
+            Ok(state.clone())
         }
         _ => Err(non_stack_base_error(pc, base, "store")),
     }
@@ -2525,7 +2519,7 @@ fn add_scalar_to_stack_ptr(
     } else {
         ALIGN_UNKNOWN
     };
-    let mut next = *state;
+    let mut next = state.clone();
     next.regs[dst as usize] = RegState::PtrToStack {
         min_offset: new_min,
         max_offset: new_max,
@@ -2575,7 +2569,7 @@ fn add_scalar_to_map_value_ptr(
     } else {
         ALIGN_UNKNOWN
     };
-    let mut next = *state;
+    let mut next = state.clone();
     next.regs[dst as usize] = RegState::PtrToMapValue {
         min_offset: new_min,
         max_offset: new_max,
@@ -3630,12 +3624,12 @@ pub(crate) fn successors(
         // an unwind_exit of a subprogram is expanded by the path
         // drivers (which own the frame return + unwind bit), like Exit
         BpfInsn::UnwindExit => Ok(vec![]),
-        BpfInsn::Jmp { offset } => Ok(vec![(branch_target(pc, *offset), *state)]),
+        BpfInsn::Jmp { offset } => Ok(vec![(branch_target(pc, *offset), state.clone())]),
         // a subprogram call falls into the callee (the caller's
         // continuation is the return address, tracked by the mini's
         // ret_pc, #100)
         BpfInsn::CallSub { offset } => {
-            let mut callee = *state;
+            let mut callee = state.clone();
             callee
                 .call_subprog(pc + 1)
                 .map_err(|msg| VerificationFailure::new(pc, msg.to_string()))?;
@@ -3712,8 +3706,8 @@ pub(crate) fn successors(
         BpfInsn::JsetImm { dst, imm, offset } => {
             let d = read_scalar(pc, state, *dst)?;
             match jset_verdict(d, ScalarBounds::constant(*imm as i64)) {
-                Some(true) => Ok(vec![(branch_target(pc, *offset), *state)]),
-                Some(false) => Ok(vec![(pc + 1, *state)]),
+                Some(true) => Ok(vec![(branch_target(pc, *offset), state.clone())]),
+                Some(false) => Ok(vec![(pc + 1, state.clone())]),
                 None => {
                     // the kernel refines both sides: a single-bit true
                     // test sets the bit, and the not-taken side clears
@@ -3757,7 +3751,7 @@ fn unwind_goto_successors(
     offset: i16,
     state: &VerifierState,
 ) -> Result<Vec<(u32, VerifierState)>, VerificationFailure> {
-    let mut next_state = *state;
+    let mut next_state = state.clone();
     if state.unwound {
         next_state.unwound = false;
         Ok(vec![(branch_target(pc, offset), next_state)])
@@ -3775,9 +3769,12 @@ fn branch_or_both(
     state: &VerifierState,
 ) -> Result<Vec<(u32, VerifierState)>, VerificationFailure> {
     Ok(match taken {
-        Some(true) => vec![(branch_target(pc, offset), *state)],
-        Some(false) => vec![(pc + 1, *state)],
-        None => vec![(branch_target(pc, offset), *state), (pc + 1, *state)],
+        Some(true) => vec![(branch_target(pc, offset), state.clone())],
+        Some(false) => vec![(pc + 1, state.clone())],
+        None => vec![
+            (branch_target(pc, offset), state.clone()),
+            (pc + 1, state.clone()),
+        ],
     })
 }
 
@@ -3808,7 +3805,7 @@ fn jset_verdict(dst: ScalarBounds, src: ScalarBounds) -> Option<bool> {
 /// The fall-through refinement of `jset dst, IMM` (the test is false, so
 /// every bit of `imm` is clear): `dst &= ~imm` (kernel reg_set_min_max).
 fn jset_not_taken(dst: u8, imm: i32, state: &VerifierState) -> VerifierState {
-    let mut fall = *state;
+    let mut fall = state.clone();
     if let RegState::Scalar(bounds) = fall.regs[dst as usize] {
         let cleared = apply_alu(
             AluOp::And,
@@ -3828,9 +3825,9 @@ fn jset_not_taken(dst: u8, imm: i32, state: &VerifierState) -> VerifierState {
 fn jset_taken(dst: u8, imm: i32, state: &VerifierState) -> VerifierState {
     let mask = imm as i64 as u64;
     if mask.count_ones() != 1 {
-        return *state;
+        return state.clone();
     }
-    let mut taken = *state;
+    let mut taken = state.clone();
     if let RegState::Scalar(bounds) = taken.regs[dst as usize] {
         let refined = apply_alu(
             AluOp::Or,
@@ -3898,9 +3895,9 @@ pub(crate) fn cond_branch(
             CondOp::Eq | CondOp::Ule | CondOp::Uge | CondOp::Sle | CondOp::Sge
         );
         return Ok(vec![if taken {
-            (branch_target(pc, offset), *state)
+            (branch_target(pc, offset), state.clone())
         } else {
-            (pc + 1, *state)
+            (pc + 1, state.clone())
         }]);
     }
     let src_state = read_reg(pc, state, src)?;
@@ -4032,7 +4029,7 @@ fn cond_branch_impl(
             let mut out = Vec::with_capacity(2);
             // a statically impossible branch is never explored
             if !matches!(verdict, BranchVerdict::AlwaysNotTaken) {
-                let mut taken = *state;
+                let mut taken = state.clone();
                 taken.regs[dst as usize] = RegState::Scalar(t_dst);
                 if let Some(src_reg) = src_reg {
                     taken.regs[src_reg as usize] = RegState::Scalar(t_src);
@@ -4047,7 +4044,7 @@ fn cond_branch_impl(
                 out.push((taken_pc, taken));
             }
             if !matches!(verdict, BranchVerdict::AlwaysTaken) {
-                let mut fall = *state;
+                let mut fall = state.clone();
                 fall.regs[dst as usize] = RegState::Scalar(f_dst);
                 if let Some(src_reg) = src_reg {
                     fall.regs[src_reg as usize] = RegState::Scalar(f_src);
@@ -4085,8 +4082,8 @@ fn cond_branch_impl(
                         CondOp::Ne => (fall_pc, taken_pc),
                         _ => unreachable!(),
                     };
-                    let mut null_state = *state;
-                    let mut valid = *state;
+                    let mut null_state = state.clone();
+                    let mut valid = state.clone();
                     // the kernel's mark_ptr_or_null_regs (#99): EVERY
                     // register (and spilled slot) sharing the lookup id
                     // is refined — NULL on the null side, non-null on
@@ -4185,8 +4182,8 @@ fn cond_branch_impl(
                         CondOp::Ne => (fall_pc, taken_pc),
                         _ => unreachable!(),
                     };
-                    let mut null_state = *state;
-                    let mut valid = *state;
+                    let mut null_state = state.clone();
+                    let mut valid = state.clone();
                     // the null side: the reference state is dropped and
                     // every alias becomes the unknown scalar
                     for i in 0..null_state.refs_cnt as usize {
@@ -4298,7 +4295,9 @@ fn cond_branch_impl(
             if s.is_zero() =>
         {
             match op {
-                CondOp::Eq | CondOp::Ne => vec![(taken_pc, *state), (fall_pc, *state)],
+                CondOp::Eq | CondOp::Ne => {
+                    vec![(taken_pc, state.clone()), (fall_pc, state.clone())]
+                }
                 _ => {
                     return Err(VerificationFailure::new(
                         pc,
@@ -4318,7 +4317,9 @@ fn cond_branch_impl(
         | (RegState::PtrToMapValue { .. }, RegState::PtrToMapValue { .. })
         | (RegState::PtrToMapValueOrNull { .. }, RegState::PtrToMapValueOrNull { .. }) => {
             match op {
-                CondOp::Eq | CondOp::Ne => vec![(taken_pc, *state), (fall_pc, *state)],
+                CondOp::Eq | CondOp::Ne => {
+                    vec![(taken_pc, state.clone()), (fall_pc, state.clone())]
+                }
                 _ => {
                     return Err(VerificationFailure::new(
                         pc,
@@ -4355,7 +4356,7 @@ fn cond_branch_impl(
             | RegState::PtrToMapValue { .. }
             | RegState::PtrToMapValueOrNull { .. }
             | RegState::PtrToMem { .. },
-        ) => vec![(taken_pc, *state), (fall_pc, *state)],
+        ) => vec![(taken_pc, state.clone()), (fall_pc, state.clone())],
         // read_reg rejects uninitialized registers before we get here
         (RegState::Uninit, _) | (_, RegState::Uninit) => {
             unreachable!("read_reg rejects uninitialized registers")
@@ -7437,7 +7438,7 @@ mod tests {
         state.regs[1] = RegState::Scalar(ScalarBounds::from_signed(0, 100));
 
         // reg form with a constant source register
-        let mut reg_state = state;
+        let mut reg_state = state.clone();
         reg_state.regs[2] = RegState::Scalar(ScalarBounds::constant(7));
         let reg_nexts = successors(
             0,
@@ -8347,7 +8348,8 @@ mod ref_tracking_tests {
             &state,
         )
         .unwrap()[1]
-            .1;
+            .1
+            .clone();
         let mut s = valid;
         s.regs[1] = s.regs[0];
         s.regs[2] = RegState::Scalar(ScalarBounds::constant(0));
@@ -8402,7 +8404,8 @@ mod ref_tracking_tests {
             &state,
         )
         .unwrap()[1]
-            .1;
+            .1
+            .clone();
         let mut s = valid;
         s.regs[1] = s.regs[0];
         s.regs[2] = RegState::Scalar(ScalarBounds::constant(0));
@@ -8709,7 +8712,8 @@ mod review_fix_tests {
             &spilled,
         )
         .unwrap()[1]
-            .1;
+            .1
+            .clone();
         // submit the refined register
         let mut s = valid;
         s.regs[1] = s.regs[0];
@@ -8770,7 +8774,8 @@ mod review_fix_tests {
             &sliced,
         )
         .unwrap()[1]
-            .1;
+            .1
+            .clone();
         assert!(matches!(valid.regs[0], RegState::PtrToMem { .. }));
         // an 8-byte store over the dynptr slot at r10-32 destroys it
         let mut s2 = valid;
