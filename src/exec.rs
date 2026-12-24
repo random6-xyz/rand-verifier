@@ -199,7 +199,7 @@ pub(crate) fn step(
                     Ok(next)
                 }
                 RegState::PtrToMapValue { .. } => {
-                    map_value_access_check(pc, *dst, base_state, *offset)?;
+                    map_value_access_check(pc, *dst, base_state, *offset, size.bytes())?;
                     let mut next = state.clone();
                     store_old(
                         &mut next,
@@ -1572,14 +1572,18 @@ fn non_stack_base_error(pc: u32, reg: u8, kind: &str) -> VerificationFailure {
     )
 }
 
-/// The access-time checks for a map-value access `[base + off]` (#89):
-/// every possible concrete offset must lie within `[0, value_size)` and
-/// be 8-byte aligned (kernel `check_map_access`).
+/// The access-time checks for a map-value access `[base + off]` of
+/// `size` bytes (#89): every possible concrete offset must lie within
+/// `[0, value_size)` and be normally aligned. This mirrors the kernel's
+/// `check_map_access` together with `check_generic_ptr_alignment`: byte
+/// accesses are always allowed, and wider accesses must be aligned to
+/// their size (not to 8 bytes — a 4-byte store at offset 4 is legal).
 fn map_value_access_check(
     pc: u32,
     base: u8,
     ptr: RegState,
     off: i16,
+    size: usize,
 ) -> Result<(), VerificationFailure> {
     let RegState::PtrToMapValue {
         min_offset,
@@ -1592,22 +1596,30 @@ fn map_value_access_check(
         unreachable!("the caller matched PtrToMapValue")
     };
     let min_off = min_offset as i64 + off as i64;
-    let max_off = max_offset as i64 + off as i64 + STACK_SLOT_SIZE as i64;
-    // alignment: every possible concrete offset must be 8-byte aligned
-    if align_off == ALIGN_UNKNOWN {
-        return Err(VerificationFailure::new(
-            pc,
-            format!(
-                "map value pointer r{} alignment is not provable (computed offsets must be 8-byte aligned)",
-                base
-            ),
-        ));
-    }
-    if (align_off as i32 + off.rem_euclid(8) as i32).rem_euclid(8) != 0 {
-        return Err(VerificationFailure::new(
-            pc,
-            format!("stack access at r{}{:+} is not 8-byte aligned", base, off),
-        ));
+    let max_off = max_offset as i64 + off as i64 + size as i64;
+    // alignment (kernel check_generic_ptr_alignment): `if (!strict || size
+    // == 1) return 0;` — a byte access is always allowed, any wider access
+    // must be aligned to its size. The model does not distinguish the
+    // privileged non-strict mode yet, so it keeps the strict check.
+    if size > 1 {
+        if align_off == ALIGN_UNKNOWN {
+            return Err(VerificationFailure::new(
+                pc,
+                format!(
+                    "map value pointer r{} alignment is not provable (computed offsets must be {}-byte aligned)",
+                    base, size
+                ),
+            ));
+        }
+        if (align_off as i64 + off.rem_euclid(8) as i64).rem_euclid(size as i64) != 0 {
+            return Err(VerificationFailure::new(
+                pc,
+                format!(
+                    "misaligned map value access at r{}{:+} (size {})",
+                    base, off, size
+                ),
+            ));
+        }
     }
     // bounds: the whole access range must lie within the value
     if min_off < 0 || max_off > value_size as i64 {
@@ -1926,7 +1938,7 @@ fn stack_read(
         // loads from map values yield an unknown scalar (the bytes are
         // tracked by the concrete engine, #89)
         RegState::PtrToMapValue { .. } => {
-            map_value_access_check(pc, base, base_state, offset)?;
+            map_value_access_check(pc, base, base_state, offset, size.bytes())?;
             Ok(RegState::Scalar(ScalarBounds::unknown()))
         }
         // loads from a referenced memory buffer (kernel PTR_TO_MEM,
@@ -2312,7 +2324,7 @@ fn stack_write(
         // stores into map values leave no abstract state — the concrete
         // engine tracks the bytes (#89)
         RegState::PtrToMapValue { .. } => {
-            map_value_access_check(pc, base, base_state, offset)?;
+            map_value_access_check(pc, base, base_state, offset, size.bytes())?;
             memory_store_scalar(pc, state, src, imm, "map value")?;
             Ok(state.clone())
         }
@@ -7895,6 +7907,88 @@ mod tests {
         assert!(err.message.contains("map key buffer"), "{}", err.message);
     }
 
+    /// #194: map-value alignment follows the kernel's
+    /// check_generic_ptr_alignment — byte accesses are always allowed and
+    /// wider accesses must be aligned to their size (not to 8 bytes); the
+    /// bounds check uses the access size, not a fixed 8 bytes.
+    #[test]
+    fn map_value_access_alignment_is_size_based() {
+        let mut state = VerifierState::initial();
+        state.regs[0] = RegState::PtrToMapValue {
+            min_offset: 0,
+            max_offset: 0,
+            align_off: 0,
+            value_size: 48,
+            id: 0,
+        };
+        state.regs[1] = RegState::Scalar(ScalarBounds::constant(7));
+        let store = |offset: i16, size: crate::insn::MemSize| BpfInsn::StMemImm {
+            imm: 4,
+            base: 0,
+            offset,
+            size,
+        };
+        let load = |offset: i16, size: crate::insn::MemSize| BpfInsn::LdMem {
+            dst: 3,
+            base: 0,
+            offset,
+            size,
+            sign_extend: false,
+        };
+
+        // a byte store at the last byte of the value is legal (write test 10
+        // of the selftest direct_value_access.c: offset 47, ST_MEM B)
+        state.regs[0] = RegState::PtrToMapValue {
+            min_offset: 47,
+            max_offset: 47,
+            align_off: 7,
+            value_size: 48,
+            id: 0,
+        };
+        step(0, &state, &store(0, crate::insn::MemSize::B)).unwrap();
+        // a wider access at that odd offset is misaligned
+        let err = step(0, &state, &store(0, crate::insn::MemSize::W)).unwrap_err();
+        assert!(
+            err.message.contains("misaligned map value access"),
+            "{}",
+            err.message
+        );
+        // and a byte access past the end is out of bounds (size-based bounds)
+        let err = step(0, &state, &store(1, crate::insn::MemSize::B)).unwrap_err();
+        assert!(
+            err.message.contains("invalid access to map value"),
+            "{}",
+            err.message
+        );
+
+        // a 4-byte access at offset 4 is aligned to its size and in bounds
+        state.regs[0] = RegState::PtrToMapValue {
+            min_offset: 0,
+            max_offset: 0,
+            align_off: 0,
+            value_size: 48,
+            id: 0,
+        };
+        step(0, &state, &store(4, crate::insn::MemSize::W)).unwrap();
+        step(0, &state, &store(44, crate::insn::MemSize::W)).unwrap();
+        // 2-byte access at offset 2 is fine, at offset 1 is misaligned
+        step(0, &state, &store(2, crate::insn::MemSize::H)).unwrap();
+        let err = step(0, &state, &store(1, crate::insn::MemSize::H)).unwrap_err();
+        assert!(
+            err.message.contains("misaligned map value access"),
+            "{}",
+            err.message
+        );
+        // an 8-byte access at offset 4 is misaligned, at offset 40 is fine
+        let err = step(0, &state, &load(4, crate::insn::MemSize::DW)).unwrap_err();
+        assert!(
+            err.message.contains("misaligned map value access"),
+            "{}",
+            err.message
+        );
+        step(0, &state, &load(40, crate::insn::MemSize::DW)).unwrap();
+    }
+
     #[test]
     fn access_time_map_value_access() {
         // r0 = map value [0..0], value_size 8: [r0] loads an unknown
@@ -7947,7 +8041,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            err.message.contains("not 8-byte aligned"),
+            err.message.contains("misaligned map value access"),
             "{}",
             err.message
         );
