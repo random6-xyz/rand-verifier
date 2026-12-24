@@ -111,20 +111,21 @@ commit `6eb627effe3d01088c29ad34b9d9434141efd8a3`, Linux `7.4.0-rc7`
 (label `bpf-next-7.4.0-rc7`). The corpus lock, CI fetch commit, replay
 baseline and these references were refreshed from that tree.
 
-**Baseline: 14 allowed findings, 227 surface gaps (479 corpus cases).**
+**Baseline: 15 allowed findings, 227 surface gaps (479 corpus cases).**
 Classification counts in the regenerated `tools/replay-baseline.json`:
 `agree` 165, `whitelisted` 43, `inconclusive` 30,
 `kernel-overstrict-candidate` 1, `kernel-unsound-candidate` 8,
 `soundness-candidate` 3, `rv-precision-gap` 1, `rv-soundness-bug` 1,
 `surface-gap` 227.
 
-The 14 allowed findings are known model gaps, not new kernel behaviour:
+The 15 allowed findings are known model gaps, not new kernel behaviour:
 
 | cases | disagreement | follow-up |
 |---|---|---|
 | `calls__058/059/062/063/069/071` | spec rejects (stack read / R0 at exit) on programs the kernel accepts after BPF-to-BPF calls | spec call-frame model |
 | `calls__031` | mini reports an infinite loop on a bounded BPF-to-BPF call program the kernel accepts | call/loop exploration |
 | `calls__067` | mini rejects a 16-frame call chain as too deep; kernel accepts | call-depth budget |
+| `calls__073` | two `map_lookup_elem` calls in a shared subprog share one pc-derived lookup id, so the null check on the first result also refines the second result's spilled slot to `PTR_TO_MAP_VALUE`; the concrete run (first lookup non-null, second NULL) holds scalar 0 there and the kernel accepts | per-invocation lookup id across repeated subprog calls |
 | `precise__000/001` | `ptr -= ptr` on map values: kernel accepts, mini/spec reject | pointer-difference arithmetic |
 | `ctx_skb__004` | the same insn sees two pointer types across loop iterations; the kernel rejects ("same insn cannot be used with different pointers"), mini accepts | state-pruning pointer identity |
 | `jset__006/007` | the spec has no tnum/bit refinement for JSET, so it explores a branch the kernel prunes | spec bit-level refinement |
