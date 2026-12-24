@@ -85,7 +85,7 @@ fn program_is_valid(insns: &[BpfInsn]) -> bool {
 /// instruction carries one.
 fn branch_offset(insn: &BpfInsn) -> Option<i64> {
     match insn {
-        BpfInsn::CallSub { offset } => Some(*offset as i64),
+        BpfInsn::CallSub { offset } | BpfInsn::LdPseudoFunc { offset, .. } => Some(*offset as i64),
         BpfInsn::Jmp { offset }
         | BpfInsn::UnwindGoto { offset }
         | BpfInsn::Jeq { offset, .. }
@@ -122,13 +122,15 @@ fn set_branch_offset(insn: &mut BpfInsn, new_offset: i64) -> bool {
         return false;
     };
     match insn {
-        BpfInsn::CallSub { offset } => match i32::try_from(new_offset) {
-            Ok(v) => {
-                *offset = v;
-                true
+        BpfInsn::CallSub { offset } | BpfInsn::LdPseudoFunc { offset, .. } => {
+            match i32::try_from(new_offset) {
+                Ok(v) => {
+                    *offset = v;
+                    true
+                }
+                Err(_) => false,
             }
-            Err(_) => false,
-        },
+        }
         BpfInsn::Jmp { offset }
         | BpfInsn::UnwindGoto { offset }
         | BpfInsn::Jeq { offset, .. }
@@ -595,7 +597,7 @@ pub fn toggle_cmp_signedness(insn: &BpfInsn) -> Option<BpfInsn> {
                 Jmp32Op::Slt => Jmp32Op::Lt,
                 Jmp32Op::Le => Jmp32Op::Sle,
                 Jmp32Op::Sle => Jmp32Op::Le,
-                Jmp32Op::Eq | Jmp32Op::Ne => return None,
+                Jmp32Op::Eq | Jmp32Op::Ne | Jmp32Op::Jset => return None,
             };
             BpfInsn::Jmp32 {
                 dst: *dst,
@@ -718,7 +720,10 @@ impl Mutator {
         let pos = 1 + self.rng.below((seed.len() - 1) as u64) as usize;
         if matches!(
             seed[pos - 1],
-            BpfInsn::LdImm64 { .. } | BpfInsn::LdMapFd { .. } | BpfInsn::LdMapValue { .. }
+            BpfInsn::LdImm64 { .. }
+                | BpfInsn::LdMapFd { .. }
+                | BpfInsn::LdMapValue { .. }
+                | BpfInsn::LdPseudoFunc { .. }
         ) {
             return None; // do not split an ldimm64 pair
         }
@@ -741,6 +746,7 @@ impl Mutator {
                 | BpfInsn::LdImm64Second { .. }
                 | BpfInsn::LdMapFd { .. }
                 | BpfInsn::LdMapValue { .. }
+                | BpfInsn::LdPseudoFunc { .. }
         ) {
             return None; // removing an ldimm64 slot breaks the pair
         }

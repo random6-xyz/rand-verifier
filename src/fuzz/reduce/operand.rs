@@ -295,7 +295,8 @@ fn mark_regs(used: &mut [bool; 11], insn: &BpfInsn) {
         | BpfInsn::LdMem { dst, .. }
         | BpfInsn::LdImm64 { dst, .. }
         | BpfInsn::LdMapFd { dst, .. }
-        | BpfInsn::LdMapValue { dst, .. } => used[*dst as usize] = true,
+        | BpfInsn::LdMapValue { dst, .. }
+        | BpfInsn::LdPseudoFunc { dst, .. } => used[*dst as usize] = true,
         BpfInsn::LdImm64Second { .. } => {}
         BpfInsn::Atomic { dst, src, op, .. } => {
             used[*dst as usize] = true;

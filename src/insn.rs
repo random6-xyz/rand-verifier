@@ -14,9 +14,12 @@ pub(crate) mod opcode {
     pub const MOV_IMM: u8 = 0xb7; // BPF_ALU64 | BPF_MOV | BPF_K
     pub const LD_IMM64: u8 = 0x18; // BPF_LD | BPF_DW | BPF_IMM (two slots)
     // pseudo classes in the src_reg of an ldimm64 first slot (kernel:
-    // BPF_PSEUDO_MAP_FD / BPF_PSEUDO_MAP_VALUE)
+    // BPF_PSEUDO_MAP_FD / BPF_PSEUDO_MAP_VALUE / BPF_PSEUDO_FUNC)
     pub const PSEUDO_MAP_FD: u8 = 1;
     pub const PSEUDO_MAP_VALUE: u8 = 2;
+    /// `BPF_PSEUDO_FUNC` (include/uapi/linux/bpf.h): the ldimm64 loads the
+    /// address of the static subprogram at `pc + 1 + imm`.
+    pub const PSEUDO_FUNC: u8 = 4;
     pub const MOV_REG: u8 = 0xbf; // BPF_ALU64 | BPF_MOV | BPF_X
     pub const ADD_IMM: u8 = 0x07; // BPF_ALU64 | BPF_ADD | BPF_K
     pub const ADD_REG: u8 = 0x0f; // BPF_ALU64 | BPF_ADD | BPF_X
@@ -136,6 +139,8 @@ pub(crate) mod opcode {
     pub const JMP32_JSLT: u8 = 0xce;
     pub const JMP32_JSLE_IMM: u8 = 0xd6;
     pub const JMP32_JSLE: u8 = 0xde;
+    pub const JMP32_JSET_IMM: u8 = 0x46;
+    pub const JMP32_JSET: u8 = 0x4e;
 
     // atomic memory operations (#133): BPF_STX | BPF_ATOMIC | W/DW.
     // The operation and the fetch flag live in `imm` (BPF_ADD..BPF_CMPXCHG
@@ -262,6 +267,8 @@ pub enum Jmp32Op {
     Sge,
     Slt,
     Sle,
+    /// `BPF_JMP32 | BPF_JSET`: `(u32)(dst & src) != 0`.
+    Jset,
 }
 
 /// The supported eBPF subset, decoded from the kernel encoding (see
@@ -532,6 +539,18 @@ pub enum BpfInsn {
         offset: u32,
         key_size: u32,
         value_size: u32,
+    },
+    /// `BPF_PSEUDO_FUNC` (src_reg = 4): the address of a static
+    /// subprogram, the kernel's PTR_TO_FUNC. `offset` is the raw
+    /// pc-relative imm: the target is `pc + 1 + offset` (kernel slot
+    /// units, like `CallSub`), resolved and validated by the cfg pass.
+    /// The kernel's check_ld_imm rejects a callback that names the main
+    /// program; its BTF func_info / static-linkage checks are not
+    /// modelled here (there is no BTF). The second slot is the
+    /// transparent `LdImm64Second` marker.
+    LdPseudoFunc {
+        dst: u8,
+        offset: i32,
     },
     /// The second slot of a decoded ldimm64 — never executed; jumps
     /// into it are rejected by the CFG checks. Carries the slot's imm
@@ -909,16 +928,15 @@ fn is_supported_alu(op: u8) -> bool {
 /// instruction table at all (`unknown opcode`).
 ///
 /// LD/ST/LDX/STX memory forms of every width, LD_ABS/LD_IND, MOV32,
-/// JMP32 compares, JSET, ALU64 HMUL and STX|ATOMIC W/DW are decoded
+/// JMP32 compares and JSET, ALU64 HMUL and STX|ATOMIC W/DW are decoded
 /// before this fallback, so only the remaining kernel opcodes listed
 /// here are reported as unsupported.
 fn unsupported_reason(op: u8) -> Option<&'static str> {
     match op {
         // BPF_STX | BPF_ATOMIC with H/B width (#133 decodes W/DW only)
         0xcb | 0xd3 => Some("BPF_ATOMIC B/H forms are not implemented"),
-        // BPF_JMP32 unconditional jump and JSET (#136 decodes compares)
+        // BPF_JMP32 unconditional jump (#136 decodes the compares and JSET)
         0x06 => Some("BPF_JMP32 JA is not implemented"),
-        0x46 | 0x4e => Some("BPF_JMP32 JSET is not implemented"),
         // BPF_ALU/BPF_ALU64 | BPF_END: ALU TO_LE/TO_BE and ALU64 TO_LE
         0xd4 | 0xdc | 0xd7 => Some("BPF_END is not implemented"),
         // BPF_JMP | BPF_JA with the BPF_X source bit
@@ -1113,9 +1131,11 @@ pub fn parse_insn(bytes: &[u8]) -> Result<BpfInsn, DecodeError> {
                 BpfInsn::JsetImm { dst, imm, offset }
             })
         }
-        // BPF_JMP32 (#136): the 32-bit compare forms. JSET32 stays
-        // unsupported (no corpus case, no rules to mirror yet).
-        opcode::JMP32_JEQ
+        // BPF_JMP32 (#136): the 32-bit compare forms and JSET (the
+        // low-32-bit bit-test form, opcode 0x46/0x4e).
+        opcode::JMP32_JSET
+        | opcode::JMP32_JSET_IMM
+        | opcode::JMP32_JEQ
         | opcode::JMP32_JNE
         | opcode::JMP32_JGT
         | opcode::JMP32_JGE
@@ -1144,6 +1164,7 @@ pub fn parse_insn(bytes: &[u8]) -> Result<BpfInsn, DecodeError> {
             let jop = match op & 0xf0 {
                 0x10 => Jmp32Op::Eq,
                 0x20 => Jmp32Op::Gt,
+                0x40 => Jmp32Op::Jset,
                 0x30 => Jmp32Op::Ge,
                 0x50 => Jmp32Op::Ne,
                 0x60 => Jmp32Op::Sgt,
@@ -1451,6 +1472,15 @@ pub fn parse_ldimm64(first: &[u8], second: &[u8]) -> Result<BpfInsn, DecodeError
             key_size: 0,
             value_size: 0,
         }),
+        // BPF_PSEUDO_FUNC: the first-slot imm is the pc-relative subprog
+        // offset. The kernel's check_and_resolve_insns does NOT validate
+        // the second-slot imm for this pseudo class (the UAPI documents
+        // it as 0, but only the map-fd classes reject a non-zero one),
+        // so a non-zero imm_hi is accepted here like the kernel does.
+        opcode::PSEUDO_FUNC => Ok(BpfInsn::LdPseudoFunc {
+            dst,
+            offset: imm_lo as i32,
+        }),
         _ => Err(DecodeError::Unsupported {
             op: 0x18,
             reason: "unknown ldimm64 pseudo class",
@@ -1467,6 +1497,7 @@ pub fn disassemble(insn: &BpfInsn) -> String {
         BpfInsn::LdMapValue {
             dst, fd, offset, ..
         } => format!("r{} = map_value_fd({})+{}", dst, fd, offset),
+        BpfInsn::LdPseudoFunc { dst, offset } => format!("r{} = func_ref {:+}", dst, offset),
         BpfInsn::LdImm64Second { imm_hi } => format!("(second slot of ldimm64, imm_hi={})", imm_hi),
         BpfInsn::MovReg { dst, src } => format!("r{} = r{}", dst, src),
         BpfInsn::Mov32Imm { dst, imm } => format!("w{} = {}", dst, imm),
@@ -1875,6 +1906,117 @@ mod tests {
             parse_insn(&insn_bytes(opcode::LD_IMM64, 1, 0, 0, 3)),
             Err(DecodeError::LdImm64Truncated)
         ));
+    }
+
+    #[test]
+    fn parse_insn_jmp32_jset() {
+        // BPF_JMP32 | BPF_JSET (#189): the 32-bit bit test, immediate
+        // (0x46) and register (0x4e) forms
+        assert_eq!(
+            parse(opcode::JMP32_JSET_IMM, 3, 0, 5, 0x0f0f),
+            BpfInsn::Jmp32 {
+                dst: 3,
+                src: None,
+                imm: Some(0x0f0f),
+                offset: 5,
+                op: Jmp32Op::Jset,
+            }
+        );
+        assert_eq!(
+            parse(opcode::JMP32_JSET, 3, 4, -2, 0),
+            BpfInsn::Jmp32 {
+                dst: 3,
+                src: Some(4),
+                imm: None,
+                offset: -2,
+                op: Jmp32Op::Jset,
+            }
+        );
+        // check_jmp_fields: the BPF_X form reserves imm, the BPF_K form
+        // reserves src_reg
+        for bytes in [
+            insn_bytes(opcode::JMP32_JSET, 1, 2, 0, 1),
+            insn_bytes(opcode::JMP32_JSET_IMM, 1, 2, 0, 1),
+        ] {
+            assert_eq!(
+                parse_insn(&bytes).unwrap_err(),
+                DecodeError::ReservedFields {
+                    message: "BPF_JMP32 uses reserved fields"
+                }
+            );
+        }
+        assert_eq!(
+            disassemble(&BpfInsn::Jmp32 {
+                dst: 3,
+                src: Some(4),
+                imm: None,
+                offset: -2,
+                op: Jmp32Op::Jset,
+            }),
+            "if w3 jset w4 goto -2"
+        );
+    }
+
+    #[test]
+    fn parse_ldimm64_pseudo_func() {
+        // BPF_PSEUDO_FUNC (src_reg = 4): the first-slot imm is the
+        // pc-relative subprogram offset
+        let first = insn_bytes(opcode::LD_IMM64, 2, opcode::PSEUDO_FUNC, 0, -15);
+        let insn = parse_ldimm64(&first, &[0u8; 8]).unwrap();
+        assert_eq!(
+            insn,
+            BpfInsn::LdPseudoFunc {
+                dst: 2,
+                offset: -15
+            }
+        );
+        // the kernel does not validate the second-slot imm for this
+        // pseudo class (the UAPI documents 0, but only the map-fd
+        // classes reject a non-zero one)
+        let insn = parse_ldimm64(&first, &insn_bytes(0x00, 0, 0, 0, 7)).unwrap();
+        assert_eq!(
+            insn,
+            BpfInsn::LdPseudoFunc {
+                dst: 2,
+                offset: -15
+            }
+        );
+        // first-slot off and second-slot code/src/off stay reserved
+        let err = parse_ldimm64(
+            &insn_bytes(opcode::LD_IMM64, 2, opcode::PSEUDO_FUNC, 1, 0),
+            &[0u8; 8],
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            DecodeError::ReservedFields {
+                message: "BPF_LD uses reserved fields"
+            }
+        );
+        let err = parse_ldimm64(&first, &insn_bytes(0x01, 0, 0, 0, 0)).unwrap_err();
+        assert!(err.to_string().contains("second part"), "{err}");
+        // an unknown pseudo class is still unsupported
+        let err = parse_ldimm64(&insn_bytes(opcode::LD_IMM64, 1, 9, 0, 3), &[0u8; 8]).unwrap_err();
+        assert!(matches!(err, DecodeError::Unsupported { op: 0x18, .. }));
+        // the decoded program keeps the transparent second-slot marker
+        let bytes = prog_bytes(&[first, [0u8; 8]]);
+        assert_eq!(
+            decode_program(&bytes).unwrap(),
+            vec![
+                BpfInsn::LdPseudoFunc {
+                    dst: 2,
+                    offset: -15
+                },
+                BpfInsn::LdImm64Second { imm_hi: 0 },
+            ]
+        );
+        assert_eq!(
+            disassemble(&BpfInsn::LdPseudoFunc {
+                dst: 2,
+                offset: -15
+            }),
+            "r2 = func_ref -15"
+        );
     }
 
     #[test]
@@ -2332,10 +2474,8 @@ mod tests {
             // BPF_STX|BPF_ATOMIC with H/B width (#133 decodes W/DW)
             (0xcb, "BPF_ATOMIC"),
             (0xd3, "BPF_ATOMIC"),
-            // BPF_JMP32|BPF_JA and JSET (#136 decodes the compares)
+            // BPF_JMP32|BPF_JA (#136 decodes the compares and JSET)
             (0x06, "BPF_JMP32 JA"),
-            (0x46, "BPF_JMP32 JSET"),
-            (0x4e, "BPF_JMP32 JSET"),
             // BPF_END: ALU TO_LE/TO_BE and ALU64 TO_LE
             (0xd4, "BPF_END"),
             (0xdc, "BPF_END"),
@@ -2374,6 +2514,7 @@ mod tests {
             0x63, 0x6b, 0x73, 0x7b, // STX|MEM B/H/W/DW
             0xb4, 0xbc, // MOV32 IMM/REG
             0x16, 0x1e, // JMP32 JEQ IMM/REG
+            0x46, 0x4e, // JMP32 JSET IMM/REG
             0x45, 0x4d, // JSET IMM/REG
             0x20, 0x28, 0x30, // LD ABS W/H/B
             0x40, 0x48, 0x50, // LD IND W/H/B

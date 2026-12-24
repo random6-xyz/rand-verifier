@@ -345,6 +345,15 @@ pub(crate) enum RegState {
         btf_id: u32,
         ref_obj_id: u32,
     },
+    /// The address of a static subprogram (kernel PTR_TO_FUNC): loaded
+    /// by a BPF_PSEUDO_FUNC ldimm64 (src_reg = 4). The kernel tracks the
+    /// callee by subprogno; the model tracks the subprogram entry pc
+    /// (both identify the function). Mov/spill/fill are allowed;
+    /// arithmetic and returning it in R0 are rejected.
+    PtrToFunc {
+        /// The subprogram entry pc (kernel `subprogno`).
+        subprog_pc: u32,
+    },
 }
 
 /// Metadata of a stack dynptr (kernel `struct bpf_dynptr_kern` view of
@@ -437,6 +446,9 @@ impl std::fmt::Display for RegState {
             }
             RegState::PtrToBtfId { btf_id, ref_obj_id } => {
                 write!(f, "PTR_TO_BTF_ID(btf:{}, ref:{})", btf_id, ref_obj_id)
+            }
+            RegState::PtrToFunc { subprog_pc } => {
+                write!(f, "PTR_TO_FUNC(subprog:{})", subprog_pc)
             }
         }
     }
@@ -760,6 +772,10 @@ pub(crate) fn read_scalar(
                 "register-offset pointer arithmetic on r{} is not supported yet (only immediate offsets)",
                 reg
             ),
+        )),
+        RegState::PtrToFunc { .. } => Err(VerificationFailure::new(
+            pc,
+            format!("function pointer r{} cannot be used as a scalar", reg),
         )),
         RegState::Uninit => unreachable!("read_reg rejects uninitialized registers"),
     }

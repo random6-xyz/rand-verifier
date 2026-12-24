@@ -594,7 +594,15 @@ pub fn classify_env_with_gap(
             | ConcreteFailure::HelperArgMismatch { .. } => Some(SurfaceGapKind::Other),
             _ => None,
         });
+    // The reject note is the concrete interpreter's informational
+    // cross-check of a program the mini pass already rejected. When the
+    // kernel rejects too, both verifiers agree on the verdict — the
+    // concrete model failing to execute (e.g. an unmodelled helper
+    // inside the program) does not mean the models could not judge it.
+    // Only a disagreement (the kernel accepted, or has no verdict) turns
+    // a concrete cross-check failure into a surface gap.
     if surface_gap.is_none()
+        && !matches!(kernel, SideVerdict::Reject { .. })
         && let Some(note) = env
             .concrete_report
             .as_ref()
@@ -1499,6 +1507,53 @@ mod tests {
             false,
         );
         assert_eq!(finding, Finding::Inconclusive);
+    }
+
+    /// The reject note is the concrete interpreter's informational
+    /// cross-check of a program the mini pass already rejected: when the
+    /// kernel rejects too, both verifiers agree on the verdict and the
+    /// note is not a surface gap (#189: calls__025, pseudo_func__000).
+    #[test]
+    fn reject_note_is_not_a_surface_gap_when_the_kernel_rejects() {
+        // r1 = 0; exit — mini rejects (r0 uninitialized at exit)
+        let insns = [insn_bytes(0xb7, 1, 0, 0, 0), insn_bytes(0x95, 0, 0, 0, 0)];
+        let (verdict, mut env) = verify_bytes(&insns);
+        assert!(matches!(verdict, Verdict::Unsafe(_)));
+        env.concrete_report
+            .as_mut()
+            .expect("concrete report")
+            .reject_note =
+            Some("concrete cross-check: also fails at insn 0: unknown helper 181".to_string());
+        let mini_reason = "r0 is not a scalar value at exit";
+        let mini = rej(ReasonCategory::Other);
+
+        // kernel rejects too: the note is a cross-check of a program
+        // both verifiers already rejected, not a surface gap
+        let (finding, gap) = classify_env_with_gap(
+            &env,
+            "seed-0-3",
+            &mini,
+            Some(mini_reason),
+            &rej(ReasonCategory::Other),
+            None,
+            false,
+        );
+        assert_eq!(gap, None);
+        assert_ne!(finding, Finding::SurfaceGap);
+
+        // kernel accepts: the models disagree with the kernel and the
+        // concrete cross-check names an unmodelled helper — a gap
+        let (finding, gap) = classify_env_with_gap(
+            &env,
+            "seed-0-3",
+            &mini,
+            Some(mini_reason),
+            &acc(),
+            None,
+            false,
+        );
+        assert_eq!(gap, Some(SurfaceGapKind::UnknownHelper));
+        assert_eq!(finding, Finding::SurfaceGap);
     }
 
     /// The privileged uninit-stack design difference whitelists by
