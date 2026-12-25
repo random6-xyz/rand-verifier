@@ -1575,6 +1575,39 @@ fn ctx_read(
             pc,
             format!("ctx load of unmodeled field {field} (prog type {prog_type})"),
         )),
+        Err(CtxError::Invalid) | Err(CtxError::Misaligned) => Err(VerificationFailure::new(
+            pc,
+            format!("invalid bpf_context access off={off} size={bytes}"),
+        )),
+    }
+}
+
+/// A context store (`stx [r1 + off] = rY` / `st [r1 + off] = imm`, #195):
+/// resolve the field through the program type's writable table. Writable
+/// scalar fields accept the store (the ctx pointer register and the source
+/// register are unchanged); read-only/invalid fields mirror the kernel's
+/// `invalid bpf_context access`, an unaligned store mirrors
+/// `check_ptr_alignment`'s `misaligned context access`, and a program type
+/// without a ctx model stays a surface gap. Under the model's privileged
+/// rules (`allow_ptr_leaks`) a pointer source is accepted for writable
+/// fields, like the kernel (the corpus' `write skb fields from socket
+/// prog` accepts storing R1 into `cb[]`).
+fn ctx_store(
+    pc: u32,
+    prog_type: crate::prog_type::ProgType,
+    off: i32,
+    bytes: u32,
+) -> Result<(), VerificationFailure> {
+    match crate::ctx::write(prog_type, off, bytes) {
+        Ok(()) => Ok(()),
+        Err(CtxError::Misaligned) => Err(VerificationFailure::new(
+            pc,
+            format!("misaligned context access off={off} size={bytes}"),
+        )),
+        Err(CtxError::Unmodeled(field)) => Err(VerificationFailure::new(
+            pc,
+            format!("ctx store of unmodeled field {field} (prog type {prog_type})"),
+        )),
         Err(CtxError::Invalid) => Err(VerificationFailure::new(
             pc,
             format!("invalid bpf_context access off={off} size={bytes}"),
@@ -2406,6 +2439,19 @@ fn stack_write(
                 size.bytes() as i64,
             )?;
             memory_store_scalar(pc, state, src, imm, "referenced memory")?;
+            Ok(state.clone())
+        }
+        // stores into the program context: the program type's writable
+        // field table decides (#195); the ctx pointer register is unchanged
+        RegState::PtrToCtx { off: base_off } => {
+            // the source register must be initialized (kernel
+            // check_reg_arg before check_mem_access); a pointer source is
+            // accepted under allow_ptr_leaks for writable fields
+            if let Some(src) = src {
+                let _ = read_reg(pc, state, src)?;
+            }
+            let off = base_off.saturating_add(offset as i32);
+            ctx_store(pc, state.prog_type, off, size.bytes() as u32)?;
             Ok(state.clone())
         }
         _ => Err(non_stack_base_error(pc, base, "store")),
@@ -6453,18 +6499,264 @@ mod tests {
             "{}",
             err.message
         );
+        // a context store goes through the writable table (#195): an
+        // 8-byte store to `len` is an invalid context access, not a
+        // non-stack-pointer surface gap
         let err = step(
             0,
             &state,
-            &BpfInsn::StMem {
-                src: 2,
+            &BpfInsn::StMemImm {
+                imm: 0,
                 base: 1,
                 offset: 0,
                 size: crate::insn::MemSize::DW,
             },
         )
         .unwrap_err();
+        assert!(
+            err.message.contains("invalid bpf_context access"),
+            "{}",
+            err.message
+        );
+        // a non-ctx, non-stack pointer base is still a surface gap
+        let mut scalar_base = VerifierState::initial();
+        scalar_base.regs[2] = RegState::Scalar(ScalarBounds::constant(0));
+        let err = step(
+            0,
+            &scalar_base,
+            &BpfInsn::StMemImm {
+                imm: 0,
+                base: 2,
+                offset: 0,
+                size: crate::insn::MemSize::W,
+            },
+        )
+        .unwrap_err();
         assert!(err.message.contains("non-stack pointer"), "{}", err.message);
+    }
+
+    #[test]
+    fn ctx_store_writable_and_readonly_fields() {
+        use crate::prog_type::ProgType;
+        let sched = VerifierState::initial_with(ProgType::SchedCls);
+        let state = step(0, &sched, &BpfInsn::MovImm { dst: 0, imm: 0 }).unwrap();
+        // writable field: mark (offset 8, size 4); the ctx pointer and the
+        // source register are unchanged
+        let next = step(
+            1,
+            &state,
+            &BpfInsn::StMem {
+                src: 0,
+                base: 1,
+                offset: 8,
+                size: crate::insn::MemSize::W,
+            },
+        )
+        .unwrap();
+        assert_eq!(next.regs[1], RegState::PtrToCtx { off: 0 });
+        assert_eq!(next.regs[0], state.regs[0]);
+        assert_eq!(next.regs[10], state.regs[10]);
+        // tstamp (152) is a writable 8-byte field
+        let tstamp = step(
+            1,
+            &state,
+            &BpfInsn::StMem {
+                src: 0,
+                base: 1,
+                offset: 152,
+                size: crate::insn::MemSize::DW,
+            },
+        )
+        .unwrap();
+        assert_eq!(tstamp.regs[1], RegState::PtrToCtx { off: 0 });
+        // read-only field: wire_len (160) -> kernel wording
+        let err = step(
+            1,
+            &state,
+            &BpfInsn::StMem {
+                src: 0,
+                base: 1,
+                offset: 160,
+                size: crate::insn::MemSize::W,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.message
+                .contains("invalid bpf_context access off=160 size=4"),
+            "{}",
+            err.message
+        );
+        // wrong size for a writable field (mark is 4 bytes only)
+        let err = step(
+            1,
+            &state,
+            &BpfInsn::StMem {
+                src: 0,
+                base: 1,
+                offset: 8,
+                size: crate::insn::MemSize::H,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.message
+                .contains("invalid bpf_context access off=8 size=2"),
+            "{}",
+            err.message
+        );
+        // unaligned cb store mirrors check_ptr_alignment
+        let err = step(
+            1,
+            &state,
+            &BpfInsn::StMemImm {
+                imm: 0,
+                base: 1,
+                offset: 49,
+                size: crate::insn::MemSize::H,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.message
+                .contains("misaligned context access off=49 size=2"),
+            "{}",
+            err.message
+        );
+        // pointer source into a writable field is accepted (privileged
+        // allow_ptr_leaks, corpus ctx_skb-60)
+        let next = step(
+            1,
+            &state,
+            &BpfInsn::StMem {
+                src: 1,
+                base: 1,
+                offset: 48,
+                size: crate::insn::MemSize::W,
+            },
+        )
+        .unwrap();
+        assert_eq!(next.regs[1], RegState::PtrToCtx { off: 0 });
+        // ... while a pointer source into a read-only field reports the
+        // field rejection, not a leak
+        let err = step(
+            1,
+            &state,
+            &BpfInsn::StMem {
+                src: 1,
+                base: 1,
+                offset: 160,
+                size: crate::insn::MemSize::W,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("invalid bpf_context access"),
+            "{}",
+            err.message
+        );
+        // uninitialized source register is rejected first
+        let err = step(
+            1,
+            &state,
+            &BpfInsn::StMem {
+                src: 2,
+                base: 1,
+                offset: 8,
+                size: crate::insn::MemSize::W,
+            },
+        )
+        .unwrap_err();
+        assert!(err.message.contains("uninitialized"), "{}", err.message);
+        // socket_filter: only cb[] is writable
+        let sock = VerifierState::initial();
+        let sock_state = step(0, &sock, &BpfInsn::MovImm { dst: 0, imm: 0 }).unwrap();
+        let err = step(
+            1,
+            &sock_state,
+            &BpfInsn::StMem {
+                src: 0,
+                base: 1,
+                offset: 8,
+                size: crate::insn::MemSize::W,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("invalid bpf_context access"),
+            "{}",
+            err.message
+        );
+        step(
+            1,
+            &sock_state,
+            &BpfInsn::StMem {
+                src: 0,
+                base: 1,
+                offset: 48,
+                size: crate::insn::MemSize::B,
+            },
+        )
+        .unwrap();
+        // cgroup_skb: tc_index is read-only there
+        let cg = VerifierState::initial_with(ProgType::CgroupSkb);
+        let cg_state = step(0, &cg, &BpfInsn::MovImm { dst: 0, imm: 0 }).unwrap();
+        let err = step(
+            1,
+            &cg_state,
+            &BpfInsn::StMem {
+                src: 0,
+                base: 1,
+                offset: 44,
+                size: crate::insn::MemSize::W,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("invalid bpf_context access"),
+            "{}",
+            err.message
+        );
+        // xdp and tracepoint reject every store
+        for prog_type in [ProgType::Xdp, ProgType::TracePoint] {
+            let st = VerifierState::initial_with(prog_type);
+            let st = step(0, &st, &BpfInsn::MovImm { dst: 0, imm: 0 }).unwrap();
+            let err = step(
+                1,
+                &st,
+                &BpfInsn::StMem {
+                    src: 0,
+                    base: 1,
+                    offset: 8,
+                    size: crate::insn::MemSize::W,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.message.contains("invalid bpf_context access"),
+                "{prog_type}: {}",
+                err.message
+            );
+        }
+        // an unmodelled program type is an honest surface gap
+        let lookup = VerifierState::initial_with(ProgType::SkLookup);
+        let lookup = step(0, &lookup, &BpfInsn::MovImm { dst: 0, imm: 0 }).unwrap();
+        let err = step(
+            1,
+            &lookup,
+            &BpfInsn::StMem {
+                src: 0,
+                base: 1,
+                offset: 8,
+                size: crate::insn::MemSize::W,
+            },
+        )
+        .unwrap_err();
+        assert!(err.message.contains("ctx store"), "{}", err.message);
+        assert_eq!(
+            crate::fuzz::oracle::surface_gap_kind(&err.message),
+            Some(crate::fuzz::oracle::SurfaceGapKind::UnmodeledCtx)
+        );
     }
 
     #[test]

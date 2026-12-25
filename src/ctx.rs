@@ -6,10 +6,17 @@
 //! check against the source tree:
 //!
 //! - `__sk_buff`: `bpf_skb_is_valid_access` + `tc_cls_act_is_valid_access`
-//!   (sched_cls/sched_act/cgroup_skb) and `sk_filter_is_valid_access`
-//!   (socket_filter), `net/core/filter.c`
+//!   (sched_cls/sched_act), `cg_skb_is_valid_access` (cgroup_skb) and
+//!   `sk_filter_is_valid_access` (socket_filter), `net/core/filter.c`
 //! - `xdp_md`: `__is_valid_xdp_access` + `xdp_is_valid_access`
 //! - tracepoint: `tp_prog_is_valid_access`, `kernel/trace/bpf_trace.c`
+//!
+//! Stores go through [`write`]: the kernel runs the same `is_valid_access`
+//! tables with `BPF_WRITE`, so only the writable scalar fields (for
+//! `__sk_buff`: `cb[]`, and per-type subsets such as `mark`/`priority`/
+//! `tstamp`) accept a store. The alignment check mirrors
+//! `check_ptr_alignment` (`misaligned context access`) and runs before the
+//! field table, like the kernel.
 //!
 //! Pointer-typed fields (`data`, `data_end`, ...) are reported as
 //! [`CtxAccess::Pointer`]: the model has no packet-pointer register type
@@ -22,8 +29,10 @@ use crate::prog_type::ProgType;
 pub enum CtxModel {
     /// `struct __sk_buff` as socket_filter sees it.
     SocketFilter,
-    /// `struct __sk_buff` as sched_cls/sched_act/cgroup_skb see it.
+    /// `struct __sk_buff` as sched_cls/sched_act see it.
     SchedCls,
+    /// `struct __sk_buff` as cgroup_skb sees it (`cg_skb_is_valid_access`).
+    CgroupSkb,
     /// `struct xdp_md`.
     Xdp,
     /// The raw tracepoint data buffer (`PERF_MAX_TRACE_SIZE`).
@@ -36,6 +45,10 @@ pub enum CtxError {
     /// The kernel's `is_valid_access` rejects this (off, size) pair; the
     /// caller reports it as `invalid bpf_context access`.
     Invalid,
+    /// A store whose offset is not aligned to its size: the kernel's
+    /// `check_ptr_alignment` runs before `is_valid_access` and reports
+    /// `misaligned context access` (strict-alignment loads).
+    Misaligned,
     /// The field exists but is pointer-typed (or otherwise outside the
     /// model): a surface gap, not a verdict.
     Unmodeled(&'static str),
@@ -58,9 +71,18 @@ const PERF_MAX_TRACE_SIZE: i32 = 8192;
 const XDP_MD_SIZE: i32 = 24;
 
 // Offsets inside `struct __sk_buff` (uapi bpf.h, in declaration order).
+const SKB_MARK: i32 = 8;
+const SKB_QUEUE_MAPPING: i32 = 12;
+const SKB_PRIORITY: i32 = 32;
+const SKB_TC_INDEX: i32 = 44;
+const SKB_CB: std::ops::Range<i32> = 48..68;
 const SKB_TC_CLASSID: i32 = 72;
 const SKB_DATA: i32 = 76;
 const SKB_DATA_END: i32 = 80;
+const SKB_REMOTE_IP4: i32 = 92;
+const SKB_LOCAL_IP4: i32 = 96;
+const SKB_REMOTE_IP6: std::ops::RangeInclusive<i32> = 100..=115;
+const SKB_LOCAL_IP6: std::ops::RangeInclusive<i32> = 116..=131;
 const SKB_FAMILY_TO_LOCAL_PORT: std::ops::RangeInclusive<i32> = 88..=139;
 const SKB_DATA_META: i32 = 140;
 const SKB_FLOW_KEYS: i32 = 144;
@@ -86,20 +108,101 @@ pub fn read(prog: ProgType, off: i32, size: u32) -> Result<CtxAccess, CtxError> 
         return Err(CtxError::Unmodeled("program type"));
     };
     match model {
-        CtxModel::SocketFilter => skb_read(off, size, true),
-        CtxModel::SchedCls => skb_read(off, size, false),
+        CtxModel::SocketFilter => skb_read(off, size, SkbKind::SocketFilter),
+        CtxModel::SchedCls => skb_read(off, size, SkbKind::SchedCls),
+        CtxModel::CgroupSkb => skb_read(off, size, SkbKind::CgroupSkb),
         CtxModel::Xdp => xdp_read(off, size),
         CtxModel::TracePoint => tracepoint_read(off, size),
     }
 }
 
-/// `sk_filter_is_valid_access` (socket_filter) and
-/// `tc_cls_act_is_valid_access` (sched_cls/sched_act/cgroup_skb), both
-/// falling through to `bpf_skb_is_valid_access`.
-fn skb_read(off: i32, size: u32, socket_filter: bool) -> Result<CtxAccess, CtxError> {
+/// Validate a context store `[r1 + off] = value` of `size` bytes for
+/// `prog`.
+///
+/// Mirrors `check_ptr_alignment` + `is_valid_access(..., BPF_WRITE)`: the
+/// alignment check comes first (`misaligned context access`), then the
+/// program type's writable-field table (`invalid bpf_context access`).
+/// A program type without a ctx model is a surface gap, not a verdict.
+pub fn write(prog: ProgType, off: i32, size: u32) -> Result<(), CtxError> {
+    let Some(model) = prog.ctx_model() else {
+        return Err(CtxError::Unmodeled("program type"));
+    };
+    if size == 0 || !matches!(size, 1 | 2 | 4 | 8) {
+        return Err(CtxError::Invalid);
+    }
+    // kernel check_generic_ptr_alignment: byte accesses are always
+    // aligned, wider accesses must have an offset aligned to their size
+    if size > 1 && off.rem_euclid(size as i32) != 0 {
+        return Err(CtxError::Misaligned);
+    }
+    match model {
+        CtxModel::SocketFilter => skb_write(off, size, SkbKind::SocketFilter),
+        CtxModel::SchedCls => skb_write(off, size, SkbKind::SchedCls),
+        CtxModel::CgroupSkb => skb_write(off, size, SkbKind::CgroupSkb),
+        // xdp_is_valid_access rejects every write unless the program is
+        // offloaded (rx_queue_index); offload is not modelled
+        CtxModel::Xdp => Err(CtxError::Invalid),
+        // tp_prog_is_valid_access: `if (type != BPF_READ) return false`
+        CtxModel::TracePoint => Err(CtxError::Invalid),
+    }
+}
+
+/// Which `is_valid_access` wrapper a `struct __sk_buff` model uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SkbKind {
+    SocketFilter,
+    SchedCls,
+    CgroupSkb,
+}
+
+/// `sk_filter_is_valid_access` (socket_filter),
+/// `tc_cls_act_is_valid_access` (sched_cls/sched_act) and
+/// `cg_skb_is_valid_access` (cgroup_skb), all falling through to
+/// `bpf_skb_is_valid_access`.
+fn skb_read(off: i32, size: u32, kind: SkbKind) -> Result<CtxAccess, CtxError> {
     // bpf_skb_is_valid_access: off must be in the struct, aligned to size.
     if !(0..SK_BUFF_SIZE).contains(&off) || size == 0 || off % size as i32 != 0 {
         return Err(CtxError::Invalid);
+    }
+    // The wrapper switches reject before calling bpf_skb_is_valid_access.
+    match kind {
+        SkbKind::SocketFilter => {
+            // sk_filter_is_valid_access rejects these offsets outright
+            // (reads and writes).
+            if matches!(
+                off,
+                SKB_TC_CLASSID
+                    | SKB_DATA
+                    | SKB_DATA_META
+                    | SKB_DATA_END
+                    | SKB_TSTAMP
+                    | SKB_WIRE_LEN
+                    | SKB_HWTSTAMP
+            ) || SKB_FAMILY_TO_LOCAL_PORT.contains(&off)
+            {
+                return Err(CtxError::Invalid);
+            }
+        }
+        SkbKind::SchedCls => {
+            // tc_cls_act_is_valid_access rejects the socket-only block and
+            // handles tstamp_type (one byte) itself.
+            if SKB_FAMILY_TO_LOCAL_PORT.contains(&off) {
+                return Err(CtxError::Invalid);
+            }
+            if off == SKB_TSTAMP_TYPE {
+                return if size == 1 {
+                    Ok(CtxAccess::Scalar)
+                } else {
+                    Err(CtxError::Invalid)
+                };
+            }
+        }
+        SkbKind::CgroupSkb => {
+            // cg_skb_is_valid_access rejects these unconditionally.
+            if matches!(off, SKB_TC_CLASSID | SKB_DATA_META | SKB_WIRE_LEN) {
+                return Err(CtxError::Invalid);
+            }
+        }
     }
     // Pointer-typed fields. `data`/`data_end`/`data_meta` require the
     // 4-byte access (the `size != size_default` arm); `sk` is a 64-bit
@@ -136,47 +239,35 @@ fn skb_read(off: i32, size: u32, socket_filter: bool) -> Result<CtxAccess, CtxEr
         }
         _ => {}
     }
-    if socket_filter {
-        // sk_filter_is_valid_access rejects these offsets.
-        if off == SKB_TC_CLASSID {
-            return Err(CtxError::Invalid);
-        }
-        if SKB_FAMILY_TO_LOCAL_PORT.contains(&off) {
-            return Err(CtxError::Invalid);
-        }
-        if matches!(off, SKB_TSTAMP | SKB_WIRE_LEN | SKB_HWTSTAMP) {
-            return Err(CtxError::Invalid);
-        }
-    } else {
-        // tc_cls_act_is_valid_access rejects the socket-only block.
-        if SKB_FAMILY_TO_LOCAL_PORT.contains(&off) {
-            return Err(CtxError::Invalid);
-        }
+    // bpf_skb_is_valid_access rejects padding and tstamp_type (the
+    // tc_cls_act wrapper handled its own tstamp_type above).
+    if off == SKB_TSTAMP_TYPE || SKB_PADDING.contains(&off) {
+        return Err(CtxError::Invalid);
     }
-    // `tstamp_type` is a one-byte field; padding after it is
-    // explicitly rejected (`bpf_skb_is_valid_access`).
-    if off == SKB_TSTAMP_TYPE {
-        return if size == 1 && !socket_filter {
+    // remote_ip4/local_ip4/remote_ip6/local_ip6 require the 4-byte access
+    // (`if (size != size_default) return false`).
+    if matches!(off, SKB_REMOTE_IP4 | SKB_LOCAL_IP4)
+        || SKB_REMOTE_IP6.contains(&off)
+        || SKB_LOCAL_IP6.contains(&off)
+    {
+        return if size == 4 {
             Ok(CtxAccess::Scalar)
         } else {
             Err(CtxError::Invalid)
         };
-    }
-    if SKB_PADDING.contains(&off) {
-        return Err(CtxError::Invalid);
     }
     // `cb[0]..cb[4]`: the kernel allows any aligned access (up to 8 bytes)
     // that stays inside the 20-byte control block (`bpf_skb_is_valid_access`
     // `bpf_ctx_range_till(cb[0], cb[4])` arm).
-    if (48..68).contains(&off) {
-        return if off + size as i32 <= 68 {
+    if SKB_CB.contains(&off) {
+        return if off + size as i32 <= SKB_CB.end {
             Ok(CtxAccess::Scalar)
         } else {
             Err(CtxError::Invalid)
         };
     }
-    // `tstamp`/`hwtstamp` are 64-bit fields (only reachable for the
-    // tc-style types here; socket_filter rejected them above).
+    // `tstamp`/`hwtstamp` are 64-bit fields (socket_filter rejected them
+    // above).
     if matches!(off, SKB_TSTAMP | SKB_HWTSTAMP) {
         return if size == 8 {
             Ok(CtxAccess::Scalar)
@@ -190,6 +281,46 @@ fn skb_read(off: i32, size: u32, socket_filter: bool) -> Result<CtxAccess, CtxEr
         return Err(CtxError::Invalid);
     }
     Ok(CtxAccess::Scalar)
+}
+
+/// The `BPF_WRITE` arm of the `__sk_buff` wrappers. `sk_filter` allows only
+/// `cb[]`; `tc_cls_act` allows `mark`, `queue_mapping`, `priority`,
+/// `tc_index`, `tc_classid`, `cb[]` and `tstamp`; `cg_skb` allows `mark`,
+/// `priority`, `cb[]` and `tstamp` (CAP_BPF, modelled as privileged).
+/// `bpf_skb_is_valid_access` then requires size 4 for the scalar fields
+/// (the default arm) and size 8 for `tstamp`; `cb[]` accepts any aligned
+/// size that stays inside the 20-byte block.
+fn skb_write(off: i32, size: u32, kind: SkbKind) -> Result<(), CtxError> {
+    if !(0..SK_BUFF_SIZE).contains(&off) {
+        return Err(CtxError::Invalid);
+    }
+    if SKB_CB.contains(&off) {
+        return if off + size as i32 <= SKB_CB.end {
+            Ok(())
+        } else {
+            Err(CtxError::Invalid)
+        };
+    }
+    let allowed = match kind {
+        SkbKind::SocketFilter => false,
+        SkbKind::SchedCls => match off {
+            SKB_MARK | SKB_QUEUE_MAPPING | SKB_PRIORITY | SKB_TC_INDEX | SKB_TC_CLASSID => {
+                size == 4
+            }
+            SKB_TSTAMP => size == 8,
+            _ => false,
+        },
+        SkbKind::CgroupSkb => match off {
+            SKB_MARK | SKB_PRIORITY => size == 4,
+            SKB_TSTAMP => size == 8,
+            _ => false,
+        },
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(CtxError::Invalid)
+    }
 }
 
 /// `__is_valid_xdp_access` + `xdp_is_valid_access` (`net/core/filter.c`).
@@ -346,6 +477,188 @@ mod tests {
     fn unmodelled_prog_types_report_the_type_gap() {
         assert_eq!(
             read(ProgType::SkLookup, 0, 4),
+            Err(CtxError::Unmodeled("program type"))
+        );
+    }
+
+    #[test]
+    fn cgroup_skb_has_its_own_read_table() {
+        // cg_skb rejects tc_classid, data_meta and wire_len outright
+        assert_eq!(
+            read(ProgType::CgroupSkb, SKB_TC_CLASSID, 4),
+            Err(CtxError::Invalid)
+        );
+        assert_eq!(
+            read(ProgType::CgroupSkb, SKB_DATA_META, 4),
+            Err(CtxError::Invalid)
+        );
+        assert_eq!(
+            read(ProgType::CgroupSkb, SKB_WIRE_LEN, 4),
+            Err(CtxError::Invalid)
+        );
+        // ... while mark/gso_segs/gso_size/hwtstamp/tstamp are readable
+        for (off, size) in [(8, 4), (164, 4), (176, 4), (152, 8), (184, 8)] {
+            assert_eq!(
+                read(ProgType::CgroupSkb, off, size),
+                Ok(CtxAccess::Scalar),
+                "off {off} size {size}"
+            );
+        }
+        // family is a narrow-readable u32 (no tc_cls_act rejection), the
+        // ip fields demand the full 4-byte access, tstamp_type is invalid
+        assert_eq!(read(ProgType::CgroupSkb, 88, 2), Ok(CtxAccess::Scalar));
+        assert_eq!(
+            read(ProgType::CgroupSkb, SKB_REMOTE_IP4, 2),
+            Err(CtxError::Invalid)
+        );
+        assert_eq!(read(ProgType::CgroupSkb, 100, 2), Err(CtxError::Invalid));
+        assert_eq!(
+            read(ProgType::CgroupSkb, SKB_TSTAMP_TYPE, 1),
+            Err(CtxError::Invalid)
+        );
+        // data stays an unmodelled pointer field, data_end likewise
+        assert_eq!(
+            read(ProgType::CgroupSkb, SKB_DATA, 4),
+            Err(CtxError::Unmodeled("__sk_buff.data"))
+        );
+        assert_eq!(
+            read(ProgType::CgroupSkb, SKB_DATA_END, 4),
+            Err(CtxError::Unmodeled("__sk_buff.data_end"))
+        );
+        // socket_filter rejects data/data_meta/data_end outright
+        assert_eq!(
+            read(ProgType::SocketFilter, SKB_DATA, 4),
+            Err(CtxError::Invalid)
+        );
+        assert_eq!(
+            read(ProgType::SocketFilter, SKB_DATA_META, 4),
+            Err(CtxError::Invalid)
+        );
+    }
+
+    #[test]
+    fn skb_writes_follow_the_wrapper_tables() {
+        // socket_filter: only cb[] is writable (any aligned size that fits)
+        for (off, size) in [
+            (48, 1),
+            (67, 1),
+            (48, 2),
+            (66, 2),
+            (48, 4),
+            (64, 4),
+            (48, 8),
+            (56, 8),
+        ] {
+            assert_eq!(
+                write(ProgType::SocketFilter, off, size),
+                Ok(()),
+                "off {off} size {size}"
+            );
+        }
+        // read-only / invalid fields for socket_filter
+        for (off, size) in [
+            (8, 4),
+            (12, 4),
+            (44, 4),
+            (68, 1),
+            (72, 4),
+            (76, 4),
+            (160, 4),
+            (152, 8),
+            (184, 8),
+        ] {
+            assert_eq!(
+                write(ProgType::SocketFilter, off, size),
+                Err(CtxError::Invalid),
+                "off {off} size {size}"
+            );
+        }
+        // cb[] write past its end
+        assert_eq!(write(ProgType::SocketFilter, 64, 8), Err(CtxError::Invalid));
+        // sched_cls: mark/queue_mapping/priority/tc_index/tc_classid (4),
+        // tstamp (8), cb[]
+        for off in [8, 12, 32, 44, 72] {
+            assert_eq!(write(ProgType::SchedCls, off, 4), Ok(()), "off {off}");
+            assert_eq!(write(ProgType::SchedCls, off, 2), Err(CtxError::Invalid));
+            // an 8-byte store is either misaligned or the wrong size
+            assert!(matches!(
+                write(ProgType::SchedCls, off, 8),
+                Err(CtxError::Invalid) | Err(CtxError::Misaligned)
+            ));
+        }
+        assert_eq!(write(ProgType::SchedCls, 8, 8), Err(CtxError::Invalid));
+        assert_eq!(write(ProgType::SchedCls, 152, 8), Ok(()));
+        assert_eq!(write(ProgType::SchedCls, 152, 4), Err(CtxError::Invalid));
+        for off in [0, 4, 68, 160, 164, 176, 180, 184, 192] {
+            assert_eq!(
+                write(ProgType::SchedCls, off, 4),
+                Err(CtxError::Invalid),
+                "off {off}"
+            );
+        }
+        assert_eq!(write(ProgType::SchedCls, 184, 8), Err(CtxError::Invalid));
+        // cgroup_skb: mark/priority/cb/tstamp only
+        assert_eq!(write(ProgType::CgroupSkb, 8, 4), Ok(()));
+        assert_eq!(write(ProgType::CgroupSkb, 32, 4), Ok(()));
+        assert_eq!(write(ProgType::CgroupSkb, 48, 4), Ok(()));
+        assert_eq!(write(ProgType::CgroupSkb, 152, 8), Ok(()));
+        for (off, size) in [
+            (12, 4),
+            (44, 4),
+            (72, 4),
+            (160, 4),
+            (164, 4),
+            (176, 4),
+            (184, 8),
+        ] {
+            assert_eq!(
+                write(ProgType::CgroupSkb, off, size),
+                Err(CtxError::Invalid),
+                "off {off} size {size}"
+            );
+        }
+    }
+
+    #[test]
+    fn ctx_write_alignment_comes_before_the_field_table() {
+        // unaligned stores report the check_ptr_alignment wording
+        assert_eq!(write(ProgType::SchedCls, 50, 4), Err(CtxError::Misaligned));
+        assert_eq!(write(ProgType::SchedCls, 49, 2), Err(CtxError::Misaligned));
+        assert_eq!(write(ProgType::SchedCls, 52, 8), Err(CtxError::Misaligned));
+        assert_eq!(write(ProgType::SchedCls, 9, 4), Err(CtxError::Misaligned));
+        assert_eq!(write(ProgType::SchedCls, -2, 4), Err(CtxError::Misaligned));
+        assert_eq!(
+            write(ProgType::SocketFilter, 67, 4),
+            Err(CtxError::Misaligned)
+        );
+        // byte accesses are always aligned, then the field table decides
+        assert_eq!(write(ProgType::SocketFilter, 47, 1), Err(CtxError::Invalid));
+        // aligned but out of range / unsupported width
+        assert_eq!(write(ProgType::SchedCls, 192, 4), Err(CtxError::Invalid));
+        assert_eq!(write(ProgType::SchedCls, -4, 4), Err(CtxError::Invalid));
+        assert_eq!(write(ProgType::SchedCls, 8, 16), Err(CtxError::Invalid));
+    }
+
+    #[test]
+    fn xdp_tracepoint_and_sklookup_writes() {
+        // xdp: every write rejected unless the program is offloaded
+        for (off, size) in [(0, 4), (8, 4), (12, 4), (16, 4), (20, 4)] {
+            assert_eq!(
+                write(ProgType::Xdp, off, size),
+                Err(CtxError::Invalid),
+                "off {off} size {size}"
+            );
+        }
+        // tracepoint: reads only (tp_prog_is_valid_access type != BPF_READ)
+        assert_eq!(write(ProgType::TracePoint, 8, 8), Err(CtxError::Invalid));
+        assert_eq!(write(ProgType::TracePoint, 16, 4), Err(CtxError::Invalid));
+        assert_eq!(
+            write(ProgType::TracePoint, 12, 8),
+            Err(CtxError::Misaligned)
+        );
+        // program type without a ctx model is a surface gap
+        assert_eq!(
+            write(ProgType::SkLookup, 0, 4),
             Err(CtxError::Unmodeled("program type"))
         );
     }

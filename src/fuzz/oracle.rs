@@ -97,7 +97,10 @@ pub fn surface_gap_kind(message: &str) -> Option<SurfaceGapKind> {
     if message.contains("unknown helper") {
         return Some(SurfaceGapKind::UnknownHelper);
     }
-    if message.contains("invalid bpf_context access") || message.contains("ctx load") {
+    // Only an unmodelled context field/pointer is a gap: an `invalid
+    // bpf_context access` is a real verdict (the kernel's
+    // is_valid_access rejects the same access).
+    if message.contains("ctx load") || message.contains("ctx store") {
         return Some(SurfaceGapKind::UnmodeledCtx);
     }
     if message.contains("not supported") {
@@ -589,6 +592,8 @@ pub fn classify_env_with_gap(
         .and_then(|report| report.unexpected_failure.as_ref())
         .and_then(|failure| match failure {
             ConcreteFailure::UnknownHelper { .. } => Some(SurfaceGapKind::UnknownHelper),
+            ConcreteFailure::CtxReadUnsupported { .. }
+            | ConcreteFailure::CtxStoreUnsupported { .. } => Some(SurfaceGapKind::UnmodeledCtx),
             ConcreteFailure::UnsupportedHelperReturn { .. }
             | ConcreteFailure::NonStackBase { .. }
             | ConcreteFailure::HelperArgMismatch { .. } => Some(SurfaceGapKind::Other),
@@ -773,6 +778,15 @@ mod tests {
             Some(SurfaceGapKind::UnknownHelper)
         );
         assert_eq!(surface_gap_kind("invalid read from stack"), None);
+        // an invalid ctx access is a verdict, not a surface gap (#195)
+        assert_eq!(
+            surface_gap_kind("invalid bpf_context access off=8 size=4"),
+            None
+        );
+        assert_eq!(
+            surface_gap_kind("ctx load of unmodeled field __sk_buff.data"),
+            Some(SurfaceGapKind::UnmodeledCtx)
+        );
     }
 
     fn outcome_clean() -> crate::runtime::RuntimeOutcome {
