@@ -21,7 +21,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rand_verifier::diff::SideVerdict;
 use rand_verifier::env::{BpfVerifierEnv, MapInfo, MapType, maps_to_sidecar_json};
@@ -99,6 +99,7 @@ fn usage() -> &'static str {
        --flags <spec>         verifier prog_flags (none|rnd-hi32|state-freq|reg-invariants)\n\
        --strict               unprivileged runtime/kernel rules\n\
        --max-enum <n>         boundary enumeration budget (default 256)\n\
+       --max-candidates <n>   candidate-list cap per program (default 4096)\n\
        --fuzz-iters <n>       mutation iterations (default 500)\n\
        --concolic             enable concolic/SMT input synthesis (default)\n\
        --no-concolic          disable concolic and branch-constraint search\n\
@@ -204,6 +205,11 @@ fn parse_args_from(argv: &[String]) -> Result<Args, String> {
                 search.max_enum_inputs = next(&mut i, arg)?
                     .parse()
                     .map_err(|_| "invalid --max-enum".to_string())?
+            }
+            "--max-candidates" => {
+                search.max_candidates = next(&mut i, arg)?
+                    .parse()
+                    .map_err(|_| "invalid --max-candidates".to_string())?
             }
             "--fuzz-iters" => {
                 search.fuzz_iters = next(&mut i, arg)?
@@ -1122,6 +1128,18 @@ impl<'a> FunnelState<'a> {
         }
     }
 
+    /// Remaining campaign-wide search budget as a per-search wall-clock
+    /// budget (`None` when the budget is unlimited). Passed into
+    /// `search_runtime` so a single large candidate list or slow candidate
+    /// cannot overrun the campaign budget.
+    fn remaining_search_budget(&self) -> Option<Duration> {
+        if self.args.search_budget_secs <= 0.0 {
+            return None;
+        }
+        let remaining = self.args.search_budget_secs - self.summary.input_search_secs;
+        Some(Duration::from_secs_f64(remaining.max(0.0)))
+    }
+
     /// Run the input search, accounting for the KPI/budget clocks.
     fn run_search(&mut self, cand: &Candidate, cfg: &RuntimeConfig) -> SearchResult {
         let budget_exhausted = self.search_budget_exhausted();
@@ -1131,7 +1149,9 @@ impl<'a> FunnelState<'a> {
         let search_cfg = if budget_exhausted {
             self.baseline_search(cand)
         } else {
-            self.search_config(cand)
+            let mut cfg = self.search_config(cand);
+            cfg.time_budget = self.remaining_search_budget();
+            cfg
         };
         let started = Instant::now();
         let result = search_runtime(&cand.insns, cfg, &search_cfg);
@@ -1374,6 +1394,7 @@ impl<'a> FunnelState<'a> {
                 let mut search_cfg = self.search_config(&cand);
                 search_cfg.max_enum_inputs = 0;
                 search_cfg.fuzz_iters = 0;
+                search_cfg.time_budget = self.remaining_search_budget();
                 let started = Instant::now();
                 let result = search_runtime(&cand.insns, &cfg, &search_cfg);
                 self.summary.input_search_secs += started.elapsed().as_secs_f64();
@@ -1648,6 +1669,13 @@ fn run_legacy(args: &Args) {
         if budget_exhausted {
             summary.search_budget_exhausted += 1;
         }
+        let remaining_budget = if args.search_budget_secs > 0.0 {
+            Some(Duration::from_secs_f64(
+                (args.search_budget_secs - summary.input_search_secs).max(0.0),
+            ))
+        } else {
+            None
+        };
         let search_cfg = if budget_exhausted {
             SearchConfig {
                 seed: mix_seed(args.seed.wrapping_add(0xABCD), iter as u64),
@@ -1660,6 +1688,7 @@ fn run_legacy(args: &Args) {
         } else {
             SearchConfig {
                 seed: mix_seed(args.seed.wrapping_add(0xABCD), iter as u64),
+                time_budget: remaining_budget,
                 ..args.search
             }
         };

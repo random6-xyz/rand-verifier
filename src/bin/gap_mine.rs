@@ -28,7 +28,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rand_verifier::diff::SideVerdict;
 use rand_verifier::env::{BpfVerifierEnv, MapInfo, MapType, maps_to_sidecar_json};
@@ -65,6 +65,8 @@ struct Args {
     idiom_ratio: u64,
     max_mutations: usize,
     max_enum: usize,
+    /// Cap on structured enumeration candidates collected per program.
+    max_candidates: usize,
     fuzz_iters: usize,
     max_steps: usize,
     unpriv: bool,
@@ -119,6 +121,7 @@ fn usage() -> &'static str {
        --idiom-ratio <pct>    idiom probability in gen mode (default 70)\n\
        --max-mutations <n>    max chained mutations in mutate mode (default 1)\n\
        --max-enum <n>         runtime search enumeration budget (default 64)\n\
+       --max-candidates <n>   candidate-list cap per program (default 4096)\n\
        --fuzz-iters <n>       runtime search mutation budget (default 100)\n\
        --max-steps <n>        per-run instruction budget (default 1000000)\n\
        --stack-limit <n>      runtime stack frame limit (default 2048 for bpf-next JIT)\n\
@@ -158,6 +161,7 @@ fn parse_args_from(argv: &[String]) -> Result<Args, String> {
     let mut idiom_ratio = 70u64;
     let mut max_mutations = 1usize;
     let mut max_enum = 64usize;
+    let mut max_candidates = 4096usize;
     let mut fuzz_iters = 100usize;
     let mut max_steps = 1_000_000usize;
     let mut unpriv = false;
@@ -227,6 +231,11 @@ fn parse_args_from(argv: &[String]) -> Result<Args, String> {
                 max_enum = next(&mut i, arg)?
                     .parse()
                     .map_err(|_| "invalid --max-enum".to_string())?
+            }
+            "--max-candidates" => {
+                max_candidates = next(&mut i, arg)?
+                    .parse()
+                    .map_err(|_| "invalid --max-candidates".to_string())?
             }
             "--fuzz-iters" => {
                 fuzz_iters = next(&mut i, arg)?
@@ -308,6 +317,7 @@ fn parse_args_from(argv: &[String]) -> Result<Args, String> {
         idiom_ratio,
         max_mutations,
         max_enum,
+        max_candidates,
         fuzz_iters,
         max_steps,
         unpriv,
@@ -1344,6 +1354,24 @@ impl<'a> FunnelState<'a> {
         }
     }
 
+    /// Remaining campaign-wide search budget as a per-search wall-clock
+    /// budget (`None` when the budget is unlimited). Passed into
+    /// `search_runtime` so a single large candidate list or slow candidate
+    /// cannot overrun the campaign budget.
+    fn remaining_search_budget(&self) -> Option<Duration> {
+        if self.args.search_budget_secs <= 0.0 {
+            return None;
+        }
+        let remaining = self.args.search_budget_secs - self.input_search_secs;
+        Some(Duration::from_secs_f64(remaining.max(0.0)))
+    }
+
+    fn budgeted_search_config(&self, cand: &Candidate) -> SearchConfig {
+        let mut cfg = self.search_config(cand);
+        cfg.time_budget = self.remaining_search_budget();
+        cfg
+    }
+
     fn note_features(&mut self, trace: &TraceSummary) {
         if !trace.ctx_reads.is_empty() {
             self.feature_channels.insert("ctx".to_string());
@@ -1404,6 +1432,7 @@ impl<'a> FunnelState<'a> {
     fn search_config(&self, cand: &Candidate) -> SearchConfig {
         SearchConfig {
             max_enum_inputs: self.args.max_enum,
+            max_candidates: self.args.max_candidates,
             fuzz_iters: self.args.fuzz_iters,
             seed: mix_seed(self.args.seed ^ 0x9E37_79B9_7F4A_7C15, cand.iter as u64),
             ..SearchConfig::default()
@@ -1546,7 +1575,7 @@ impl<'a> FunnelState<'a> {
                 let search_cfg = if budget_exhausted {
                     self.baseline_search(&cand)
                 } else {
-                    self.search_config(&cand)
+                    self.budgeted_search_config(&cand)
                 };
                 let started = Instant::now();
                 let result = search_runtime(&cand.insns, &cfg, &search_cfg);
@@ -1662,7 +1691,7 @@ impl<'a> FunnelState<'a> {
                 self.kernel_jsonl.push('\n');
 
                 let cfg = self.runtime_config(&cand, false);
-                let mut search_cfg = self.search_config(&cand);
+                let mut search_cfg = self.budgeted_search_config(&cand);
                 search_cfg.max_enum_inputs = 0;
                 search_cfg.fuzz_iters = 0;
                 let started = Instant::now();
@@ -2098,6 +2127,13 @@ fn run_legacy(args: Args, seeds: Vec<Seed>) {
         if budget_exhausted {
             search_budget_exhausted += 1;
         }
+        let remaining_budget = if args.search_budget_secs > 0.0 {
+            Some(Duration::from_secs_f64(
+                (args.search_budget_secs - input_search_secs).max(0.0),
+            ))
+        } else {
+            None
+        };
         let search_cfg = if budget_exhausted {
             SearchConfig {
                 max_enum_inputs: 0,
@@ -2110,7 +2146,9 @@ fn run_legacy(args: Args, seeds: Vec<Seed>) {
         } else {
             SearchConfig {
                 max_enum_inputs: args.max_enum,
+                max_candidates: args.max_candidates,
                 fuzz_iters: args.fuzz_iters,
+                time_budget: remaining_budget,
                 seed: mix_seed(args.seed ^ 0x9E37_79B9_7F4A_7C15, i as u64),
                 ..SearchConfig::default()
             }

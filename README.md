@@ -236,6 +236,14 @@ Performance options on the kernel-first funnel (`gap_mine`/`gap_campaign`):
 - `--search-budget-secs <n>` — campaign-wide input-search wall-clock budget;
   once spent, remaining candidates deterministically get a baseline-only
   search and are counted in `search_budget_exhausted` (0 = unlimited).
+  The remaining budget is also passed into each search and checked inside
+  candidate construction and before every candidate execution, so a single
+  large candidate list or slow candidate cannot overrun it.
+- `--max-candidates <n>` — cap on structured enumeration candidates collected
+  per program (default 4096). Each observed access contributes at most 64 lane
+  values (16 static boundaries plus up to 48 dictionary constants) and the
+  runner retains at most 4096 observed accesses per kind, so programs with
+  many accesses and a large constant dictionary stay memory-bounded.
 
 Findings are replayable: `gap_find <prog.bin> --replay-input <dir>/input.json`
 re-executes the stored input once (no search) and exits 1 iff it reproduces
@@ -260,7 +268,11 @@ call-order vectors kept as a fallback for old artifacts.
 - `--max-smt-queries <n>` — bound solver/branch queries (default 128).
 
 The search remains deterministic for a fixed seed and budget; `max_enum_inputs`,
-`fuzz_iters` and `max_smt_queries` are the hard caps.
+`max_candidates`, `fuzz_iters` and `max_smt_queries` are the hard caps.
+Candidate deduplication and ordering use the structural `Ord`/`Hash` of
+`RuntimeInput` (no debug-string keys); the candidate set is identical to the
+former debug-string dedup, but the trial order within a sorted batch is now
+numeric instead of lexicographic on the debug representation.
 
 ### Runtime differential and confirmation assets (P1-2/P1-4)
 
