@@ -316,6 +316,11 @@ pub(crate) enum ConcreteFailure {
     CtxReadUnsupported { pc: u32, field: &'static str },
     /// A context access the kernel's `is_valid_access` rejects (#135).
     InvalidCtxAccess { pc: u32, off: i32, size: u32 },
+    /// A context store whose offset is not aligned to its size (#195).
+    MisalignedCtxAccess { pc: u32, off: i32, size: u32 },
+    /// A context store the model cannot represent (program type without a
+    /// ctx model); a surface gap (#195).
+    CtxStoreUnsupported { pc: u32, field: &'static str },
     /// A helper whose abstract return type has no concrete counterpart
     /// yet (pointer returns). Unreachable for the current corpus —
     /// map_lookup fixtures fail at argument validation.
@@ -397,6 +402,16 @@ impl std::fmt::Display for ConcreteFailure {
                     "at insn {}: invalid bpf_context access off={} size={}",
                     pc, off, size
                 )
+            }
+            Self::MisalignedCtxAccess { pc, off, size } => {
+                write!(
+                    f,
+                    "at insn {}: misaligned context access off={} size={}",
+                    pc, off, size
+                )
+            }
+            Self::CtxStoreUnsupported { pc, field } => {
+                write!(f, "at insn {}: ctx store of unmodeled field {}", pc, field)
             }
             Self::UnsupportedHelperReturn { pc, imm } => {
                 write!(
@@ -1477,6 +1492,31 @@ pub(crate) fn concrete_step(
             size,
         } => {
             let base_value = read_concrete_reg(pc, state, *base)?;
+            // a context store: the program type's writable table decides
+            // (#195); the source register is read (initialization) and the
+            // ctx pointer register is unchanged
+            if let ConcreteValue::CtxPtr(addr) = base_value {
+                let _ = read_concrete_reg(pc, state, *src)?;
+                let off = (addr.wrapping_sub(CTX_BASE) as i64 + *offset as i64) as i32;
+                return match crate::ctx::write(state.prog_type, off, size.bytes() as u32) {
+                    Ok(()) => Ok(*state),
+                    Err(crate::ctx::CtxError::Misaligned) => {
+                        Err(ConcreteFailure::MisalignedCtxAccess {
+                            pc,
+                            off,
+                            size: size.bytes() as u32,
+                        })
+                    }
+                    Err(crate::ctx::CtxError::Invalid) => Err(ConcreteFailure::InvalidCtxAccess {
+                        pc,
+                        off,
+                        size: size.bytes() as u32,
+                    }),
+                    Err(crate::ctx::CtxError::Unmodeled(field)) => {
+                        Err(ConcreteFailure::CtxStoreUnsupported { pc, field })
+                    }
+                };
+            }
             let frameno = stack_ptr_frameno(pc, *base, base_value)?;
             let offset = stack_ptr_access_offset(pc, *base, base_value, *offset as i32)?;
             let (slot, in_slot) = concrete_stack_range(pc, offset, size.bytes())?;
@@ -1502,6 +1542,27 @@ pub(crate) fn concrete_step(
             size,
         } => {
             let base_value = read_concrete_reg(pc, state, *base)?;
+            if let ConcreteValue::CtxPtr(addr) = base_value {
+                let off = (addr.wrapping_sub(CTX_BASE) as i64 + *offset as i64) as i32;
+                return match crate::ctx::write(state.prog_type, off, size.bytes() as u32) {
+                    Ok(()) => Ok(*state),
+                    Err(crate::ctx::CtxError::Misaligned) => {
+                        Err(ConcreteFailure::MisalignedCtxAccess {
+                            pc,
+                            off,
+                            size: size.bytes() as u32,
+                        })
+                    }
+                    Err(crate::ctx::CtxError::Invalid) => Err(ConcreteFailure::InvalidCtxAccess {
+                        pc,
+                        off,
+                        size: size.bytes() as u32,
+                    }),
+                    Err(crate::ctx::CtxError::Unmodeled(field)) => {
+                        Err(ConcreteFailure::CtxStoreUnsupported { pc, field })
+                    }
+                };
+            }
             let frameno = stack_ptr_frameno(pc, *base, base_value)?;
             let offset = stack_ptr_access_offset(pc, *base, base_value, *offset as i32)?;
             let (slot, in_slot) = concrete_stack_range(pc, offset, size.bytes())?;
@@ -1545,11 +1606,13 @@ pub(crate) fn concrete_step(
                     | Err(crate::ctx::CtxError::Unmodeled(field)) => {
                         Err(ConcreteFailure::CtxReadUnsupported { pc, field })
                     }
-                    Err(crate::ctx::CtxError::Invalid) => Err(ConcreteFailure::InvalidCtxAccess {
-                        pc,
-                        off,
-                        size: size.bytes() as u32,
-                    }),
+                    Err(crate::ctx::CtxError::Invalid) | Err(crate::ctx::CtxError::Misaligned) => {
+                        Err(ConcreteFailure::InvalidCtxAccess {
+                            pc,
+                            off,
+                            size: size.bytes() as u32,
+                        })
+                    }
                 };
             }
             let frameno = stack_ptr_frameno(pc, *base, base_value)?;
@@ -4906,5 +4969,112 @@ mod unwind_tests {
             "{err:?}"
         );
         assert!(err.to_string().contains("unwind_goto"));
+    }
+
+    #[test]
+    fn ctx_store_writable_and_readonly_fields() {
+        use crate::prog_type::ProgType;
+        let sched = ConcreteState::initial_with(ProgType::SchedCls);
+        let state = concrete_step(0, &sched, &BpfInsn::MovImm { dst: 0, imm: 0 }).unwrap();
+        // writable field: mark (offset 8, size 4); the ctx pointer and the
+        // source register are unchanged
+        let next = concrete_step(
+            1,
+            &state,
+            &BpfInsn::StMem {
+                src: 0,
+                base: 1,
+                offset: 8,
+                size: crate::insn::MemSize::W,
+            },
+        )
+        .unwrap();
+        assert_eq!(next.regs[1], Some(ConcreteValue::CtxPtr(CTX_BASE)));
+        assert_eq!(next.regs[0], state.regs[0]);
+        // immediate store into a writable field
+        concrete_step(
+            1,
+            &state,
+            &BpfInsn::StMemImm {
+                imm: 1,
+                base: 1,
+                offset: 8,
+                size: crate::insn::MemSize::W,
+            },
+        )
+        .unwrap();
+        // read-only field
+        let err = concrete_step(
+            1,
+            &state,
+            &BpfInsn::StMem {
+                src: 0,
+                base: 1,
+                offset: 160,
+                size: crate::insn::MemSize::W,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ConcreteFailure::InvalidCtxAccess {
+                pc: 1,
+                off: 160,
+                size: 4,
+            }
+        );
+        assert!(err.to_string().contains("invalid bpf_context access"));
+        // unaligned store
+        let err = concrete_step(
+            1,
+            &state,
+            &BpfInsn::StMemImm {
+                imm: 0,
+                base: 1,
+                offset: 49,
+                size: crate::insn::MemSize::H,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ConcreteFailure::MisalignedCtxAccess {
+                pc: 1,
+                off: 49,
+                size: 2,
+            }
+        );
+        // uninitialized source
+        let err = concrete_step(
+            1,
+            &state,
+            &BpfInsn::StMem {
+                src: 2,
+                base: 1,
+                offset: 8,
+                size: crate::insn::MemSize::W,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, ConcreteFailure::UninitializedRead { pc: 1, reg: 2 });
+        // unmodelled program type is an unsupported surface
+        let lookup = ConcreteState::initial_with(ProgType::SkLookup);
+        let lookup = concrete_step(0, &lookup, &BpfInsn::MovImm { dst: 0, imm: 0 }).unwrap();
+        let err = concrete_step(
+            1,
+            &lookup,
+            &BpfInsn::StMemImm {
+                imm: 0,
+                base: 1,
+                offset: 8,
+                size: crate::insn::MemSize::W,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ConcreteFailure::CtxStoreUnsupported { .. }),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("ctx store of unmodeled field"));
     }
 }

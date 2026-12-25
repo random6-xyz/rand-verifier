@@ -2056,6 +2056,34 @@ impl<'a> SpecRunner<'a> {
                 }
                 Ok(())
             }
+            SpecValue::PtrToCtx { off: base_off } => {
+                // context store through the program type's writable table
+                // (#195); the ctx pointer register is unchanged
+                if matches!(value, SpecValue::Uninit) {
+                    return Err(self.failure(pc, "register is uninitialized (context store)"));
+                }
+                let total = base_off.saturating_add(off);
+                let total = i32::try_from(total)
+                    .map_err(|_| self.failure(pc, "context access with an out-of-range offset"))?;
+                match crate::ctx::write(self.prog_type, total, bytes as u32) {
+                    Ok(()) => Ok(()),
+                    Err(crate::ctx::CtxError::Misaligned) => Err(self.failure(
+                        pc,
+                        format!("misaligned context access off={total} size={bytes}"),
+                    )),
+                    Err(crate::ctx::CtxError::Unmodeled(field)) => Err(self.failure(
+                        pc,
+                        format!(
+                            "ctx store of unmodeled field {} (prog type {})",
+                            field, self.prog_type
+                        ),
+                    )),
+                    Err(crate::ctx::CtxError::Invalid) => Err(self.failure(
+                        pc,
+                        format!("invalid bpf_context access off={total} size={bytes}"),
+                    )),
+                }
+            }
             SpecValue::PtrToMapValue {
                 lo,
                 hi,
@@ -2192,10 +2220,12 @@ impl<'a> SpecRunner<'a> {
                             field, self.prog_type
                         ),
                     )),
-                    Err(crate::ctx::CtxError::Invalid) => Err(self.failure(
-                        pc,
-                        format!("invalid bpf_context access off={total} size={bytes}"),
-                    )),
+                    Err(crate::ctx::CtxError::Invalid) | Err(crate::ctx::CtxError::Misaligned) => {
+                        Err(self.failure(
+                            pc,
+                            format!("invalid bpf_context access off={total} size={bytes}"),
+                        ))
+                    }
                 }
             }
             SpecValue::PtrToMapValue {
@@ -3033,7 +3063,7 @@ enum Rhs {
 mod tests {
     use super::*;
     use crate::insn::opcode;
-    use crate::testutil::insn_bytes;
+    use crate::testutil::{insn_bytes, prog_bytes};
     use std::collections::HashMap;
 
     fn run(insns: &[[u8; 8]]) -> SpecVerdict {
@@ -4011,5 +4041,63 @@ mod tests {
             matches!(err, SpecVerdict::Reject(ref f) if f.message.contains("type mismatch")),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn spec_ctx_store_writable_and_readonly() {
+        use crate::prog_type::ProgType;
+        // socket_filter: cb[0] (offset 48) is writable
+        let accept = [
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 0),
+            insn_bytes(0x63, 1, 0, 48, 0), // *(u32 *)(r1 + 48) = r0
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+        ];
+        assert!(matches!(run(&accept), SpecVerdict::Accept));
+        // mark (offset 8) is read-only for socket_filter
+        let reject = [
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 0),
+            insn_bytes(0x63, 1, 0, 8, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+        ];
+        assert!(reject_contains(
+            &reject,
+            "invalid bpf_context access off=8 size=4"
+        ));
+        // unaligned cb store: check_ptr_alignment wording
+        let misaligned = [
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 0),
+            insn_bytes(0x6b, 1, 0, 49, 0), // *(u16 *)(r1 + 49) = r0
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+        ];
+        assert!(reject_contains(
+            &misaligned,
+            "misaligned context access off=49 size=2"
+        ));
+        // uninitialized source register
+        let uninit = [
+            insn_bytes(0x63, 1, 2, 48, 0), // src r2 uninitialized
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+        ];
+        assert!(reject_contains(&uninit, "uninitialized"));
+        // sched_cls: mark write accepted
+        let sched_bytes = prog_bytes(&[
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 0),
+            insn_bytes(0x63, 1, 0, 8, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+        ]);
+        let program = crate::insn::decode_program(&sched_bytes).unwrap();
+        assert!(matches!(
+            verify_spec_with(&program, &HashMap::new(), ProgType::SchedCls),
+            SpecVerdict::Accept
+        ));
+        // xdp and tracepoint reject every store
+        for prog_type in [ProgType::Xdp, ProgType::TracePoint] {
+            let program = crate::insn::decode_program(&sched_bytes).unwrap();
+            assert!(matches!(
+                verify_spec_with(&program, &HashMap::new(), prog_type),
+                SpecVerdict::Reject(_)
+            ));
+        }
     }
 }

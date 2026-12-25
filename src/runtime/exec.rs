@@ -1551,6 +1551,78 @@ impl Exec<'_> {
             Err(crate::ctx::CtxError::Unmodeled(field)) => {
                 Err(self.unsupported(pc, format!("ctx field {field} not modeled")))
             }
+            Err(crate::ctx::CtxError::Invalid) | Err(crate::ctx::CtxError::Misaligned) => Err(self
+                .viol(
+                    pc,
+                    insn,
+                    GapClass::G2,
+                    "ctx",
+                    field_off as i64,
+                    size as u32,
+                    format!("invalid context access off={field_off} size={size}"),
+                    Origin::Ctx {
+                        off: field_off,
+                        size: size as u32,
+                    },
+                )),
+        }
+    }
+
+    /// A context store through the program type's writable table (#195):
+    /// writable scalar fields accept a store (the runtime does not keep a
+    /// mutable context image), read-only/invalid fields are a violation
+    /// with the kernel's wording, and an unmodelled program type is an
+    /// honest unsupported surface.
+    fn ctx_store(
+        &mut self,
+        pc: u32,
+        insn: &BpfInsn,
+        ptr: Ptr,
+        insn_off: i64,
+        size: usize,
+        value: RtValue,
+    ) -> R<()> {
+        let field_off_i64 = ptr.offset + insn_off;
+        if field_off_i64 < i32::MIN as i64 || field_off_i64 > i32::MAX as i64 {
+            return Err(self.viol(
+                pc,
+                insn,
+                GapClass::G2,
+                "ctx",
+                field_off_i64,
+                size as u32,
+                "context access offset overflow",
+                ptr.origin,
+            ));
+        }
+        let field_off = field_off_i64 as i32;
+        if !self.cfg.privileged && matches!(value, RtValue::Ptr(_)) {
+            return Err(self.viol(
+                pc,
+                insn,
+                GapClass::G3,
+                "ctx",
+                field_off as i64,
+                size as u32,
+                "pointer leaks addr into ctx",
+                ptr.origin,
+            ));
+        }
+        match crate::ctx::write(self.cfg.prog_type, field_off, size as u32) {
+            Ok(()) => Ok(()),
+            Err(crate::ctx::CtxError::Misaligned) => Err(self.viol(
+                pc,
+                insn,
+                GapClass::G2,
+                "ctx",
+                field_off as i64,
+                size as u32,
+                format!("misaligned context access off={field_off} size={size}"),
+                Origin::Ctx {
+                    off: field_off,
+                    size: size as u32,
+                },
+            )),
             Err(crate::ctx::CtxError::Invalid) => Err(self.viol(
                 pc,
                 insn,
@@ -1558,12 +1630,15 @@ impl Exec<'_> {
                 "ctx",
                 field_off as i64,
                 size as u32,
-                format!("invalid context access off={field_off} size={size}"),
+                format!("invalid bpf_context access off={field_off} size={size}"),
                 Origin::Ctx {
                     off: field_off,
                     size: size as u32,
                 },
             )),
+            Err(crate::ctx::CtxError::Unmodeled(field)) => {
+                Err(self.unsupported(pc, format!("ctx store of unmodeled field {field}")))
+            }
         }
     }
 
@@ -1860,10 +1935,10 @@ impl Exec<'_> {
                 PtrRegion::Stack { frame } => {
                     self.stack_store(pc, insn, frame, p.offset + insn_off, size, value, p.origin)
                 }
-                // Scalar writes to writable context fields (`mark`, `cb`,
-                // `priority`, ...) are allowed; read-only fields are rejected
-                // by the kernel verifier upstream and never reach a GAP.
-                PtrRegion::Ctx => Ok(()),
+                // Context stores go through the program type's writable
+                // field table (#195): writable fields accept, read-only
+                // ones reject with the kernel's wording.
+                PtrRegion::Ctx => self.ctx_store(pc, insn, p, insn_off, size, value),
                 PtrRegion::MapValue { .. } | PtrRegion::MapSlice { .. } => {
                     self.map_store(pc, insn, p, insn_off, size, value)
                 }

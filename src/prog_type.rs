@@ -185,9 +185,8 @@ impl ProgType {
             // `bpf_skb_is_valid_access` backs these four types
             // (sk_filter_is_valid_access adds its own rejections).
             ProgType::SocketFilter => Some(CtxModel::SocketFilter),
-            ProgType::SchedCls | ProgType::SchedAct | ProgType::CgroupSkb => {
-                Some(CtxModel::SchedCls)
-            }
+            ProgType::SchedCls | ProgType::SchedAct => Some(CtxModel::SchedCls),
+            ProgType::CgroupSkb => Some(CtxModel::CgroupSkb),
             ProgType::Xdp => Some(CtxModel::Xdp),
             ProgType::TracePoint => Some(CtxModel::TracePoint),
             _ => None,

@@ -730,4 +730,29 @@ mod tests {
         // kill it here
         assert_eq!(live_slots(&l, 2), vec![0]);
     }
+
+    #[test]
+    fn ctx_store_reads_source_and_ctx_pointer() {
+        // r2 = 0; *(u32 *)(r1 + 8) = r2; r0 = 0; exit — the store reads
+        // the source register and the ctx pointer, and defines nothing
+        let program = vec![
+            BpfInsn::MovImm { dst: 2, imm: 0 },
+            BpfInsn::StMem {
+                src: 2,
+                base: 1,
+                offset: 8,
+                size: crate::insn::MemSize::W,
+            },
+            BpfInsn::MovImm { dst: 0, imm: 0 },
+            BpfInsn::Exit,
+        ];
+        let l = analyze(&program);
+        assert_eq!(live_regs(&l, 0), vec![1]);
+        assert_eq!(live_regs(&l, 1), vec![1, 2]);
+        assert_eq!(live_regs(&l, 2), Vec::<u8>::new());
+        assert_eq!(live_regs(&l, 3), vec![0]);
+        for pc in 0..4 {
+            assert_eq!(live_slots(&l, pc), Vec::<usize>::new());
+        }
+    }
 }

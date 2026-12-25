@@ -1575,7 +1575,25 @@ mod tests {
 
     #[test]
     fn ctx_store_is_writable_and_unknown_map_fd_is_unsupported() {
-        // *(u32 *)(r1 + 8) = 0; exit
+        // *(u32 *)(r1 + 48) = 0; exit — cb[0] is writable for the
+        // default socket_filter context
+        let prog = vec![
+            BpfInsn::StMemImm {
+                imm: 0,
+                base: 1,
+                offset: 48,
+                size: MemSize::W,
+            },
+            BpfInsn::MovImm { dst: 0, imm: 0 },
+            exit(0),
+        ];
+        let out = run(&prog, &base());
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        // read-only field (mark for socket_filter): kernel wording
         let prog = vec![
             BpfInsn::StMemImm {
                 imm: 0,
@@ -1587,6 +1605,52 @@ mod tests {
             exit(0),
         ];
         let out = run(&prog, &base());
+        let v = out.violation().expect("read-only ctx store");
+        assert!(
+            v.detail.contains("invalid bpf_context access off=8 size=4"),
+            "{}",
+            v.detail
+        );
+        // unaligned cb store: check_ptr_alignment wording
+        let prog = vec![
+            BpfInsn::StMemImm {
+                imm: 0,
+                base: 1,
+                offset: 49,
+                size: MemSize::H,
+            },
+            BpfInsn::MovImm { dst: 0, imm: 0 },
+            exit(0),
+        ];
+        let out = run(&prog, &base());
+        let v = out.violation().expect("misaligned ctx store");
+        assert!(
+            v.detail.contains("misaligned context access off=49 size=2"),
+            "{}",
+            v.detail
+        );
+        // pointer source: allowed for a writable field under the
+        // privileged model (allow_ptr_leaks), rejected otherwise
+        let prog = vec![
+            BpfInsn::StMem {
+                src: 1,
+                base: 1,
+                offset: 48,
+                size: MemSize::W,
+            },
+            BpfInsn::MovImm { dst: 0, imm: 0 },
+            exit(0),
+        ];
+        let out = run(&prog, &base());
+        let v = out.violation().expect("unpriv pointer leak into ctx");
+        assert!(
+            v.detail.contains("pointer leaks addr into ctx"),
+            "{}",
+            v.detail
+        );
+        let mut privileged = cfg();
+        privileged.privileged = true;
+        let out = run_runtime(&prog, &privileged, &RuntimeInput::baseline(&privileged));
         assert!(
             matches!(out.status, RuntimeStatus::Clean),
             "{:?}",
