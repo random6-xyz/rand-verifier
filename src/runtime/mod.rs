@@ -1158,55 +1158,69 @@ mod tests {
 
     #[test]
     fn map_lookup_null_versus_hit() {
-        // key 0 at r10-4; r1 = map fd 1; r2 = r10-4; call 1;
+        // key at r10-4; r1 = map fd 1; r2 = r10-4; call 1;
         // if r0 == 0 goto +2; r0 = *(u64 *)(r0 + 0); exit; r0 = 0; exit
-        let prog = vec![
-            BpfInsn::StMemImm {
-                imm: 0,
-                base: 10,
-                offset: -4,
-                size: MemSize::W,
-            },
-            BpfInsn::LdMapFd {
-                dst: 1,
-                fd: 1,
-                key_size: 4,
-                value_size: 8,
-                map_type: 0,
-            },
-            BpfInsn::MovReg { dst: 2, src: 10 },
-            BpfInsn::AddImm { dst: 2, imm: -4 },
-            BpfInsn::Call { imm: 1 },
-            BpfInsn::JeqImm {
-                dst: 0,
-                imm: 0,
-                offset: 2,
-            },
-            BpfInsn::LdMem {
-                dst: 0,
-                base: 0,
-                offset: 0,
-                size: MemSize::DW,
-                sign_extend: false,
-            },
-            exit(0),
-            BpfInsn::MovImm { dst: 0, imm: 0 },
-            exit(0),
-        ];
+        let prog = |key: i32| {
+            vec![
+                BpfInsn::StMemImm {
+                    imm: key,
+                    base: 10,
+                    offset: -4,
+                    size: MemSize::W,
+                },
+                BpfInsn::LdMapFd {
+                    dst: 1,
+                    fd: 1,
+                    key_size: 4,
+                    value_size: 8,
+                    map_type: 0,
+                },
+                BpfInsn::MovReg { dst: 2, src: 10 },
+                BpfInsn::AddImm { dst: 2, imm: -4 },
+                BpfInsn::Call { imm: 1 },
+                BpfInsn::JeqImm {
+                    dst: 0,
+                    imm: 0,
+                    offset: 2,
+                },
+                BpfInsn::LdMem {
+                    dst: 0,
+                    base: 0,
+                    offset: 0,
+                    size: MemSize::DW,
+                    sign_extend: false,
+                },
+                exit(0),
+                BpfInsn::MovImm { dst: 0, imm: 0 },
+                exit(0),
+            ]
+        };
         let mut input = base();
         input
             .map_values
             .insert((1, 0), vec![9, 0, 0, 0, 0, 0, 0, 0]);
-        let out = run(&prog, &input);
+        // ARRAY lookup with an in-range key (0 < max_entries=2) always hits:
+        // `array_map_lookup_elem()` fails only for an out-of-range index and
+        // the verifier elides PTR_MAYBE_NULL (`can_elide_value_nullness`), so
+        // the miss bit of the decision channel has no effect.
+        let out = run(&prog(0), &input);
         assert!(
             matches!(out.status, RuntimeStatus::Clean),
             "{:?}",
             out.status
         );
         assert_eq!(out.trace.retval, Some(9));
-        // decision bit 0 forces a lookup miss -> NULL, branch to exit(0)
         input.decisions = vec![1];
-        let out = run(&prog, &input);
+        let out = run(&prog(0), &input);
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        assert_eq!(out.trace.retval, Some(9));
+        // an out-of-range key (2 >= max_entries) is the only way an ARRAY
+        // lookup returns NULL: the program takes the null branch.
+        let out = run(&prog(2), &input);
         assert!(
             matches!(out.status, RuntimeStatus::Clean),
             "{:?}",

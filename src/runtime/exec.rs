@@ -35,7 +35,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::env::MapInfo;
+use crate::env::{MapInfo, MapType};
 use crate::exec::{AluOp, AluWidth, alu_const32, alu_const64, branch_target};
 use crate::helper::{
     ArgType, HelperReturn, KfuncArgKind, KfuncOp, KfuncReturnKind, helper_prototype,
@@ -3544,6 +3544,32 @@ impl Exec<'_> {
         Ok(self.mem.kptr_slots.insert(key, new_obj).flatten())
     }
 
+    /// `bpf_map_lookup_elem` (helper 1).
+    ///
+    /// An ARRAY map is deterministic: `array_map_lookup_elem()`
+    /// (kernel/bpf/arraymap.c) returns NULL exactly when
+    /// `index >= max_entries`, and the map value otherwise. The kernel
+    /// verifier models the same fact: `can_elide_value_nullness()`
+    /// (kernel/bpf/verifier.c:13659) accepts ARRAY/PERCPU_ARRAY maps, and
+    /// `check_helper_call()` clears `PTR_MAYBE_NULL` from R0 once
+    /// `get_max_map_key()` proves the stack key is below `max_entries`
+    /// (`env->bpf_capable`).
+    ///
+    /// So the miss bit of the decision channel must not fabricate a NULL
+    /// result for an in-range ARRAY key: no input reaches that path at run
+    /// time, and the kernel treats the branch on it as dead code. That is
+    /// exactly the bounded loop of issue #205 (`call 1` with
+    /// `if r0 == 0 goto pc-2`): the kernel verifies the loop body once with
+    /// the header state (R1 = map_ptr) and never re-executes the header with
+    /// the helper-clobbered R1..R5, so the runtime's G5 on the back edge was a
+    /// false positive. When the key can be out of range (a non-constant key,
+    /// or one >= `max_entries`) the NULL result stays reachable and the
+    /// kernel itself rejects the same back edge with `R1 !read_ok`.
+    ///
+    /// The decision channel is still consumed so keyed decision ordinals stay
+    /// aligned with the input search; the miss bit only applies to map types
+    /// whose lookup may fail for an in-range key (the kernel does not elide
+    /// nullness for them either).
     fn helper_map_lookup(&mut self, pc: u32, insn: &BpfInsn) -> R<RtValue> {
         let (fd, info) = self.map_arg(pc, insn, 1, 1)?;
         let key_val = self.read_reg(pc, insn, 2)?;
@@ -3553,6 +3579,7 @@ impl Exec<'_> {
         let key_sym = self.sym_stack_value(key_val, info.key_size as usize);
         let decision = self.next_decision(pc);
         let dsym = self.last_decision_sym.take();
+        let elide_nullness = info.map_type == MapType::Array;
         let nonzero_bits = Ptr::new(PtrRegion::MapValue { fd, index }, 0).bits();
         if let Some(sym) = self.sym.as_mut()
             && let Some(d) = dsym.as_ref()
@@ -3563,10 +3590,11 @@ impl Exec<'_> {
                 key_sym.as_ref(),
                 info.max_entries as u64,
                 nonzero_bits,
+                elide_nullness,
             );
             self.call_sym = Some(result);
         }
-        let miss = decision & 1 != 0;
+        let miss = !elide_nullness && decision & 1 != 0;
         if miss || index >= info.max_entries as u64 {
             Ok(RtValue::scalar(0, Origin::Helper { id: 1, pc }))
         } else {
@@ -5857,5 +5885,150 @@ mod tests {
         let v = violation(&out);
         assert_eq!(v.class, GapClass::G4);
         assert!(v.detail.contains("no longer live"), "{}", v.detail);
+    }
+
+    /// Issue #205: a bounded loop whose header calls `bpf_map_lookup_elem`
+    /// (helper 1) with an in-range ARRAY key and loops back while R0 == 0.
+    ///
+    /// Triage of `G5|pc=6|insn=call #` (w2 mut-2026122520-33837) against the
+    /// bpf-next `6eb627effe3d` guest showed the kernel accepts this shape
+    /// because the back edge is dead code, not because it prunes the loop
+    /// header: `can_elide_value_nullness()` (kernel/bpf/verifier.c:13659) is
+    /// true for ARRAY maps, and with the key proven below `max_entries`
+    /// (`get_max_map_key()`) `check_helper_call()` clears PTR_MAYBE_NULL from
+    /// R0, so `if r0 == 0 goto pc-2` is never taken. The kernel log prints
+    /// only one trip (`R1=map_ptr` at pc 6, no back-edge state) and the loop
+    /// body is verified once. With the same loop and an out-of-range or
+    /// non-constant key the kernel *does* re-verify the header with the
+    /// helper-clobbered R1..R5 and rejects it with `R1 !read_ok` (verified on
+    /// the guest for keys 1 and `bpf_ktime_get_ns()`).
+    mod loop_backedge_helper_args {
+        use super::*;
+        use crate::runtime::input::{SearchConfig, search_runtime};
+
+        /// `ldimm64 r1, map_fd(1); r2 = r10 - 8; r3 = KEY; *(u64 *)(r10 - 8) = r3;
+        /// 6: call 1; 7: if r0 == 0 goto pc-2; r4 = *(u64 *)r0; r0 = 1; exit`
+        /// (pc numbering includes the transparent ldimm64 second slot).
+        fn lookup_loop(key: i32) -> Vec<BpfInsn> {
+            vec![
+                BpfInsn::LdMapFd {
+                    dst: 1,
+                    fd: 1,
+                    key_size: 4,
+                    value_size: 8,
+                    map_type: 0,
+                },
+                BpfInsn::LdImm64Second { imm_hi: 0 },
+                BpfInsn::MovReg { dst: 2, src: 10 },
+                BpfInsn::AddImm { dst: 2, imm: -8 },
+                BpfInsn::MovImm { dst: 3, imm: key },
+                BpfInsn::StMem {
+                    src: 3,
+                    base: 10,
+                    offset: -8,
+                    size: MemSize::DW,
+                },
+                call(1),
+                BpfInsn::JeqImm {
+                    dst: 0,
+                    imm: 0,
+                    offset: -2,
+                },
+                BpfInsn::LdMem {
+                    dst: 4,
+                    base: 0,
+                    offset: 0,
+                    size: MemSize::DW,
+                    sign_extend: false,
+                },
+                BpfInsn::MovImm { dst: 0, imm: 1 },
+                exit(),
+            ]
+        }
+
+        fn cfg(privileged: bool) -> RuntimeConfig {
+            let mut maps = HashMap::new();
+            maps.insert(1, MapInfo::array_default());
+            RuntimeConfig {
+                maps,
+                privileged,
+                ..RuntimeConfig::default()
+            }
+        }
+
+        #[test]
+        fn in_range_array_lookup_loop_backedge_is_clean() {
+            for privileged in [false, true] {
+                let cfg = cfg(privileged);
+                // The campaign input: decision bit 0 set (the old miss path),
+                // keyed at (pc 6, ordinal 0) with the stored U64_MAX value.
+                let mut input = base(&cfg);
+                input.decisions = vec![1];
+                input.set_decision(6, 0, u64::MAX);
+                let out = run(&lookup_loop(0), &cfg, &input);
+                assert!(
+                    matches!(out.status, RuntimeStatus::Clean),
+                    "kernel ACCEPTs this shape (privileged={privileged}): {:?}",
+                    out.status
+                );
+                assert_eq!(out.trace.retval, Some(1));
+                // The back edge is dead: the call runs once, never with the
+                // helper-clobbered R1..R5.
+                assert_eq!(out.trace.helper_calls, vec![(6, 1)]);
+
+                let result = search_runtime(&lookup_loop(0), &cfg, &SearchConfig::default());
+                assert!(
+                    matches!(result.outcome.status, RuntimeStatus::Clean),
+                    "input search must not report the dead back edge: {:?}",
+                    result.outcome.status
+                );
+            }
+        }
+
+        #[test]
+        fn out_of_range_key_loop_backedge_still_reports_g5() {
+            // key 1 >= max_entries(1): the lookup really returns NULL, the
+            // back edge is feasible, and the second `call 1` reads R1 after
+            // the first call clobbered it. Kernel: REJECT `R1 !read_ok`.
+            let cfg = cfg(false);
+            let out = run(&lookup_loop(1), &cfg, &base(&cfg));
+            let v = violation(&out);
+            assert_eq!(v.class, GapClass::G5);
+            assert_eq!(v.pc, 6);
+            assert!(
+                v.detail.contains("uninitialized register r1"),
+                "{}",
+                v.detail
+            );
+        }
+
+        #[test]
+        fn second_iteration_uninitialized_register_still_reports_g5() {
+            // r1 = 0; 1: if r1 != 0 goto 4; r1 = 1; goto 1;
+            // 4: r0 = r6 (never initialized on the second trip); exit.
+            // Kernel: REJECT `R6 !read_ok` at insn 4.
+            let prog = vec![
+                BpfInsn::MovImm { dst: 1, imm: 0 },
+                BpfInsn::JneImm {
+                    dst: 1,
+                    imm: 0,
+                    offset: 2,
+                },
+                BpfInsn::MovImm { dst: 1, imm: 1 },
+                BpfInsn::Jmp { offset: -3 },
+                BpfInsn::MovReg { dst: 0, src: 6 },
+                exit(),
+            ];
+            let cfg = RuntimeConfig::default();
+            let out = run(&prog, &cfg, &base(&cfg));
+            let v = violation(&out);
+            assert_eq!(v.class, GapClass::G5);
+            assert_eq!(v.pc, 4);
+            assert!(
+                v.detail.contains("uninitialized register r6"),
+                "{}",
+                v.detail
+            );
+        }
     }
 }
