@@ -3892,6 +3892,12 @@ impl Exec<'_> {
                 Ok(info.value_size as u64 - target.offset as u64)
             }
             PtrRegion::Stack { frame } => {
+                if (frame as usize) >= self.frames.len() {
+                    return Err(self.unsupported(
+                        pc,
+                        format!("dynptr_from_mem data pointer to inactive stack frame {frame}"),
+                    ));
+                }
                 let limit = self.cfg.stack_limit as i64;
                 if target.offset > 0 || target.offset < -limit {
                     return Err(self.viol(
@@ -3934,6 +3940,14 @@ impl Exec<'_> {
                 Ok(cell.bytes[start..start + len].to_vec())
             }
             PtrRegion::Stack { frame } => {
+                // A dynptr whose target frame has already returned is dead:
+                // never index the live frame stack with a stale frame number.
+                if (frame as usize) >= self.frames.len() {
+                    return Err(self.unsupported(
+                        pc,
+                        format!("dynptr target stack frame {frame} is no longer active"),
+                    ));
+                }
                 let start = target.offset + self.cfg.stack_limit as i64 + dyn_off as i64;
                 if start < 0 || start as usize + len > MAX_STACK_SIZE {
                     return Err(self.unsupported(pc, "dynptr target range outside the stack frame"));
@@ -4205,16 +4219,29 @@ impl Exec<'_> {
         }
     }
 
-    /// Invalidate the dynptrs of a callee frame whose lifetime ended
-    /// (`kernel/bpf/verifier.c`: "Invalidate callee-local dynptrs and their
-    /// slices before the frame goes away").
+    /// Invalidate every dynptr that the callee frame `frame` owns or
+    /// points into, and the slices it issued. Mirrors
+    /// `destroy_dynptrs_in_stack_slots(env, callee, ...)` plus
+    /// `invalidate_stack_slices(env, callee->frameno, ...)`
+    /// (`kernel/bpf/verifier.c`): a callee-local dynptr slot dies with the
+    /// frame, and a dynptr whose backing stack range lives in the dying frame
+    /// cannot outlive it. The runtime models stack-backed dynptrs (the pinned
+    /// kernel rejects `PTR_TO_STACK` data for `bpf_dynptr_from_mem` with
+    /// "Unsupported reg type fp"), so a dynptr stored in a caller slot may
+    /// still target the callee frame and must be dropped here.
     fn invalidate_frame_dynptrs(&mut self, frame: u8) {
         let keys: Vec<DynptrKey> = self
             .mem
             .dynptrs
-            .keys()
-            .copied()
-            .filter(|key| key.frame == frame)
+            .iter()
+            .filter(|(key, slot)| {
+                key.frame == frame
+                    || matches!(
+                        slot.target.region,
+                        PtrRegion::Stack { frame: target_frame } if target_frame == frame
+                    )
+            })
+            .map(|(key, _)| *key)
             .collect();
         for key in keys {
             self.invalidate_dynptr(key);
@@ -6014,6 +6041,200 @@ mod tests {
         let v = violation(&out);
         assert_eq!(v.class, GapClass::G4);
         assert!(v.detail.contains("no longer live"), "{}", v.detail);
+    }
+
+    /// Issue #224: a callee creates a dynptr whose backing range is in its own
+    /// (callee) stack frame but whose slot lives in the caller frame. When the
+    /// callee returns, the dynptr must die with the target frame; a later
+    /// `bpf_dynptr_read` in the caller must not index the popped frame.
+    #[test]
+    fn callee_dynptr_targeting_its_own_frame_does_not_survive_return() {
+        let cfg = helper_cfg();
+        // main: allocate slot r10-16, r6 = slot; call sub;
+        //       then read(r10 - 64, 8, r6, 0, 0)
+        // sub:  r6 = r1 (caller slot); from_mem(r10 - 32, 8, 0, r6); exit
+        let prog = vec![
+            BpfInsn::MovReg { dst: 1, src: 10 },  // pc 0
+            BpfInsn::AddImm { dst: 1, imm: -16 }, // pc 1
+            BpfInsn::MovImm { dst: 2, imm: 0 },   // pc 2
+            BpfInsn::StMem {
+                src: 2,
+                base: 10,
+                offset: -16,
+                size: MemSize::DW,
+            }, // pc 3
+            BpfInsn::StMem {
+                src: 2,
+                base: 10,
+                offset: -8,
+                size: MemSize::DW,
+            }, // pc 4
+            BpfInsn::MovReg { dst: 6, src: 1 },   // pc 5: r6 = r10 - 16
+            BpfInsn::MovReg { dst: 1, src: 6 },   // pc 6
+            BpfInsn::CallSub { offset: 10 },      // pc 7 -> pc 18
+            BpfInsn::MovReg { dst: 1, src: 10 },  // pc 8
+            BpfInsn::AddImm { dst: 1, imm: -64 }, // pc 9
+            BpfInsn::MovImm { dst: 2, imm: 8 },   // pc 10
+            BpfInsn::MovReg { dst: 3, src: 6 },   // pc 11
+            BpfInsn::MovImm { dst: 4, imm: 0 },   // pc 12
+            BpfInsn::MovImm { dst: 5, imm: 0 },   // pc 13
+            call(201),                            // pc 14
+            BpfInsn::MovImm { dst: 0, imm: 0 },   // pc 15
+            exit(),                               // pc 16
+            BpfInsn::MovReg { dst: 0, src: 0 },   // pc 17 (nop)
+            // subprogram
+            BpfInsn::MovReg { dst: 6, src: 1 }, // pc 18: r6 = caller slot
+            BpfInsn::MovReg { dst: 1, src: 10 }, // pc 19
+            BpfInsn::AddImm { dst: 1, imm: -32 }, // pc 20: callee stack data
+            BpfInsn::MovImm { dst: 2, imm: 8 }, // pc 21
+            BpfInsn::MovImm { dst: 3, imm: 0 }, // pc 22
+            BpfInsn::MovReg { dst: 4, src: 6 }, // pc 23: caller slot
+            call(197),                          // pc 24
+            BpfInsn::MovImm { dst: 0, imm: 0 }, // pc 25
+            exit(),                             // pc 26
+        ];
+        let out = run(&prog, &cfg, &base(&cfg));
+        // The dynptr died with the callee frame, so the read is a helper
+        // contract violation rather than a panic.
+        let v = violation(&out);
+        assert_eq!(v.class, GapClass::G4);
+        assert_eq!(v.pc, 14);
+    }
+
+    /// Issue #224: the same shape through `bpf_dynptr_write` (202) is also a
+    /// contract violation, not an index into the popped frame.
+    #[test]
+    fn callee_dynptr_targeting_its_own_frame_cannot_be_written_after_return() {
+        let cfg = helper_cfg();
+        // sub: from_mem(r10 - 32, 8, 0, caller slot); exit
+        // main: write(r6 /* caller slot */, 0, r10 - 64, 8, 0)
+        let prog = vec![
+            BpfInsn::MovReg { dst: 1, src: 10 },  // pc 0
+            BpfInsn::AddImm { dst: 1, imm: -16 }, // pc 1
+            BpfInsn::MovImm { dst: 2, imm: 0 },   // pc 2
+            BpfInsn::StMem {
+                src: 2,
+                base: 10,
+                offset: -16,
+                size: MemSize::DW,
+            }, // pc 3
+            BpfInsn::StMem {
+                src: 2,
+                base: 10,
+                offset: -8,
+                size: MemSize::DW,
+            }, // pc 4
+            BpfInsn::MovReg { dst: 6, src: 1 },   // pc 5
+            BpfInsn::MovReg { dst: 1, src: 6 },   // pc 6
+            BpfInsn::CallSub { offset: 10 },      // pc 7 -> pc 18
+            BpfInsn::MovReg { dst: 1, src: 6 },   // pc 8: dynptr slot
+            BpfInsn::MovImm { dst: 2, imm: 0 },   // pc 9
+            BpfInsn::MovReg { dst: 3, src: 10 },  // pc 10
+            BpfInsn::AddImm { dst: 3, imm: -64 }, // pc 11
+            BpfInsn::MovImm { dst: 4, imm: 8 },   // pc 12
+            BpfInsn::MovImm { dst: 5, imm: 0 },   // pc 13
+            call(202),                            // pc 14
+            BpfInsn::MovImm { dst: 0, imm: 0 },   // pc 15
+            exit(),                               // pc 16
+            BpfInsn::MovReg { dst: 0, src: 0 },   // pc 17 (nop)
+            // subprogram
+            BpfInsn::MovReg { dst: 6, src: 1 },   // pc 18
+            BpfInsn::MovReg { dst: 1, src: 10 },  // pc 19
+            BpfInsn::AddImm { dst: 1, imm: -32 }, // pc 20
+            BpfInsn::MovImm { dst: 2, imm: 8 },   // pc 21
+            BpfInsn::MovImm { dst: 3, imm: 0 },   // pc 22
+            BpfInsn::MovReg { dst: 4, src: 6 },   // pc 23
+            call(197),                            // pc 24
+            BpfInsn::MovImm { dst: 0, imm: 0 },   // pc 25
+            exit(),                               // pc 26
+        ];
+        let out = run(&prog, &cfg, &base(&cfg));
+        let v = violation(&out);
+        assert_eq!(v.class, GapClass::G4);
+        assert_eq!(v.pc, 14);
+    }
+
+    /// Issue #224: a callee spills a pointer to its own stack frame into a
+    /// caller stack slot. After the return the caller holds a stack pointer to
+    /// an inactive frame; `bpf_dynptr_from_mem` must report the dead target
+    /// instead of accepting or indexing it.
+    #[test]
+    fn dynptr_from_mem_with_a_pointer_to_a_dead_frame_is_unsupported() {
+        let cfg = helper_cfg();
+        // main: call sub(r10 - 32); r1 = *(u64 *)(r10 - 32) /* dead frame ptr */;
+        //       from_mem(r1, 8, 0, r10 - 16); exit
+        // sub:  *(u64 *)(r1) = r10; r0 = 0; exit
+        let prog = vec![
+            BpfInsn::MovReg { dst: 1, src: 10 },  // pc 0
+            BpfInsn::AddImm { dst: 1, imm: -32 }, // pc 1
+            BpfInsn::CallSub { offset: 8 },       // pc 2 -> pc 11
+            BpfInsn::LdMem {
+                dst: 1,
+                base: 10,
+                offset: -32,
+                size: MemSize::DW,
+                sign_extend: false,
+            }, // pc 3: load the callee-frame pointer
+            BpfInsn::MovImm { dst: 2, imm: 8 },   // pc 4
+            BpfInsn::MovImm { dst: 3, imm: 0 },   // pc 5
+            BpfInsn::MovReg { dst: 4, src: 10 },  // pc 6
+            BpfInsn::AddImm { dst: 4, imm: -16 }, // pc 7
+            call(197),                            // pc 8
+            BpfInsn::MovImm { dst: 0, imm: 0 },   // pc 9
+            exit(),                               // pc 10
+            // subprogram
+            BpfInsn::StMem {
+                src: 10,
+                base: 1,
+                offset: 0,
+                size: MemSize::DW,
+            }, // pc 11: spill r10 (frame 1) into the caller's stack
+            BpfInsn::MovImm { dst: 0, imm: 0 }, // pc 12
+            exit(),                             // pc 13
+        ];
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(
+            unsupported_reason(&out).contains("inactive stack frame"),
+            "{:?}",
+            out.status
+        );
+    }
+
+    /// Issue #224 (legitimate case): a callee-local dynptr over the callee's
+    /// own stack frame still round-trips while that frame is active.
+    #[test]
+    fn callee_local_dynptr_over_its_own_frame_roundtrips() {
+        let cfg = helper_cfg();
+        let prog = vec![
+            BpfInsn::MovImm { dst: 0, imm: 0 }, // pc 0
+            BpfInsn::CallSub { offset: 1 },     // pc 1 -> pc 3
+            exit(),                             // pc 2
+            // subprogram
+            BpfInsn::MovReg { dst: 1, src: 10 },  // pc 3
+            BpfInsn::AddImm { dst: 1, imm: -32 }, // pc 4
+            BpfInsn::MovImm { dst: 2, imm: 8 },   // pc 5
+            BpfInsn::MovImm { dst: 3, imm: 0 },   // pc 6
+            BpfInsn::MovReg { dst: 4, src: 10 },  // pc 7
+            BpfInsn::AddImm { dst: 4, imm: -16 }, // pc 8
+            call(197),                            // pc 9
+            BpfInsn::MovReg { dst: 1, src: 10 },  // pc 10
+            BpfInsn::AddImm { dst: 1, imm: -48 }, // pc 11
+            BpfInsn::MovImm { dst: 2, imm: 8 },   // pc 12
+            BpfInsn::MovReg { dst: 3, src: 10 },  // pc 13
+            BpfInsn::AddImm { dst: 3, imm: -16 }, // pc 14
+            BpfInsn::MovImm { dst: 4, imm: 0 },   // pc 15
+            BpfInsn::MovImm { dst: 5, imm: 0 },   // pc 16
+            call(201),                            // pc 17
+            BpfInsn::MovImm { dst: 0, imm: 0 },   // pc 18
+            exit(),                               // pc 19
+        ];
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        assert_eq!(out.trace.retval, Some(0));
     }
 
     /// Issue #205: a bounded loop whose header calls `bpf_map_lookup_elem`
