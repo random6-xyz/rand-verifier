@@ -12,7 +12,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(feature = "smt")]
 use super::BranchOp;
-use super::{BranchConstraint, InputVar, Origin, RuntimeInput, TraceSummary};
+use super::{
+    BranchConstraint, InputVar, MAX_INPUT_CTX_LEN, MAX_INPUT_MAP_VALUE_LEN, MAX_INPUT_PACKET_LEN,
+    Origin, RuntimeConfig, RuntimeInput, TraceSummary,
+};
 use crate::exec::{AluOp, AluWidth};
 use crate::state::NUM_REGS;
 
@@ -82,11 +85,16 @@ impl PathTrace {
     /// Solve the path prefix up to `index` with the outcome of branch
     /// `index` negated, and materialize a concrete input from the model.
     #[cfg(feature = "smt")]
-    pub(crate) fn solve_flip(&self, index: usize, template: &RuntimeInput) -> Option<RuntimeInput> {
+    pub(crate) fn solve_flip(
+        &self,
+        index: usize,
+        template: &RuntimeInput,
+        cfg: &RuntimeConfig,
+    ) -> Option<RuntimeInput> {
         if index >= self.branches.len() {
             return None;
         }
-        self.solve_flip_inner(index, template)
+        self.solve_flip_inner(index, template, cfg)
     }
 
     #[cfg(not(feature = "smt"))]
@@ -94,12 +102,18 @@ impl PathTrace {
         &self,
         _index: usize,
         _template: &RuntimeInput,
+        _cfg: &RuntimeConfig,
     ) -> Option<RuntimeInput> {
         None
     }
 
     #[cfg(feature = "smt")]
-    fn solve_flip_inner(&self, index: usize, template: &RuntimeInput) -> Option<RuntimeInput> {
+    fn solve_flip_inner(
+        &self,
+        index: usize,
+        template: &RuntimeInput,
+        cfg: &RuntimeConfig,
+    ) -> Option<RuntimeInput> {
         let solver = Solver::new();
         for branch in self.branches.iter().take(index) {
             let cond = branch.cond_true.as_ref()?;
@@ -122,7 +136,7 @@ impl PathTrace {
                 let mut input = template.clone();
                 for (var, (width, bv)) in &self.inputs {
                     let value = model.eval(bv, true).and_then(|v| v.as_u64()).unwrap_or(0);
-                    apply_input_var(&mut input, *var, value, *width);
+                    apply_input_var(&mut input, *var, value, *width, cfg);
                 }
                 Some(input)
             }
@@ -131,34 +145,36 @@ impl PathTrace {
     }
 }
 
-fn apply_byte(vec: &mut Vec<u8>, off: usize, value: u8) {
-    if vec.len() <= off {
-        vec.resize(off + 1, 0);
-    }
-    vec[off] = value;
-}
-
-fn apply_input_var(input: &mut RuntimeInput, var: InputVar, value: u64, width: u32) {
+/// Apply one solver-model value to the template input. Every write goes
+/// through the bounded `RuntimeInput` setters (#215): a model can never grow
+/// the ctx/packet/map buffers past their caps.
+fn apply_input_var(
+    input: &mut RuntimeInput,
+    var: InputVar,
+    value: u64,
+    width: u32,
+    cfg: &RuntimeConfig,
+) {
     match var {
         InputVar::CtxByte { off } if off >= 0 => {
-            apply_byte(&mut input.ctx, off as usize, value as u8);
+            let _ = input.write_ctx_le(off as usize, 1, u64::from(value as u8));
         }
         InputVar::PacketByte { off } if off >= 0 => {
-            apply_byte(&mut input.packet, off as usize, value as u8);
+            let _ = input.write_packet_le(off as usize, 1, u64::from(value as u8));
         }
         InputVar::MapByte { fd, index, off } if off >= 0 => {
-            let off = off as usize;
-            let payload = input.map_values.entry((fd, index)).or_default();
-            if payload.len() <= off {
-                payload.resize(off + 1, 0);
-            }
-            payload[off] = value as u8;
+            let vsize = cfg
+                .maps
+                .get(&fd)
+                .map(|m| m.value_size as usize)
+                .unwrap_or(MAX_INPUT_MAP_VALUE_LEN);
+            let _ = input.write_map_le(fd, index, off as usize, 1, u64::from(value as u8), vsize);
         }
         InputVar::HelperScalar { pc, ordinal } => {
-            input.set_helper_scalar(pc, ordinal, value);
+            let _ = input.try_set_helper_scalar(pc, ordinal, value);
         }
         InputVar::Decision { pc, ordinal } => {
-            input.set_decision(pc, ordinal, value);
+            let _ = input.try_set_decision(pc, ordinal, value);
         }
         _ => {
             let _ = width;
@@ -292,7 +308,8 @@ impl SymState {
     }
 
     pub(crate) fn ctx_load(&mut self, off: i32, size: usize) -> SymVal {
-        if off < 0 {
+        // Bound symbolic ctx offsets to the modelled context cap (#215).
+        if off < 0 || off as usize >= MAX_INPUT_CTX_LEN || size > MAX_INPUT_CTX_LEN - off as usize {
             return SymVal::unknown();
         }
         let vars: Vec<InputVar> = (0..size)
@@ -304,8 +321,12 @@ impl SymState {
     }
 
     pub(crate) fn packet_load(&mut self, off: i64, size: usize) -> SymVal {
-        if off < 0 {
-            return SymVal::unknown();
+        // Bound symbolic packet offsets to the modelled packet cap (#215).
+        // Legacy LD_ABS/LD_IND immediates are i32 values (up to 2^31-1); an
+        // out-of-range load returns 0 in the concrete model and must not
+        // create PacketByte variables that would resize the packet to GBs.
+        if off < 0 || size > MAX_INPUT_PACKET_LEN || off as usize > MAX_INPUT_PACKET_LEN - size {
+            return SymVal::constant(0);
         }
         let mut deps = BTreeSet::new();
         #[cfg(feature = "smt")]
@@ -805,19 +826,27 @@ pub(crate) fn origin_inputs(origin: Origin, width: u32) -> BTreeSet<InputVar> {
     let bytes = width.max(1).div_ceil(8).max(1) as i64;
     match origin {
         Origin::Ctx { off, size } if off >= 0 => {
-            for i in 0..(size as i64).max(1) {
-                out.insert(InputVar::CtxByte {
-                    off: off + i as i32,
-                });
+            let start = off as usize;
+            if start < MAX_INPUT_CTX_LEN {
+                let count = (size as usize).max(1).min(MAX_INPUT_CTX_LEN - start);
+                for i in 0..count {
+                    out.insert(InputVar::CtxByte {
+                        off: off + i as i32,
+                    });
+                }
             }
         }
         Origin::Map { fd, index, off } if off >= 0 => {
-            for i in 0..bytes {
-                out.insert(InputVar::MapByte {
-                    fd,
-                    index,
-                    off: off + i,
-                });
+            let start = off as usize;
+            if start < MAX_INPUT_MAP_VALUE_LEN {
+                let count = (bytes as usize).min(MAX_INPUT_MAP_VALUE_LEN - start);
+                for i in 0..count {
+                    out.insert(InputVar::MapByte {
+                        fd,
+                        index,
+                        off: off + i as i64,
+                    });
+                }
             }
         }
         _ => {}

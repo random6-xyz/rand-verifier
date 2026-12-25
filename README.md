@@ -244,6 +244,12 @@ Performance options on the kernel-first funnel (`gap_mine`/`gap_campaign`):
   values (16 static boundaries plus up to 48 dictionary constants) and the
   runner retains at most 4096 observed accesses per kind, so programs with
   many accesses and a large constant dictionary stay memory-bounded.
+- Modelled input buffers are hard-capped per candidate (#215): ctx 8192 bytes
+  (tracepoint `PERF_MAX_TRACE_SIZE`), packet 4096 bytes, map payload 4096
+  bytes per entry (at most 64 entries), 256 channel entries per vector/map and
+  64 KiB total input bytes. Lane offsets and solver models beyond those caps
+  are rejected instead of resizing a buffer, and out-of-range legacy
+  `LD_ABS`/`LD_IND` immediates stay constant zero symbolically.
 
 Findings are replayable: `gap_find <prog.bin> --replay-input <dir>/input.json`
 re-executes the stored input once (no search) and exits 1 iff it reproduces
@@ -272,7 +278,10 @@ The search remains deterministic for a fixed seed and budget; `max_enum_inputs`,
 Candidate deduplication and ordering use the structural `Ord`/`Hash` of
 `RuntimeInput` (no debug-string keys); the candidate set is identical to the
 former debug-string dedup, but the trial order within a sorted batch is now
-numeric instead of lexicographic on the debug representation.
+numeric instead of lexicographic on the debug representation. The concolic
+seen set stores 64-bit structural hashes rather than full input copies and is
+hard-capped at 1024 distinct inputs, so raising `--max-smt-queries` cannot
+grow its memory.
 
 ### Runtime differential and confirmation assets (P1-2/P1-4)
 

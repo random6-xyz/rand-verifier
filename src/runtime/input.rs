@@ -6,7 +6,9 @@
 //! input vector. Everything is deterministic from the seed and capped by
 //! `max_enum_inputs` / `fuzz_iters`.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
 use crate::fuzz::prng::SplitMix64;
@@ -17,7 +19,8 @@ use crate::state::RegState;
 use super::exec;
 use super::solve::PathTrace;
 use super::{
-    BranchConstraint, BranchOp, InputVar, RuntimeConfig, RuntimeInput, RuntimeOutcome,
+    BranchConstraint, BranchOp, InputVar, MAX_INPUT_CHANNELS, MAX_INPUT_CTX_LEN,
+    MAX_INPUT_MAP_VALUE_LEN, MAX_INPUT_PACKET_LEN, RuntimeConfig, RuntimeInput, RuntimeOutcome,
     RuntimeStatus, Violation, run_runtime,
 };
 
@@ -209,6 +212,18 @@ fn lane_values(width: usize, dictionary: &[u64]) -> Vec<u64> {
     out
 }
 
+/// Hard cap on distinct concolic inputs remembered per search (#215). The
+/// seen set stores 64-bit structural hashes rather than full `RuntimeInput`
+/// copies, so its memory stays bounded even if `max_smt_queries` is raised.
+const MAX_CONCOLIC_SEEN: usize = 1024;
+
+/// Deterministic structural hash of an input for the concolic seen set (#215).
+fn input_hash(inp: &RuntimeInput) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    inp.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Monotonic wall-clock budget shared across one `search_runtime` call.
 #[derive(Debug, Clone, Copy)]
 struct SearchClock {
@@ -232,14 +247,6 @@ impl SearchClock {
             None => false,
         }
     }
-}
-
-fn write_le(buf: &mut Vec<u8>, off: usize, width: usize, value: u64) {
-    if buf.len() < off + width {
-        buf.resize(off + width, 0);
-    }
-    let bytes = value.to_le_bytes();
-    buf[off..off + width].copy_from_slice(&bytes[..width]);
 }
 
 /// Whether the helper's R0 is an attacker-selectable scalar input
@@ -327,8 +334,7 @@ fn write_lane(inp: &mut RuntimeInput, cfg: &RuntimeConfig, lane: Lane, value: u6
             if off < 0 || width == 0 || width > 8 {
                 return false;
             }
-            write_le(&mut inp.ctx, off as usize, width as usize, value);
-            true
+            inp.write_ctx_le(off as usize, width as usize, value)
         }
         Lane::Map {
             fd,
@@ -344,37 +350,21 @@ fn write_lane(inp: &mut RuntimeInput, cfg: &RuntimeConfig, lane: Lane, value: u6
                 .get(&fd)
                 .map(|m| m.value_size as usize)
                 .unwrap_or(0);
-            if off as usize + width as usize > vsize {
-                return false;
-            }
-            let payload = inp
-                .map_values
-                .entry((fd, index))
-                .or_insert_with(|| vec![0u8; vsize]);
-            if payload.len() < vsize {
-                payload.resize(vsize, 0);
-            }
-            write_le(payload, off as usize, width as usize, value);
-            true
+            inp.write_map_le(fd, index, off as usize, width as usize, value, vsize)
         }
         Lane::Packet { off, width } => {
             if off < 0 || width == 0 || width > 8 {
                 return false;
             }
-            if off as usize + width as usize > inp.packet.len() {
+            let off = off as usize;
+            let width = width as usize;
+            if off > inp.packet.len() || width > inp.packet.len() - off {
                 return false;
             }
-            write_le(&mut inp.packet, off as usize, width as usize, value);
-            true
+            inp.write_packet_le(off, width, value)
         }
-        Lane::HelperScalar { pc, ordinal } => {
-            inp.set_helper_scalar(pc, ordinal, value);
-            true
-        }
-        Lane::Decision { pc, ordinal } => {
-            inp.set_decision(pc, ordinal, value);
-            true
-        }
+        Lane::HelperScalar { pc, ordinal } => inp.try_set_helper_scalar(pc, ordinal, value),
+        Lane::Decision { pc, ordinal } => inp.try_set_decision(pc, ordinal, value),
     }
 }
 
@@ -489,8 +479,7 @@ fn apply_operand_value(
         if width > 8 || ctx.len() != width || *min < 0 {
             return false;
         }
-        write_le(&mut inp.ctx, *min as usize, width, value);
-        return true;
+        return inp.write_ctx_le(*min as usize, width, value);
     }
     let packet: Vec<i64> = vars
         .iter()
@@ -511,11 +500,10 @@ fn apply_operand_value(
             return false;
         }
         let start = *min as usize;
-        if start + width > inp.packet.len() {
+        if start > inp.packet.len() || width > inp.packet.len() - start {
             return false;
         }
-        write_le(&mut inp.packet, start, width, value);
-        return true;
+        return inp.write_packet_le(start, width, value);
     }
     let map: Vec<(u32, u64, i64)> = vars
         .iter()
@@ -544,28 +532,18 @@ fn apply_operand_value(
             .get(&fd)
             .map(|m| m.value_size as usize)
             .unwrap_or(0);
-        if min as usize + width > vsize {
+        if min < 0 || width > vsize || min as usize > vsize - width {
             return false;
         }
-        let payload = inp
-            .map_values
-            .entry((fd, index))
-            .or_insert_with(|| vec![0u8; vsize]);
-        if payload.len() < vsize {
-            payload.resize(vsize, 0);
-        }
-        write_le(payload, min as usize, width, value);
-        return true;
+        return inp.write_map_le(fd, index, min as usize, width, value, vsize);
     }
     if vars.len() == 1 {
         match vars.iter().next().copied() {
             Some(InputVar::HelperScalar { pc, ordinal }) => {
-                inp.set_helper_scalar(pc, ordinal, value);
-                return true;
+                return inp.try_set_helper_scalar(pc, ordinal, value);
             }
             Some(InputVar::Decision { pc, ordinal }) => {
-                inp.set_decision(pc, ordinal, value);
-                return true;
+                return inp.try_set_decision(pc, ordinal, value);
             }
             _ => {}
         }
@@ -803,13 +781,20 @@ fn structured_candidates(
         if *off < 0 || *width == 0 || *width > 8 {
             continue;
         }
-        for value in lane_values(*width as usize, dictionary) {
+        let off = *off as usize;
+        let width = *width as usize;
+        // Reject offsets beyond the modelled ctx buffer cap (#215).
+        if off >= MAX_INPUT_CTX_LEN || width > MAX_INPUT_CTX_LEN - off {
+            continue;
+        }
+        for value in lane_values(width, dictionary) {
             if full(&candidates) {
                 return candidates;
             }
             let mut inp = base.clone();
-            write_le(&mut inp.ctx, *off as usize, *width as usize, value);
-            candidates.push(inp);
+            if inp.write_ctx_le(off, width, value) {
+                candidates.push(inp);
+            }
         }
     }
     // map payload lanes
@@ -820,24 +805,25 @@ fn structured_candidates(
         if *off < 0 || *width == 0 || *width > 8 {
             continue;
         }
-        let vsize = cfg.maps.get(fd).map(|m| m.value_size as usize).unwrap_or(8);
-        if (*off as usize) + (*width as usize) > vsize {
+        let vsize = cfg
+            .maps
+            .get(fd)
+            .map(|m| m.value_size as usize)
+            .unwrap_or(8)
+            .min(MAX_INPUT_MAP_VALUE_LEN);
+        let off = *off as usize;
+        let width = *width as usize;
+        if off >= vsize || width > vsize - off {
             continue;
         }
-        for value in lane_values(*width as usize, dictionary) {
+        for value in lane_values(width, dictionary) {
             if full(&candidates) {
                 return candidates;
             }
             let mut inp = base.clone();
-            let payload = inp
-                .map_values
-                .entry((*fd, *index))
-                .or_insert_with(|| vec![0u8; vsize]);
-            if payload.len() < vsize {
-                payload.resize(vsize, 0);
+            if inp.write_map_le(*fd, *index, off, width, value, vsize) {
+                candidates.push(inp);
             }
-            write_le(payload, *off as usize, *width as usize, value);
-            candidates.push(inp);
         }
     }
     // helper scalar results
@@ -848,12 +834,12 @@ fn structured_candidates(
             return candidates;
         }
         if helper_uses_decision(*id) {
-            let mut inp = base.clone();
-            if inp.decisions.len() <= decision_ordinal {
-                inp.decisions.resize(decision_ordinal + 1, 0);
+            if decision_ordinal < MAX_INPUT_CHANNELS {
+                let mut inp = base.clone();
+                if inp.try_set_legacy_decision(decision_ordinal, 1) {
+                    candidates.push(inp);
+                }
             }
-            inp.decisions[decision_ordinal] = 1; // miss/fail
-            candidates.push(inp);
             decision_ordinal += 1;
         }
         if helper_unknown_scalar(*id, cfg.nr_cpu_ids) {
@@ -861,12 +847,13 @@ fn structured_candidates(
                 if full(&candidates) {
                     return candidates;
                 }
-                let mut inp = base.clone();
-                if inp.helper_scalars.len() <= scalar_ordinal {
-                    inp.helper_scalars.resize(scalar_ordinal + 1, 0);
+                if scalar_ordinal >= MAX_INPUT_CHANNELS {
+                    break;
                 }
-                inp.helper_scalars[scalar_ordinal] = value;
-                candidates.push(inp);
+                let mut inp = base.clone();
+                if inp.try_set_legacy_helper_scalar(scalar_ordinal, value) {
+                    candidates.push(inp);
+                }
             }
             scalar_ordinal += 1;
         }
@@ -888,16 +875,20 @@ fn structured_candidates(
         if *off < 0 || *width == 0 || *width > 8 {
             continue;
         }
-        if (*off as usize) + (*width as usize) > packet_len {
+        let off = *off as usize;
+        let width = *width as usize;
+        let packet_cap = packet_len.min(MAX_INPUT_PACKET_LEN);
+        if off > packet_cap || width > packet_cap - off {
             continue;
         }
-        for value in lane_values(*width as usize, dictionary) {
+        for value in lane_values(width, dictionary) {
             if full(&candidates) {
                 return candidates;
             }
             let mut inp = base.clone();
-            write_le(&mut inp.packet, *off as usize, *width as usize, value);
-            candidates.push(inp);
+            if inp.write_packet_le(off, width, value) {
+                candidates.push(inp);
+            }
         }
     }
     // whole-region sweeps (bounded)
@@ -910,10 +901,12 @@ fn structured_candidates(
                 return candidates;
             }
             let mut inp = base.clone();
-            write_le(&mut inp.ctx, lane as usize, 4, value as u64);
-            candidates.push(inp);
+            if inp.write_ctx_le(lane as usize, 4, value as u64) {
+                candidates.push(inp);
+            }
         }
     }
+    let ctx_len = cfg.ctx_len.clamp(192, MAX_INPUT_CTX_LEN);
     for pattern in [0x00u8, 0xff] {
         if full(&candidates) {
             return candidates;
@@ -925,7 +918,7 @@ fn structured_candidates(
             return candidates;
         }
         let mut inp = base.clone();
-        inp.ctx = vec![pattern; cfg.ctx_len.max(192)];
+        inp.ctx = vec![pattern; ctx_len];
         candidates.push(inp);
     }
     candidates
@@ -995,6 +988,7 @@ pub fn search_runtime(
             );
             pairs.sort();
             pairs.dedup();
+            pairs.retain(RuntimeInput::within_input_bounds);
             for candidate in pairs {
                 if enum_used >= search.max_enum_inputs || clock.expired() {
                     break;
@@ -1036,6 +1030,7 @@ pub fn search_runtime(
         // dedup by structural ordering (no debug-string keys)
         candidates.sort();
         candidates.dedup();
+        candidates.retain(RuntimeInput::within_input_bounds);
         let before = runner.tried;
         let mut ran = 0usize;
         for candidate in candidates {
@@ -1072,21 +1067,30 @@ pub fn search_runtime(
     // enabled, and fall back to algebraic branch-distance candidates.
     if search.concolic && search.max_smt_queries > 0 && !clock.expired() {
         let mut queries = 0usize;
-        // Structural dedup: bounded by max_smt_queries (no debug strings).
-        let mut seen: HashSet<RuntimeInput> = HashSet::new();
-        seen.insert(base.clone());
+        // Structural dedup by 64-bit hash (#215): the seen set never retains
+        // full `RuntimeInput` copies and is hard-capped so a pathological
+        // program (or a raised --max-smt-queries) cannot grow memory without
+        // bound.
+        let mut seen: HashSet<u64> = HashSet::new();
+        seen.insert(input_hash(&base));
         while let Some((seed_input, path)) = symbolic_paths.pop_front() {
-            if queries >= search.max_smt_queries || clock.expired() {
+            if queries >= search.max_smt_queries
+                || seen.len() >= MAX_CONCOLIC_SEEN
+                || clock.expired()
+            {
                 break;
             }
             let count = path.len();
             for index in (0..count).rev() {
-                if queries >= search.max_smt_queries || clock.expired() {
+                if queries >= search.max_smt_queries
+                    || seen.len() >= MAX_CONCOLIC_SEEN
+                    || clock.expired()
+                {
                     break;
                 }
                 queries += 1;
                 let solved = if search.use_smt {
-                    path.solve_flip(index, &seed_input)
+                    path.solve_flip(index, &seed_input, cfg)
                 } else {
                     None
                 };
@@ -1105,10 +1109,13 @@ pub fn search_runtime(
                     ));
                 }
                 for candidate in candidates {
-                    if clock.expired() {
+                    if clock.expired() || seen.len() >= MAX_CONCOLIC_SEEN {
                         break;
                     }
-                    if !seen.insert(candidate.clone()) {
+                    if !candidate.within_input_bounds() {
+                        continue;
+                    }
+                    if !seen.insert(input_hash(&candidate)) {
                         continue;
                     }
                     let (result, next_path) = runner.run_symbolic(candidate.clone());
@@ -1163,43 +1170,40 @@ fn mutate(inp: &mut RuntimeInput, cfg: &RuntimeConfig, runner: &Runner<'_>, rng:
     match kind {
         0 => {
             if inp.ctx.is_empty() {
-                inp.ctx.resize(cfg.ctx_len.max(192), 0);
+                inp.ctx.resize(cfg.ctx_len.clamp(192, MAX_INPUT_CTX_LEN), 0);
             }
-            let i = rng.below(inp.ctx.len() as u64) as usize;
-            inp.ctx[i] = rng.next() as u8;
+            if !inp.ctx.is_empty() {
+                let i = rng.below(inp.ctx.len() as u64) as usize;
+                inp.ctx[i] = rng.next() as u8;
+            }
         }
         1 => {
             let off = (rng.below((inp.ctx.len() / 4).max(1) as u64) as usize) * 4;
             let value = pick_value(rng);
-            write_le(&mut inp.ctx, off, 4, value);
+            let _ = inp.write_ctx_le(off, 4, value);
         }
         2 => {
             let off = (rng.below((inp.ctx.len() / 8).max(1) as u64) as usize) * 8;
             let value = pick_value(rng);
-            write_le(&mut inp.ctx, off, 8, value);
+            let _ = inp.write_ctx_le(off, 8, value);
         }
         3 => {
             // map payload lane
-            let maps: Vec<(u32, u32)> = cfg
+            let maps: Vec<(u32, usize)> = cfg
                 .maps
                 .iter()
                 .filter(|(_, m)| m.map_type == crate::env::MapType::Array)
-                .map(|(fd, m)| (*fd, m.value_size))
+                .map(|(fd, m)| (*fd, (m.value_size as usize).min(MAX_INPUT_MAP_VALUE_LEN)))
                 .collect();
             if !maps.is_empty() {
                 let (fd, vsize) = maps[(rng.below(maps.len() as u64)) as usize];
-                let index = 0u64;
-                let payload = inp
-                    .map_values
-                    .entry((fd, index))
-                    .or_insert_with(|| vec![0u8; vsize as usize]);
-                if payload.len() < vsize as usize {
-                    payload.resize(vsize as usize, 0);
-                }
                 let width = if rng.below(2) == 0 { 4 } else { 8 };
-                let lanes = (payload.len() / width).max(1);
-                let off = (rng.below(lanes as u64) as usize) * width;
-                write_le(payload, off, width, pick_value(rng));
+                if width <= vsize {
+                    let lanes = (vsize / width).max(1);
+                    let off = (rng.below(lanes as u64) as usize) * width;
+                    let value = pick_value(rng);
+                    let _ = inp.write_map_le(fd, 0, off, width, value, vsize);
+                }
             }
         }
         4 => {
@@ -1208,12 +1212,10 @@ fn mutate(inp: &mut RuntimeInput, cfg: &RuntimeConfig, runner: &Runner<'_>, rng:
                 .iter()
                 .filter(|(_, id)| helper_unknown_scalar(*id, cfg.nr_cpu_ids))
                 .count()
-                .max(1);
+                .clamp(1, MAX_INPUT_CHANNELS);
             let idx = rng.below(calls as u64) as usize;
-            if inp.helper_scalars.len() <= idx {
-                inp.helper_scalars.resize(idx + 1, 0);
-            }
-            inp.helper_scalars[idx] = pick_value(rng);
+            let value = pick_value(rng);
+            let _ = inp.try_set_legacy_helper_scalar(idx, value);
         }
         5 => {
             let calls = runner
@@ -1221,12 +1223,10 @@ fn mutate(inp: &mut RuntimeInput, cfg: &RuntimeConfig, runner: &Runner<'_>, rng:
                 .iter()
                 .filter(|(_, id)| helper_uses_decision(*id))
                 .count()
-                .max(1);
+                .clamp(1, MAX_INPUT_CHANNELS);
             let idx = rng.below(calls as u64) as usize;
-            if inp.decisions.len() <= idx {
-                inp.decisions.resize(idx + 1, 0);
-            }
-            inp.decisions[idx] = rng.next();
+            let value = rng.next();
+            let _ = inp.try_set_legacy_decision(idx, value);
         }
         6 => {
             // packet: mutate a byte or resize
@@ -1251,7 +1251,8 @@ fn mutate(inp: &mut RuntimeInput, cfg: &RuntimeConfig, runner: &Runner<'_>, rng:
                 let width = if rng.below(2) == 0 { 4 } else { 8 };
                 let lanes = (inp.ctx.len() / width).max(1);
                 let off = (rng.below(lanes as u64) as usize) * width;
-                write_le(&mut inp.ctx, off, width, pick_value(rng));
+                let value = pick_value(rng);
+                let _ = inp.write_ctx_le(off, width, value);
             } else {
                 if inp.packet.is_empty() {
                     inp.packet.resize(64, 0);
@@ -1260,7 +1261,8 @@ fn mutate(inp: &mut RuntimeInput, cfg: &RuntimeConfig, runner: &Runner<'_>, rng:
                 if inp.packet.len() >= width {
                     let lanes = inp.packet.len() / width;
                     let off = (rng.below(lanes as u64) as usize) * width;
-                    write_le(&mut inp.packet, off, width, pick_value(rng));
+                    let value = pick_value(rng);
+                    let _ = inp.write_packet_le(off, width, value);
                 } else {
                     let i = rng.below(inp.packet.len() as u64) as usize;
                     inp.packet[i] = rng.next() as u8;
@@ -1311,7 +1313,8 @@ fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::insn::MemSize;
+    use crate::insn::{MemSize, MulHigh};
+    use crate::prog_type::ProgType;
 
     #[test]
     fn lane_values_are_capped_with_large_dictionary() {
@@ -1517,6 +1520,191 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "pathological candidate construction must stay fast"
+        );
+    }
+
+    #[test]
+    fn bounded_input_writes_reject_oversized_offsets() {
+        let cfg = RuntimeConfig::default();
+        let mut inp = RuntimeInput::baseline(&cfg);
+        // The w8/w4 OOM shape: a huge legacy packet offset must not resize
+        // the packet buffer (#215).
+        assert!(!inp.write_packet_le(0x7fff_ffff, 4, 1));
+        assert_eq!(inp.packet.len(), 64);
+        assert!(!inp.write_packet_le(MAX_INPUT_PACKET_LEN - 2, 4, 1));
+        assert!(inp.write_packet_le(MAX_INPUT_PACKET_LEN - 4, 4, 1));
+        assert_eq!(inp.packet.len(), MAX_INPUT_PACKET_LEN);
+
+        // ctx writes are capped at the modelled context size.
+        assert!(!inp.write_ctx_le(MAX_INPUT_CTX_LEN, 1, 1));
+        assert!(!inp.write_ctx_le(MAX_INPUT_CTX_LEN - 1, 2, 1));
+        assert!(inp.write_ctx_le(MAX_INPUT_CTX_LEN - 1, 1, 7));
+        assert_eq!(inp.ctx.len(), MAX_INPUT_CTX_LEN);
+
+        // map payloads are capped at MAX_INPUT_MAP_VALUE_LEN regardless of
+        // the configured value_size.
+        assert!(!inp.write_map_le(1, 0, 0, 8, 0, 4));
+        assert!(!inp.write_map_le(
+            1,
+            0,
+            MAX_INPUT_MAP_VALUE_LEN,
+            1,
+            0,
+            MAX_INPUT_MAP_VALUE_LEN * 2
+        ));
+        assert!(inp.write_map_le(1, 0, 0, 8, 5, 1_000_000));
+        assert_eq!(inp.map_values[&(1, 0)].len(), MAX_INPUT_MAP_VALUE_LEN);
+        assert!(inp.within_input_bounds());
+    }
+
+    #[test]
+    fn ldabs_huge_offset_does_not_blow_up_packet() {
+        // Reprogrammed w8-r9 candidate mut-2026122592-56200 (#215): the
+        // legacy LD_ABS immediate 0x7fffffff used to create a symbolic
+        // PacketByte offset that the solver materialized by resizing the
+        // packet to 2 GiB inside the concolic seen set.
+        let cfg = RuntimeConfig::default();
+        let prog = vec![
+            BpfInsn::MovImm { dst: 0, imm: -1 },
+            BpfInsn::MulImm {
+                dst: 0,
+                imm: -1,
+                high: MulHigh::SignedHigh,
+            },
+            BpfInsn::MovReg { dst: 6, src: 1 },
+            BpfInsn::Call { imm: 7 },
+            BpfInsn::LdAbs {
+                size: MemSize::W,
+                imm: i32::MAX,
+            },
+            BpfInsn::LdMem {
+                dst: 7,
+                base: 6,
+                offset: 0,
+                size: MemSize::W,
+                sign_extend: false,
+            },
+            BpfInsn::JgtImm {
+                dst: 0,
+                imm: 8,
+                offset: 2,
+            },
+            BpfInsn::JsgtImm {
+                dst: 7,
+                imm: 64,
+                offset: 1,
+            },
+            BpfInsn::AddImm { dst: 0, imm: 1 },
+            BpfInsn::Exit,
+        ];
+        let base = RuntimeInput::baseline(&cfg);
+        let (_, path) = exec::run_with_symbolic(&prog, &cfg, &base);
+        let path = path.expect("symbolic path");
+        for index in 0..path.len() {
+            if let Some(inp) = path.solve_flip(index, &base, &cfg) {
+                assert!(
+                    inp.packet.len() <= MAX_INPUT_PACKET_LEN,
+                    "solved packet grew to {}",
+                    inp.packet.len()
+                );
+                assert!(inp.within_input_bounds(), "solved input out of bounds");
+            }
+        }
+
+        let search = SearchConfig {
+            max_enum_inputs: 64,
+            fuzz_iters: 100,
+            ..SearchConfig::default()
+        };
+        let started = Instant::now();
+        let res = search_runtime(&prog, &cfg, &search);
+        assert!(res.violation().is_none(), "{:?}", res.violation());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "huge LD_ABS offset must not stall the search"
+        );
+    }
+
+    #[test]
+    fn high_offset_ctx_accesses_and_constants_stay_bounded() {
+        let cfg = RuntimeConfig {
+            prog_type: ProgType::TracePoint,
+            ..RuntimeConfig::default()
+        };
+        let base = RuntimeInput::baseline(&cfg);
+        let dictionary: Vec<u64> = (1..=256).map(|v| v * 0x10001).collect();
+        // Synthetic observations include high (but valid for tracepoint) ctx
+        // offsets plus an offset beyond the modelled ctx cap that must be
+        // rejected, not resized.
+        let ctx_reads = vec![
+            (0i32, 4u32),
+            (4096, 8),
+            (6144, 8),
+            (MAX_INPUT_CTX_LEN as i32 - 8, 8),
+            (1_000_000, 4),
+            (i32::MAX, 1),
+        ];
+        let obs = Observations {
+            ctx_reads: &ctx_reads,
+            map_accs: &[],
+            packet_accs: &[],
+            helper_calls: &[],
+        };
+        let clock = SearchClock::new(None);
+        let started = Instant::now();
+        let candidates = structured_candidates(&base, &cfg, &dictionary, &obs, 512, &clock);
+        assert!(!candidates.is_empty());
+        assert!(candidates.len() <= 512);
+        for candidate in &candidates {
+            assert!(
+                candidate.ctx.len() <= MAX_INPUT_CTX_LEN,
+                "ctx grew to {}",
+                candidate.ctx.len()
+            );
+            assert!(candidate.within_input_bounds());
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "high-offset candidate construction must stay fast"
+        );
+
+        // End-to-end search over a tracepoint program with many high-offset
+        // ctx reads and many immediate constants.
+        let mut prog = Vec::new();
+        for i in 0..128i32 {
+            prog.push(BpfInsn::MovImm {
+                dst: 2,
+                imm: 0x1000 + i * 7,
+            });
+        }
+        for off in (4096i16..6144).step_by(8) {
+            prog.push(BpfInsn::LdMem {
+                dst: 0,
+                base: 1,
+                offset: off,
+                size: MemSize::DW,
+                sign_extend: false,
+            });
+        }
+        prog.push(BpfInsn::Exit);
+        let search = SearchConfig {
+            max_enum_inputs: 64,
+            fuzz_iters: 20,
+            concolic: false,
+            max_candidates: 512,
+            ..SearchConfig::default()
+        };
+        let started = Instant::now();
+        let res = search_runtime(&prog, &cfg, &search);
+        assert!(res.violation().is_none(), "{:?}", res.violation());
+        assert!(
+            res.inputs_tried <= 1 + 64 + 20,
+            "search must stay bounded: {}",
+            res.inputs_tried
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "high-offset ctx search must stay fast"
         );
     }
 }

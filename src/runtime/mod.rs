@@ -575,6 +575,18 @@ impl Default for RuntimeConfig {
     }
 }
 
+/// Hard caps on the modelled input buffers kept by one [`RuntimeInput`]
+/// (#215). Candidate construction, mutation and concolic solving never grow a
+/// buffer past these limits regardless of observed program offsets or solver
+/// models, so worst-case per-candidate memory is bounded.
+pub const MAX_INPUT_CTX_LEN: usize = 8192;
+pub const MAX_INPUT_PACKET_LEN: usize = 4096;
+pub const MAX_INPUT_MAP_VALUE_LEN: usize = 4096;
+pub const MAX_INPUT_MAP_ENTRIES: usize = 64;
+pub const MAX_INPUT_CHANNELS: usize = 256;
+/// Whole-input byte budget (ctx + packet + map payloads).
+pub const MAX_INPUT_BYTES: usize = 64 * 1024;
+
 /// The attacker-controlled input of one deterministic execution.
 ///
 /// Helpers without fixed return semantics consume `helper_scalars` in call
@@ -600,7 +612,7 @@ impl RuntimeInput {
     /// The all-zero baseline input (deterministic fallbacks for helpers).
     pub fn baseline(cfg: &RuntimeConfig) -> Self {
         Self {
-            ctx: vec![0u8; cfg.ctx_len.max(192)],
+            ctx: vec![0u8; cfg.ctx_len.clamp(192, MAX_INPUT_CTX_LEN)],
             packet: vec![0u8; 64],
             map_values: BTreeMap::new(),
             helper_scalars: Vec::new(),
@@ -619,6 +631,178 @@ impl RuntimeInput {
     pub fn set_decision(&mut self, pc: u32, ordinal: u32, value: u64) {
         self.keyed_channels
             .insert(InputKey::Decision { pc, ordinal }, value);
+    }
+
+    /// Total heap bytes held by this input's byte buffers.
+    pub fn input_bytes(&self) -> usize {
+        self.ctx.len() + self.packet.len() + self.map_values.values().map(Vec::len).sum::<usize>()
+    }
+
+    /// Whether this input stays within the per-candidate memory bounds
+    /// (#215): capped ctx/packet/map buffers and channel vectors.
+    pub fn within_input_bounds(&self) -> bool {
+        self.ctx.len() <= MAX_INPUT_CTX_LEN
+            && self.packet.len() <= MAX_INPUT_PACKET_LEN
+            && self.map_values.len() <= MAX_INPUT_MAP_ENTRIES
+            && self
+                .map_values
+                .values()
+                .all(|v| v.len() <= MAX_INPUT_MAP_VALUE_LEN)
+            && self.helper_scalars.len() <= MAX_INPUT_CHANNELS
+            && self.decisions.len() <= MAX_INPUT_CHANNELS
+            && self.keyed_channels.len() <= MAX_INPUT_CHANNELS
+            && self.input_bytes() <= MAX_INPUT_BYTES
+    }
+
+    fn bytes_after(&self, current: usize, next: usize) -> usize {
+        self.input_bytes()
+            .saturating_sub(current)
+            .saturating_add(next)
+    }
+
+    /// Bounded little-endian write into `ctx` (#215). Returns false without
+    /// modifying the input when the access would exceed the modelled context
+    /// cap or the per-input byte budget.
+    pub fn write_ctx_le(&mut self, off: usize, width: usize, value: u64) -> bool {
+        if width == 0 || width > 8 || off >= MAX_INPUT_CTX_LEN || width > MAX_INPUT_CTX_LEN - off {
+            return false;
+        }
+        let end = off + width;
+        let new_len = self.ctx.len().max(end);
+        if self.bytes_after(self.ctx.len(), new_len) > MAX_INPUT_BYTES {
+            return false;
+        }
+        if self.ctx.len() < end {
+            self.ctx.resize(end, 0);
+        }
+        let bytes = value.to_le_bytes();
+        self.ctx[off..end].copy_from_slice(&bytes[..width]);
+        true
+    }
+
+    /// Bounded little-endian write into `packet` (#215).
+    pub fn write_packet_le(&mut self, off: usize, width: usize, value: u64) -> bool {
+        if width == 0
+            || width > 8
+            || off >= MAX_INPUT_PACKET_LEN
+            || width > MAX_INPUT_PACKET_LEN - off
+        {
+            return false;
+        }
+        let end = off + width;
+        let new_len = self.packet.len().max(end);
+        if self.bytes_after(self.packet.len(), new_len) > MAX_INPUT_BYTES {
+            return false;
+        }
+        if self.packet.len() < end {
+            self.packet.resize(end, 0);
+        }
+        let bytes = value.to_le_bytes();
+        self.packet[off..end].copy_from_slice(&bytes[..width]);
+        true
+    }
+
+    /// Ensure a map payload entry exists with a bounded length
+    /// (`min(vsize, MAX_INPUT_MAP_VALUE_LEN)`).
+    pub fn ensure_map_payload(&mut self, fd: u32, index: u64, vsize: usize) -> Option<usize> {
+        let target = vsize.min(MAX_INPUT_MAP_VALUE_LEN);
+        let key = (fd, index);
+        if let Some(len) = self.map_values.get(&key).map(Vec::len) {
+            if len < target && self.bytes_after(len, target) > MAX_INPUT_BYTES {
+                return None;
+            }
+            if len < target {
+                self.map_values.get_mut(&key)?.resize(target, 0);
+            }
+            return self.map_values.get(&key).map(Vec::len);
+        }
+        if self.map_values.len() >= MAX_INPUT_MAP_ENTRIES {
+            return None;
+        }
+        if self.bytes_after(0, target) > MAX_INPUT_BYTES {
+            return None;
+        }
+        self.map_values.insert(key, vec![0u8; target]);
+        Some(target)
+    }
+
+    /// Bounded little-endian write into a map payload entry (#215). Rejects
+    /// offsets beyond `min(vsize, MAX_INPUT_MAP_VALUE_LEN)`.
+    pub fn write_map_le(
+        &mut self,
+        fd: u32,
+        index: u64,
+        off: usize,
+        width: usize,
+        value: u64,
+        vsize: usize,
+    ) -> bool {
+        let cap = vsize.min(MAX_INPUT_MAP_VALUE_LEN);
+        if width == 0 || width > 8 || off >= cap || width > cap - off {
+            return false;
+        }
+        let Some(len) = self.ensure_map_payload(fd, index, vsize) else {
+            return false;
+        };
+        let end = off + width;
+        if end > len {
+            return false;
+        }
+        let Some(payload) = self.map_values.get_mut(&(fd, index)) else {
+            return false;
+        };
+        let bytes = value.to_le_bytes();
+        payload[off..end].copy_from_slice(&bytes[..width]);
+        true
+    }
+
+    /// Bounded keyed helper-scalar setter (#215): rejects new keys past
+    /// `MAX_INPUT_CHANNELS`.
+    pub fn try_set_helper_scalar(&mut self, pc: u32, ordinal: u32, value: u64) -> bool {
+        let key = InputKey::HelperScalar { pc, ordinal };
+        if !self.keyed_channels.contains_key(&key)
+            && self.keyed_channels.len() >= MAX_INPUT_CHANNELS
+        {
+            return false;
+        }
+        self.keyed_channels.insert(key, value);
+        true
+    }
+
+    /// Bounded keyed decision setter (#215).
+    pub fn try_set_decision(&mut self, pc: u32, ordinal: u32, value: u64) -> bool {
+        let key = InputKey::Decision { pc, ordinal };
+        if !self.keyed_channels.contains_key(&key)
+            && self.keyed_channels.len() >= MAX_INPUT_CHANNELS
+        {
+            return false;
+        }
+        self.keyed_channels.insert(key, value);
+        true
+    }
+
+    /// Bounded legacy helper-scalar cursor setter (#215).
+    pub fn try_set_legacy_helper_scalar(&mut self, index: usize, value: u64) -> bool {
+        if index >= MAX_INPUT_CHANNELS {
+            return false;
+        }
+        if self.helper_scalars.len() <= index {
+            self.helper_scalars.resize(index + 1, 0);
+        }
+        self.helper_scalars[index] = value;
+        true
+    }
+
+    /// Bounded legacy decision cursor setter (#215).
+    pub fn try_set_legacy_decision(&mut self, index: usize, value: u64) -> bool {
+        if index >= MAX_INPUT_CHANNELS {
+            return false;
+        }
+        if self.decisions.len() <= index {
+            self.decisions.resize(index + 1, 0);
+        }
+        self.decisions[index] = value;
+        true
     }
 
     /// Read a keyed channel value without legacy fallback.
