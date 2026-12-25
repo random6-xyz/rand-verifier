@@ -31,7 +31,7 @@ use std::process;
 use std::time::Instant;
 
 use rand_verifier::diff::SideVerdict;
-use rand_verifier::env::{BpfVerifierEnv, MapInfo};
+use rand_verifier::env::{BpfVerifierEnv, MapInfo, MapType, maps_to_sidecar_json};
 use rand_verifier::error::Verdict;
 use rand_verifier::fuzz::generator::{GenConfig, Generator};
 use rand_verifier::fuzz::insn_lib;
@@ -356,6 +356,23 @@ enum CandidateOutcome {
     DecodeDropped,
 }
 
+/// The candidate's maps sidecar JSON: the seed's raw sidecar when it came
+/// from a seed, otherwise a deterministic serialization of the GenMeta
+/// map registry (#204).
+fn candidate_maps_raw(cand: &Candidate) -> Option<String> {
+    cand.maps_raw
+        .clone()
+        .or_else(|| (!cand.maps.is_empty()).then(|| maps_to_sidecar_json(&cand.maps)))
+}
+
+/// Write the finding directory's `maps.json` sidecar when the candidate
+/// uses maps (#204).
+fn write_finding_maps(dir: &Path, maps: &HashMap<u32, MapInfo>) {
+    if !maps.is_empty() {
+        let _ = fs::write(dir.join("maps.json"), maps_to_sidecar_json(maps));
+    }
+}
+
 /// Sidecar candidates for a program path: `<path>.<ext>` and, when the
 /// path ends in `.bin`, `<path-without-.bin>.<ext>` (the manifest-id
 /// convention used by guest_replay and the selftest corpus).
@@ -502,10 +519,17 @@ fn dump_program(insns: &[BpfInsn]) -> String {
     out
 }
 
-fn mini_accepts(bytes: &[u8]) -> bool {
+/// Mini prefilter with the candidate's map registry and program type
+/// registered (#204): map-using programs must be judged against the same
+/// map metadata the kernel and runtime columns receive.
+fn mini_accepts(cand: &Candidate) -> bool {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut env = BpfVerifierEnv::new();
-        env.setup_prog_bytes(bytes).is_ok() && matches!(env.verify(), Ok(Verdict::Safe))
+        for (fd, info) in &cand.maps {
+            env.register_map(*fd, *info);
+        }
+        env.set_prog_type(cand.prog_type);
+        env.setup_prog_bytes(&cand.bytes).is_ok() && matches!(env.verify(), Ok(Verdict::Safe))
     }))
     .unwrap_or(false)
 }
@@ -592,7 +616,7 @@ fn make_candidate(
     };
     if use_gen {
         let mut generator = Generator::new(mix_seed(args.seed, iter as u64));
-        let insns = generator.gen_mixed_program(gen_cfg, args.idiom_ratio);
+        let (insns, meta) = generator.gen_mixed_program_with_meta(gen_cfg, args.idiom_ratio);
         let bytes: Vec<u8> = insns.iter().flat_map(insn_lib::encode).collect();
         let Ok(decoded) = decode_program(&bytes) else {
             return CandidateOutcome::DecodeDropped;
@@ -604,8 +628,8 @@ fn make_candidate(
             bytes,
             insns: decoded,
             prog_type: args.prog_type,
-            maps: HashMap::new(),
-            maps_raw: None,
+            maps: meta.map_registry(),
+            maps_raw: meta.maps_sidecar_json(),
         })
     } else {
         let rng = mix_seed(args.seed ^ 0xA5A5_5A5A, iter as u64);
@@ -831,6 +855,16 @@ fn manifest_row_json(
                 serde_json::Value::String(signature.to_string()),
             );
         }
+        if !cand.maps.is_empty() {
+            let sorted: BTreeMap<String, MapInfo> = cand
+                .maps
+                .iter()
+                .map(|(fd, info)| (fd.to_string(), *info))
+                .collect();
+            if let Ok(value) = serde_json::to_value(sorted) {
+                map.insert("maps".to_string(), value);
+            }
+        }
     }
     obj.to_string()
 }
@@ -897,11 +931,34 @@ fn fnv1a(hash: &mut u64, bytes: &[u8]) {
     }
 }
 
+/// Hash the candidate map registry into the verdict key (#204): the
+/// kernel verdict depends on map types/sizes, so identical bytes with a
+/// different maps sidecar must not reuse a cached verdict. An empty
+/// registry contributes nothing, keeping non-map keys unchanged.
+fn hash_maps(hash: &mut u64, maps: &HashMap<u32, MapInfo>) {
+    let mut entries: Vec<(&u32, &MapInfo)> = maps.iter().collect();
+    entries.sort_by_key(|(fd, _)| **fd);
+    for (fd, info) in entries {
+        fnv1a(hash, &fd.to_le_bytes());
+        fnv1a(
+            hash,
+            &[match info.map_type {
+                MapType::Array => 0u8,
+                MapType::Ringbuf => 1u8,
+            }],
+        );
+        fnv1a(hash, &info.key_size.to_le_bytes());
+        fnv1a(hash, &info.value_size.to_le_bytes());
+        fnv1a(hash, &info.max_entries.to_le_bytes());
+    }
+}
+
 fn verdict_cache_key(
     kernel_tag: &str,
     strict: bool,
     prog_flags: u32,
     prog_type: &str,
+    maps: &HashMap<u32, MapInfo>,
     bytes: &[u8],
 ) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
@@ -910,6 +967,7 @@ fn verdict_cache_key(
     fnv1a(&mut hash, &[strict as u8]);
     fnv1a(&mut hash, &prog_flags.to_le_bytes());
     fnv1a(&mut hash, prog_type.as_bytes());
+    hash_maps(&mut hash, maps);
     fnv1a(&mut hash, &[0]);
     fnv1a(&mut hash, bytes);
     hash
@@ -1012,9 +1070,10 @@ impl VerdictCache {
         strict: bool,
         prog_flags: u32,
         prog_type: &str,
+        maps: &HashMap<u32, MapInfo>,
         bytes: &[u8],
     ) -> Option<KernelRow> {
-        let key = verdict_cache_key(&self.kernel_tag, strict, prog_flags, prog_type, bytes);
+        let key = verdict_cache_key(&self.kernel_tag, strict, prog_flags, prog_type, maps, bytes);
         let row = self.entries.get(&key)?;
         if row.kernel_tag != self.kernel_tag
             || row.strict != strict
@@ -1042,6 +1101,7 @@ impl VerdictCache {
             strict,
             prog_flags,
             cand.prog_type.name(),
+            &cand.maps,
             &cand.bytes,
         );
         self.entries.insert(
@@ -1194,6 +1254,8 @@ struct FunnelState<'a> {
     /// Deterministic executions performed across the funnel.
     inputs_tried: usize,
     search_budget_exhausted: usize,
+    /// Candidates carrying generator map metadata (GenMeta, #204).
+    map_candidates: usize,
     start: Instant,
 }
 
@@ -1261,6 +1323,7 @@ impl<'a> FunnelState<'a> {
             input_search_secs: 0.0,
             inputs_tried: 0,
             search_budget_exhausted: 0,
+            map_candidates: 0,
             start: Instant::now(),
         }
     }
@@ -1309,7 +1372,13 @@ impl<'a> FunnelState<'a> {
         let strict = self.strict;
         let flags = self.args.prog_flags.bits();
         let cache = self.verdict_cache.as_mut()?;
-        cache.lookup(strict, flags, cand.prog_type.name(), &cand.bytes)
+        cache.lookup(
+            strict,
+            flags,
+            cand.prog_type.name(),
+            &cand.maps,
+            &cand.bytes,
+        )
     }
 
     fn cache_row(&mut self, cand: &Candidate, row: &KernelRow) {
@@ -1346,7 +1415,7 @@ impl<'a> FunnelState<'a> {
             self.cand_progs.join(format!("{}.bin", cand.id)),
             &cand.bytes,
         );
-        if let Some(maps_raw) = &cand.maps_raw {
+        if let Some(maps_raw) = candidate_maps_raw(cand) {
             let _ = fs::write(self.cand_progs.join(format!("{}.maps", cand.id)), maps_raw);
         }
         let _ = fs::write(
@@ -1386,7 +1455,7 @@ impl<'a> FunnelState<'a> {
                 .map(|(idx, cand)| {
                     let name = qemu_job_name(&cand.id, idx, &mut used);
                     let meta = QemuJobMeta {
-                        maps: cand.maps_raw.as_ref().map(|s| s.as_bytes().to_vec()),
+                        maps: candidate_maps_raw(cand).map(String::into_bytes),
                         prog_type: Some(cand.prog_type.name().to_string()),
                         prog_flags: Some(prog_flags_spec(self.args.prog_flags)),
                         ..Default::default()
@@ -1445,6 +1514,9 @@ impl<'a> FunnelState<'a> {
 
     fn handle_candidate(&mut self, cand: Candidate, row: KernelRow) {
         self.programs_evaluated += 1;
+        if !cand.maps.is_empty() {
+            self.map_candidates += 1;
+        }
         self.save_candidate(&cand);
 
         match row.verdict {
@@ -1458,7 +1530,7 @@ impl<'a> FunnelState<'a> {
                 ));
                 self.kernel_jsonl.push('\n');
 
-                let mini_accept = mini_accepts(&cand.bytes);
+                let mini_accept = mini_accepts(&cand);
                 if mini_accept {
                     self.mini_accepted += 1;
                 } else {
@@ -1672,6 +1744,7 @@ impl<'a> FunnelState<'a> {
         let fdir = self.findings_dir.join(&cand.id);
         let _ = fs::create_dir_all(&fdir);
         let _ = fs::write(fdir.join("prog.bin"), &cand.bytes);
+        write_finding_maps(&fdir, &cand.maps);
         let _ = fs::write(fdir.join("prog.dump"), dump_program(&cand.insns));
         let text = render_text_with_claim(
             &cand.id,
@@ -1741,6 +1814,7 @@ impl<'a> FunnelState<'a> {
         let fdir = self.findings_dir.join(&cand.id);
         let _ = fs::create_dir_all(&fdir);
         let _ = fs::write(fdir.join("prog.bin"), &cand.bytes);
+        write_finding_maps(&fdir, &cand.maps);
         let _ = fs::write(fdir.join("prog.dump"), dump_program(&cand.insns));
         let text = render_text_with_claim(
             &cand.id,
@@ -1860,6 +1934,7 @@ impl<'a> FunnelState<'a> {
             "deduped": self.deduped,
             "qemu_batches": self.qemu_batches,
             "qemu_batch_retries": qemu_retries,
+            "map_candidates": self.map_candidates,
             "by_status": self.by_status,
             "by_signature": self.by_signature,
             "inputs_tried": self.inputs_tried,
@@ -1972,6 +2047,7 @@ fn run_legacy(args: Args, seeds: Vec<Seed>) {
     let mut input_search_secs = 0.0f64;
     let mut inputs_tried = 0usize;
     let mut search_budget_exhausted = 0usize;
+    let mut map_candidates = 0usize;
     let start = Instant::now();
 
     for i in 0..args.iters {
@@ -1985,9 +2061,12 @@ fn run_legacy(args: Args, seeds: Vec<Seed>) {
             CandidateOutcome::DecodeDropped => continue,
         };
         decoded_ok += 1;
+        if !cand.maps.is_empty() {
+            map_candidates += 1;
+        }
         if args.save_all {
             let _ = fs::write(all_progs.join(format!("{}.bin", cand.id)), &cand.bytes);
-            if let Some(maps_raw) = &cand.maps_raw {
+            if let Some(maps_raw) = candidate_maps_raw(&cand) {
                 let _ = fs::write(all_progs.join(format!("{}.maps", cand.id)), maps_raw);
             }
             manifest_all.push_str(
@@ -2066,7 +2145,7 @@ fn run_legacy(args: Args, seeds: Vec<Seed>) {
         if matches!(result.outcome.status, RuntimeStatus::Violation(_)) {
             violations += 1;
             let v = result.violation().unwrap();
-            let mini_accept = mini_accepts(&cand.bytes);
+            let mini_accept = mini_accepts(&cand);
             if mini_accept {
                 mini_accept_violations += 1;
             }
@@ -2079,6 +2158,7 @@ fn run_legacy(args: Args, seeds: Vec<Seed>) {
             let fdir = findings_dir.join(&cand.id);
             let _ = fs::create_dir_all(&fdir);
             let _ = fs::write(fdir.join("prog.bin"), &cand.bytes);
+            write_finding_maps(&fdir, &cand.maps);
             let _ = fs::write(fdir.join("prog.dump"), dump_program(&cand.insns));
             let triage = Triage {
                 status: status.map(|s| s.name()),
@@ -2126,7 +2206,7 @@ fn run_legacy(args: Args, seeds: Vec<Seed>) {
             );
 
             let _ = fs::write(cand_progs.join(format!("{}.bin", cand.id)), &cand.bytes);
-            if let Some(maps_raw) = &cand.maps_raw {
+            if let Some(maps_raw) = candidate_maps_raw(&cand) {
                 let _ = fs::write(cand_progs.join(format!("{}.maps", cand.id)), maps_raw);
             }
             manifest.push_str(
@@ -2225,6 +2305,7 @@ fn run_legacy(args: Args, seeds: Vec<Seed>) {
         "kpi": legacy_kpi,
         "qemu_batches": 0,
         "qemu_batch_retries": 0,
+        "map_candidates": map_candidates,
     });
     let _ = fs::write(
         args.out_dir.join("summary.json"),
@@ -2295,7 +2376,7 @@ fn run_kernel_first(args: Args, seeds: Vec<Seed>) {
         state.decoded += 1;
         if args.save_all {
             let _ = fs::write(all_progs.join(format!("{}.bin", cand.id)), &cand.bytes);
-            if let Some(maps_raw) = &cand.maps_raw {
+            if let Some(maps_raw) = candidate_maps_raw(&cand) {
                 let _ = fs::write(all_progs.join(format!("{}.maps", cand.id)), maps_raw);
             }
             manifest_all.push_str(
@@ -2486,6 +2567,7 @@ mod tests {
                 strict,
                 a.prog_flags.bits(),
                 cand.prog_type.name(),
+                &cand.maps,
                 &cand.bytes,
             );
             cache.entries.insert(
@@ -2609,6 +2691,142 @@ mod tests {
         assert_eq!(state.search_budget_exhausted, 1);
         // the downgraded candidate adds only the baseline execution
         assert_eq!(state.inputs_tried - after_first, 1);
+    }
+
+    /// #204: generation-mode candidates carry the generator's GenMeta
+    /// maps into the candidate sidecar and the runtime config.
+    #[test]
+    fn gen_mode_carries_gen_meta_maps_into_runtime_config() {
+        let scratch = Scratch::new("gen-maps");
+        let a = args(&[
+            "--mode",
+            "gen",
+            "--idiom-ratio",
+            "100",
+            "--iters",
+            "1",
+            "--out-dir",
+            scratch.dir.to_str().unwrap(),
+            "--progress",
+            "0",
+        ])
+        .unwrap();
+        let gen_cfg = GenConfig {
+            min_len: a.min_len,
+            max_len: a.max_len,
+        };
+        let mut found = None;
+        for iter in 0..200 {
+            if let CandidateOutcome::Candidate(cand) = make_candidate(&a, &[], iter, &gen_cfg)
+                && !cand.maps.is_empty()
+            {
+                found = Some(cand);
+                break;
+            }
+        }
+        let cand = found.expect("generator never chose a map idiom in 200 iterations");
+        let raw = candidate_maps_raw(&cand).expect("candidate maps sidecar");
+        assert_eq!(
+            rand_verifier::env::parse_maps_json(&raw).unwrap(),
+            cand.maps
+        );
+        let state = FunnelState::new(
+            &a,
+            a.strict_rules(),
+            &scratch.findings,
+            &scratch.cand_progs,
+            &scratch.manifest,
+            &scratch.kernel_jsonl,
+            &scratch.precision,
+        );
+        let cfg = state.runtime_config(&cand, false);
+        assert_eq!(cfg.maps, cand.maps);
+    }
+
+    /// #204: the verdict cache key includes the map registry, so the
+    /// same program bytes with a different maps sidecar never reuse a
+    /// cached kernel verdict; non-map keys are unchanged.
+    #[test]
+    fn verdict_cache_key_includes_map_metadata() {
+        let empty = HashMap::new();
+        let array = HashMap::from([(1, MapInfo::array_default())]);
+        let ringbuf = HashMap::from([(
+            1,
+            MapInfo {
+                map_type: MapType::Ringbuf,
+                key_size: 0,
+                value_size: 0,
+                max_entries: 4096,
+            },
+        )]);
+        let base = verdict_cache_key("tag", false, 0, "socket_filter", &empty, b"prog");
+        let array_key = verdict_cache_key("tag", false, 0, "socket_filter", &array, b"prog");
+        let ringbuf_key = verdict_cache_key("tag", false, 0, "socket_filter", &ringbuf, b"prog");
+        assert_ne!(base, array_key);
+        assert_ne!(array_key, ringbuf_key);
+    }
+
+    /// #204: finding artifacts written by the miner carry maps.json and
+    /// gap_find's sidecar lookup reloads it from prog.bin.
+    #[test]
+    fn finding_artifact_carries_maps_json() {
+        let scratch = Scratch::new("finding-maps");
+        let a = args(&[
+            "--iters",
+            "1",
+            "--out-dir",
+            scratch.dir.to_str().unwrap(),
+            "--progress",
+            "0",
+        ])
+        .unwrap();
+        let mut cand = safe_candidate("gen-1-0", 0);
+        cand.maps = HashMap::from([(1, MapInfo::array_default())]);
+        cand.maps_raw = Some(maps_to_sidecar_json(&cand.maps));
+        let state = FunnelState::new(
+            &a,
+            a.strict_rules(),
+            &scratch.findings,
+            &scratch.cand_progs,
+            &scratch.manifest,
+            &scratch.kernel_jsonl,
+            &scratch.precision,
+        );
+        let cfg = state.runtime_config(&cand, false);
+        let search_cfg = SearchConfig {
+            max_enum_inputs: 0,
+            fuzz_iters: 0,
+            concolic: false,
+            max_smt_queries: 0,
+            ..SearchConfig::default()
+        };
+        let result = search_runtime(&cand.insns, &cfg, &search_cfg);
+        let row = KernelRow {
+            verdict: KernelVerdict::Accept,
+            message: None,
+            insn_idx: None,
+            errno: None,
+            log: None,
+        };
+        state.write_runtime_finding(
+            &cand,
+            &row,
+            &result,
+            GapVerdict::ModelOnlyViolation,
+            None,
+            true,
+            None,
+            None,
+        );
+        let fdir = scratch.findings.join("gen-1-0");
+        let text = fs::read_to_string(fdir.join("maps.json")).unwrap();
+        assert_eq!(
+            rand_verifier::env::parse_maps_json(&text).unwrap(),
+            cand.maps
+        );
+        let reloaded =
+            rand_verifier::env::parse_maps_sidecar(fdir.join("prog.bin").to_str().unwrap());
+        assert_eq!(reloaded, cand.maps);
     }
 
     #[test]

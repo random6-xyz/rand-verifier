@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use rand_verifier::env::MapInfo;
-use rand_verifier::env::parse_maps_sidecar;
+use rand_verifier::env::{maps_to_sidecar_json, parse_maps_sidecar};
 use rand_verifier::fuzz::oracle::{Finding, classify_with_runtime, finding_status};
 use rand_verifier::insn::{BpfInsn, decode_program, disassemble};
 use rand_verifier::klog::parse_verifier_claims;
@@ -72,7 +72,8 @@ fn usage() -> String {
     "usage: gap_find <program.bin> [options]\n\
      \n\
      options:\n\
-       --maps <file>          map sidecar JSON (default: <program>.maps)\n\
+       --maps <file>          map sidecar JSON (default: <program>.maps,\n\
+                              <program-without-.bin>.maps, or sibling maps.json)\n\
        --prog-type <type>     BPF program type (default: socket_filter)\n\
        --flags <spec>         verifier prog_flags (none|rnd-hi32|state-freq|reg-invariants)\n\
        --kernel none|host     kernel verifier column (default: host)\n\
@@ -354,10 +355,12 @@ fn kernel_column(args: &Args, raw: &[u8], maps: &HashMap<u32, MapInfo>) -> Kerne
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_artifacts(
     dir: &Path,
     raw: &[u8],
     insns: &[BpfInsn],
+    maps: &HashMap<u32, MapInfo>,
     text: &str,
     json: &str,
     search: &SearchResultView<'_>,
@@ -365,6 +368,9 @@ fn write_artifacts(
 ) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     fs::write(dir.join("prog.bin"), raw).map_err(|e| e.to_string())?;
+    if !maps.is_empty() {
+        fs::write(dir.join("maps.json"), maps_to_sidecar_json(maps)).map_err(|e| e.to_string())?;
+    }
     fs::write(dir.join("prog.dump"), dump_program(insns)).map_err(|e| e.to_string())?;
     fs::write(dir.join("report.txt"), text).map_err(|e| e.to_string())?;
     fs::write(dir.join("report.json"), json).map_err(|e| e.to_string())?;
@@ -621,8 +627,16 @@ fn main() {
         let view = SearchResultView {
             violating_input: result.violating_input.as_ref(),
         };
-        if let Err(e) = write_artifacts(dir, &raw, &insns, &text, &json, &view, reduced.as_deref())
-        {
+        if let Err(e) = write_artifacts(
+            dir,
+            &raw,
+            &insns,
+            &maps,
+            &text,
+            &json,
+            &view,
+            reduced.as_deref(),
+        ) {
             eprintln!("error: {e}");
             process::exit(2);
         }

@@ -154,7 +154,7 @@ fn main() {
 
         let mut env = BpfVerifierEnv::new();
         env.set_prog_type(prog_type);
-        register_default_maps(&mut env, &bytes, &row.fixups);
+        register_maps(&mut env, &path, &bytes, &row.fixups);
         if let Err(err) = env.setup_prog_bytes(&bytes) {
             let message = format!("{err:#}");
             let kind = surface_gap_kind(&message).unwrap_or(SurfaceGapKind::Other);
@@ -534,6 +534,20 @@ fn register_default_maps(env: &mut BpfVerifierEnv, bytes: &[u8], fixups: &[Strin
     let info = map_info_for_fixups(fixups);
     for fd in referenced_map_fds(bytes) {
         env.register_map(fd, info);
+    }
+}
+
+/// Register the corpus program's maps sidecar (#204) when one exists
+/// (`<id>.bin.maps`, `<id>.maps`, or a sibling `maps.json`), otherwise
+/// fall back to the selftest fixup defaults.
+fn register_maps(env: &mut BpfVerifierEnv, path: &Path, bytes: &[u8], fixups: &[String]) {
+    let sidecar = rand_verifier::env::parse_maps_sidecar(&path.to_string_lossy());
+    if sidecar.is_empty() {
+        register_default_maps(env, bytes, fixups);
+    } else {
+        for (fd, info) in sidecar {
+            env.register_map(fd, info);
+        }
     }
 }
 
