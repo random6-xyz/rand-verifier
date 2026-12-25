@@ -3928,4 +3928,88 @@ mod tests {
         ]);
         assert!(matches!(v, SpecVerdict::Accept), "jmp32 jset: {v:?}");
     }
+
+    #[test]
+    fn spec_dynptr_from_mem_slot_is_8_byte_aligned() {
+        // #216: the kernel stack_slot_obj_get_spi accepts an 8-byte
+        // aligned slot (fp-40) and rejects a slot that is not 8-byte
+        // aligned (fp-36).
+        let program: [BpfInsn; 0] = [];
+        let maps = HashMap::new();
+        let mut runner = spec_runner(&program, &maps);
+        let mut state = SpecState::initial();
+        state.set_reg(
+            1,
+            SpecValue::PtrToMapValue {
+                lo: 0,
+                hi: 0,
+                size: 8,
+            },
+        );
+        state.set_reg(2, SpecValue::const_scalar(8));
+        state.set_reg(3, SpecValue::const_scalar(0));
+        state.set_reg(
+            4,
+            SpecValue::PtrToStack {
+                lo: -40,
+                hi: -40,
+                frameno: 0,
+            },
+        );
+        runner.helper_call(&mut state, 0, 197).unwrap();
+        // slots 59 (bytes 472..480) and 60 (480..488) hold the dynptr
+        assert!(state.cur.stack.dynptr[59]);
+        assert!(state.cur.stack.dynptr[60]);
+        assert!(state.cur.stack.init[472..488].iter().all(|i| *i));
+
+        // a 16-aligned slot is still accepted
+        let mut state = SpecState::initial();
+        state.set_reg(
+            1,
+            SpecValue::PtrToMapValue {
+                lo: 0,
+                hi: 0,
+                size: 8,
+            },
+        );
+        state.set_reg(2, SpecValue::const_scalar(8));
+        state.set_reg(3, SpecValue::const_scalar(0));
+        state.set_reg(
+            4,
+            SpecValue::PtrToStack {
+                lo: -32,
+                hi: -32,
+                frameno: 0,
+            },
+        );
+        runner.helper_call(&mut state, 0, 197).unwrap();
+        assert!(state.cur.stack.dynptr[60]);
+        assert!(state.cur.stack.dynptr[61]);
+
+        // fp-36 is not 8-byte aligned: rejected
+        let mut state = SpecState::initial();
+        state.set_reg(
+            1,
+            SpecValue::PtrToMapValue {
+                lo: 0,
+                hi: 0,
+                size: 8,
+            },
+        );
+        state.set_reg(2, SpecValue::const_scalar(8));
+        state.set_reg(3, SpecValue::const_scalar(0));
+        state.set_reg(
+            4,
+            SpecValue::PtrToStack {
+                lo: -36,
+                hi: -36,
+                frameno: 0,
+            },
+        );
+        let err = runner.helper_call(&mut state, 0, 197).unwrap_err();
+        assert!(
+            matches!(err, SpecVerdict::Reject(ref f) if f.message.contains("type mismatch")),
+            "{err:?}"
+        );
+    }
 }

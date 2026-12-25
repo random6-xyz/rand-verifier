@@ -1145,9 +1145,12 @@ fn mem_access_check(
     Ok(())
 }
 
-/// The dynptr slot pair of a stack pointer argument: an exact,
-/// 16-byte-aligned stack offset whose covered bytes are all
-/// STACK_DYNPTR (kernel check_func_arg for ARG_PTR_TO_DYNPTR, #101).
+/// The dynptr slot pair of a stack pointer argument: an exact stack
+/// offset aligned to BPF_REG_SIZE (8 bytes) whose covered 16 bytes
+/// (the BPF_DYNPTR_NR_SLOTS = 2 slot pair) are all STACK_DYNPTR
+/// (kernel stack_slot_obj_get_spi, #101/#216: the offset must be
+/// 8-byte aligned, not 16-byte aligned; the 16-byte span comes from the
+/// slot pair).
 fn dynptr_slot_of(
     pc: u32,
     state: &VerifierState,
@@ -1170,11 +1173,11 @@ fn dynptr_slot_of(
             ),
         ));
     };
-    if min_offset != max_offset || align_off != 0 || min_offset.rem_euclid(16) != 0 {
+    if min_offset != max_offset || align_off != 0 || min_offset.rem_euclid(8) != 0 {
         return Err(VerificationFailure::new(
             pc,
             format!(
-                "Expected an initialized dynptr as arg #{} (r{} must be an exact 16-byte-aligned stack offset)",
+                "Expected an initialized dynptr as arg #{} (r{} must be an exact 8-byte-aligned stack offset)",
                 argno + 1,
                 reg
             ),
@@ -1317,10 +1320,13 @@ fn dynptr_helper_call(
             else {
                 unreachable!("the prototype validated arg4")
             };
-            if min_offset != max_offset || min_offset.rem_euclid(16) != 0 {
+            // kernel stack_slot_obj_get_spi: off < 0 and off % BPF_REG_SIZE
+            // (8) == 0; the 16-byte span is the slot pair (nr_slots = 2)
+            // checked by the frame bound below (#216).
+            if min_offset != max_offset || min_offset.rem_euclid(8) != 0 {
                 return Err(VerificationFailure::new(
                     pc,
-                    "dynptr_from_mem: arg #4 must be an exact 16-byte-aligned stack offset",
+                    "dynptr_from_mem: arg #4 must be an exact 8-byte-aligned stack offset",
                 ));
             }
             if min_offset < -(STACK_SIZE as i32) || min_offset > -16 {
@@ -8649,6 +8655,67 @@ mod dynptr_kfunc_tests {
         );
         assert_eq!(next.stack.dynptr[3], Some(DynptrState { size: 8, id: 1 }));
         assert_eq!(next.regs[0], RegState::Scalar(ScalarBounds::constant(0)));
+    }
+
+    #[test]
+    fn from_mem_accepts_8_but_not_16_aligned_slot() {
+        // #216: the kernel checks off % BPF_REG_SIZE (8) in
+        // stack_slot_obj_get_spi, so fp-40 is a valid dynptr slot even
+        // though it is not 16-byte aligned; the 16-byte span is the
+        // [spi - 1, spi] slot pair.
+        let mut state = VerifierState::initial();
+        state.regs[1] = RegState::PtrToMapValue {
+            min_offset: 0,
+            max_offset: 0,
+            align_off: 0,
+            value_size: 8,
+            id: 1,
+        };
+        state.regs[2] = RegState::Scalar(ScalarBounds::constant(8));
+        state.regs[3] = RegState::Scalar(ScalarBounds::constant(0));
+        state.regs[4] = ptr_stack(-40);
+        let next = step(0, &state, &BpfInsn::Call { imm: 197 }).unwrap();
+        // the pair is slots 3 (-32..-24) and 4 (-40..-32), bytes 24..40
+        assert!(
+            next.stack.bytes[24..40]
+                .iter()
+                .all(|b| *b == StackByte::Dynptr)
+        );
+        assert_eq!(next.stack.dynptr[4], Some(DynptrState { size: 8, id: 1 }));
+        // the initialized-slot helpers accept the same offset
+        let mut s = next;
+        s.regs[1] = ptr_stack(-40);
+        s.regs[2] = RegState::Scalar(ScalarBounds::constant(0));
+        s.regs[3] = RegState::Scalar(ScalarBounds::constant(4));
+        let sliced = step(0, &s, &BpfInsn::Call { imm: 203 }).unwrap();
+        assert!(matches!(sliced.regs[0], RegState::PtrToMemOrNull { .. }));
+    }
+
+    #[test]
+    fn from_mem_rejects_slot_not_8_byte_aligned() {
+        let mut state = VerifierState::initial();
+        state.regs[1] = RegState::PtrToMapValue {
+            min_offset: 0,
+            max_offset: 0,
+            align_off: 0,
+            value_size: 8,
+            id: 1,
+        };
+        state.regs[2] = RegState::Scalar(ScalarBounds::constant(8));
+        state.regs[3] = RegState::Scalar(ScalarBounds::constant(0));
+        // fp-36 is 4-aligned but not 8-aligned
+        state.regs[4] = ptr_stack(-36);
+        let err = step(0, &state, &BpfInsn::Call { imm: 197 }).unwrap_err();
+        assert!(err.message.contains("8-byte-aligned"), "{}", err.message);
+        // the 16-byte slot pair still has to fit: fp-8 is rejected
+        let mut s = state;
+        s.regs[4] = ptr_stack(-8);
+        let err = step(0, &s, &BpfInsn::Call { imm: 197 }).unwrap_err();
+        assert!(
+            err.message.contains("outside the stack frame"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]
