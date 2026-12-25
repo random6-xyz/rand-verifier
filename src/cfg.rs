@@ -85,7 +85,9 @@ fn direct_stack_depths(insns: &[BpfInsn], subprogs: &[u32]) -> Vec<usize> {
                 } => (*offset, size.bytes()),
                 _ => continue,
             };
-            let use_bytes = (-off as i64 + size as i64).max(0) as usize;
+            // widen before negating: `off` is an i16, so `-off` would
+            // overflow at i16::MIN (a program-controlled offset, #223)
+            let use_bytes = (-(off as i64) + size as i64).max(0) as usize;
             depth[i] = depth[i].max(use_bytes.div_ceil(8) * 8);
         }
     }
@@ -754,6 +756,59 @@ mod tests {
         let subprogs = [0, 5, 10];
         // an insn at a subprog entry belongs to the subprog that starts there
         assert_eq!(find_subprog_range(5, &subprogs, 12), (5, 10));
+    }
+
+    // ── direct_stack_depths (#223) ───────────────────────────────────────────
+
+    #[test]
+    fn direct_stack_depths_i16_min_offset_does_not_overflow() {
+        // `ldx r0, [r10-32768]; exit`: the offset is i16::MIN, so negating
+        // it as an i16 overflows — debug panics, release wraps to -32768
+        // and wrongly reports zero stack use (#223). The negation must be
+        // done in i64: (-(-32768) + 8) = 32776 bytes, rounded to 8.
+        let insns = vec![
+            BpfInsn::LdMem {
+                dst: 0,
+                base: 10,
+                offset: i16::MIN,
+                size: MemSize::DW,
+                sign_extend: false,
+            },
+            BpfInsn::Exit,
+        ];
+        assert_eq!(direct_stack_depths(&insns, &[0]), vec![32776]);
+    }
+
+    #[test]
+    fn direct_stack_depths_positive_offset_is_zero_use() {
+        // the same access above the frame pointer (`r10 + 32767`) uses no
+        // stack: the max(0) floor still applies after the widening
+        let insns = vec![
+            BpfInsn::StMem {
+                src: 0,
+                base: 10,
+                offset: i16::MAX,
+                size: MemSize::DW,
+            },
+            BpfInsn::Exit,
+        ];
+        assert_eq!(direct_stack_depths(&insns, &[0]), vec![0]);
+    }
+
+    #[test]
+    fn direct_stack_depths_frame_top_access() {
+        // `stx [r10-8] = imm`: unchanged ordinary accounting — the
+        // conservative offset + access size (8 + 8, rounded to 8)
+        let insns = vec![
+            BpfInsn::StMemImm {
+                base: 10,
+                offset: -8,
+                size: MemSize::DW,
+                imm: 1,
+            },
+            BpfInsn::Exit,
+        ];
+        assert_eq!(direct_stack_depths(&insns, &[0]), vec![16]);
     }
 
     // ── visit_insn ───────────────────────────────────────────────────────────

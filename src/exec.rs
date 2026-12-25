@@ -767,10 +767,17 @@ fn alu_imm(
                 ));
             }
             check_sane_addend(pc, "ctx", ScalarBounds::constant(imm as i64))?;
-            let delta = if op == AluOp::Add { imm } else { -imm };
+            // |imm| < BPF_MAX_VAR_OFF after the sanity check, so the i64
+            // negation and the clamp back into the i32 offset are exact;
+            // the widening keeps the negation out of i32 (#223)
+            let delta = if op == AluOp::Add {
+                imm as i64
+            } else {
+                -(imm as i64)
+            };
             let mut next = state.clone();
             next.regs[dst as usize] = RegState::PtrToCtx {
-                off: off.saturating_add(delta),
+                off: off.saturating_add(clamp_offset(delta)),
             };
             Ok(next)
         }
@@ -958,14 +965,13 @@ fn alu_reg(
                 "arithmetic on a context pointer with a variable addend is not allowed",
             ));
         }
-        let delta = if op == AluOp::Add {
-            s.smin as i32
-        } else {
-            -(s.smin as i32)
-        };
+        // |s.smin| < BPF_MAX_VAR_OFF after the sanity check, so the i64
+        // negation and the clamp back into the i32 offset are exact; the
+        // widening keeps the negation out of i32 (#223)
+        let delta = if op == AluOp::Add { s.smin } else { -(s.smin) };
         let mut next = state.clone();
         next.regs[dst as usize] = RegState::PtrToCtx {
-            off: off.saturating_add(delta),
+            off: off.saturating_add(clamp_offset(delta)),
         };
         return Ok(next);
     }
@@ -2827,8 +2833,20 @@ fn apply_linking(
                 result.delta = 0;
                 return;
             }
+            // the negation is program-controlled: src.smin == i64::MIN (a
+            // linked scalar minus the ldimm64 constant 0x8000000000000000)
+            // has no i64 negation, and its true value 2^63 is out of the
+            // s32 range below — clear the link like any other out-of-range
+            // delta (#223)
             let off = if op == AluOp::Sub {
-                -src.smin
+                match src.smin.checked_neg() {
+                    Some(v) => v,
+                    None => {
+                        result.id = 0;
+                        result.delta = 0;
+                        return;
+                    }
+                }
             } else {
                 src.smin
             };
@@ -5926,6 +5944,93 @@ mod tests {
         };
         assert_eq!(fb.umin, 0);
         assert_eq!(fb.umax, u64::MAX);
+    }
+
+    #[test]
+    fn apply_linking_sub_i64_min_constant_clears_the_link() {
+        // #223: a linked scalar minus the ldimm64 constant
+        // 0x8000000000000000 (i64::MIN) — the negated delta 2^63 has no
+        // i64 representation (the negation overflowed in debug builds and
+        // wrapped in release) and is far out of the s32 delta range
+        // either way, so the link is cleared
+        let dst = ScalarBounds {
+            id: 7,
+            ..ScalarBounds::unknown()
+        };
+        let mut result = dst;
+        apply_linking(
+            AluOp::Sub,
+            AluWidth::W64,
+            &mut result,
+            dst,
+            ScalarBounds::constant(i64::MIN),
+        );
+        assert_eq!(result.id, 0, "an out-of-range delta clears the link");
+        assert_eq!(result.delta, 0);
+    }
+
+    #[test]
+    fn apply_linking_sane_sub_constant_keeps_the_link() {
+        // the same path with a representable delta: r2 -= 5 → delta -5
+        let dst = ScalarBounds {
+            id: 7,
+            ..ScalarBounds::unknown()
+        };
+        let mut result = dst;
+        apply_linking(
+            AluOp::Sub,
+            AluWidth::W64,
+            &mut result,
+            dst,
+            ScalarBounds::constant(5),
+        );
+        assert_eq!(result.id, 7);
+        assert_eq!(result.delta, -5);
+    }
+
+    #[test]
+    fn step_linked_sub_i64_min_constant_no_overflow() {
+        // #223 reproducer shape: r6 = *(u32 *)(r1+0); r2 = r6;
+        // r3 = 0x8000000000000000; r2 -= r3 — must not panic in a debug
+        // build and must clear the link (delta 2^63 is out of s32 range)
+        let mut state = VerifierState::initial();
+        state.regs[6] = RegState::Scalar(ScalarBounds::unknown());
+        state.regs[3] = RegState::Scalar(ScalarBounds::constant(i64::MIN));
+        let state = step(0, &state, &BpfInsn::MovReg { dst: 2, src: 6 }).unwrap();
+        let RegState::Scalar(linked) = state.regs[2] else {
+            panic!("r2 must be a scalar");
+        };
+        assert_ne!(linked.id, 0, "r2 = r6 must link r2 to r6");
+        let next = step(1, &state, &BpfInsn::SubReg { dst: 2, src: 3 }).unwrap();
+        let RegState::Scalar(res) = next.regs[2] else {
+            panic!("r2 must stay a scalar");
+        };
+        assert_eq!(res.id, 0, "an out-of-range delta clears the link");
+        assert_eq!(res.delta, 0);
+    }
+
+    #[test]
+    fn step_sub_ptr_ctx_negation_does_not_overflow() {
+        // #223 hardening: the ctx offset delta is negated in i64, so the
+        // most negative immediate and an i64::MIN constant addend are
+        // rejected by the sanity bound instead of overflowing
+        let state = VerifierState::initial();
+        let next = step(0, &state, &BpfInsn::SubImm { dst: 1, imm: 5 }).unwrap();
+        assert_eq!(next.regs[1], RegState::PtrToCtx { off: -5 });
+        let err = step(
+            0,
+            &state,
+            &BpfInsn::SubImm {
+                dst: 1,
+                imm: i32::MIN,
+            },
+        )
+        .unwrap_err();
+        assert!(err.message.contains("not allowed"), "{}", err.message);
+        let mut state = VerifierState::initial();
+        state.regs[2] = RegState::Scalar(ScalarBounds::constant(i64::MIN));
+        let err = step(0, &state, &BpfInsn::SubReg { dst: 1, src: 2 }).unwrap_err();
+        assert!(err.message.contains("not allowed"), "{}", err.message);
     }
 
     #[test]
