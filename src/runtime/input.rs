@@ -6,7 +6,8 @@
 //! input vector. Everything is deterministic from the seed and capped by
 //! `max_enum_inputs` / `fuzz_iters`.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use crate::fuzz::prng::SplitMix64;
 use crate::helper::helper_prototype;
@@ -34,6 +35,14 @@ pub struct SearchConfig {
     pub use_smt: bool,
     /// Maximum solver / constraint-guided queries in the concolic phase.
     pub max_smt_queries: usize,
+    /// Maximum number of structured enumeration candidates collected per
+    /// round (before deduplication). Bounds candidate-list construction on
+    /// programs with many observed accesses or large constant dictionaries.
+    pub max_candidates: usize,
+    /// Wall-clock budget for this search call (`None` = unlimited). Checked
+    /// inside candidate construction and before every candidate execution so
+    /// a single large candidate list or slow candidate cannot overrun it.
+    pub time_budget: Option<Duration>,
 }
 
 impl Default for SearchConfig {
@@ -45,6 +54,8 @@ impl Default for SearchConfig {
             concolic: true,
             use_smt: true,
             max_smt_queries: 128,
+            max_candidates: 4096,
+            time_budget: None,
         }
     }
 }
@@ -168,6 +179,16 @@ fn program_dictionary(prog: &[BpfInsn]) -> Vec<u64> {
     out
 }
 
+/// Upper bound on `lane_values` (static boundaries plus dictionary values).
+/// Keeps per-access enumeration bounded even on programs with a large
+/// constant dictionary.
+const MAX_LANE_VALUES: usize = 64;
+
+/// Upper bound on distinct observed access entries retained per kind (ctx,
+/// map, packet, helper calls). Keeps runner state and enumeration bounded on
+/// programs whose traces touch a huge number of distinct offsets.
+const MAX_OBSERVED_ACCESSES: usize = 4096;
+
 fn lane_values(width: usize, dictionary: &[u64]) -> Vec<u64> {
     let mask = |v: u64| match width {
         1 => v as u8 as u64,
@@ -177,12 +198,40 @@ fn lane_values(width: usize, dictionary: &[u64]) -> Vec<u64> {
     };
     let mut out = boundary_values(width);
     for v in dictionary {
+        if out.len() >= MAX_LANE_VALUES {
+            break;
+        }
         let v = mask(*v);
         if !out.contains(&v) {
             out.push(v);
         }
     }
     out
+}
+
+/// Monotonic wall-clock budget shared across one `search_runtime` call.
+#[derive(Debug, Clone, Copy)]
+struct SearchClock {
+    start: Instant,
+    budget: Option<Duration>,
+}
+
+impl SearchClock {
+    fn new(budget: Option<Duration>) -> Self {
+        Self {
+            start: Instant::now(),
+            budget,
+        }
+    }
+
+    /// True once the optional wall-clock budget is spent. With no budget
+    /// this never reads the clock.
+    fn expired(&self) -> bool {
+        match self.budget {
+            Some(budget) => self.start.elapsed() >= budget,
+            None => false,
+        }
+    }
 }
 
 fn write_le(buf: &mut Vec<u8>, off: usize, width: usize, value: u64) {
@@ -214,6 +263,7 @@ struct Runner<'a> {
     obs_map: BTreeSet<(u32, u64, i64, u32)>,
     obs_packet: BTreeSet<(i64, u32)>,
     obs_helpers: Vec<(u32, i32)>,
+    obs_helper_set: BTreeSet<(u32, i32)>,
     obs_branches: Vec<BranchConstraint>,
     corpus: Vec<RuntimeInput>,
     last_outcome: Option<RuntimeOutcome>,
@@ -375,6 +425,7 @@ fn push_pair_candidates(
     lanes: &[Lane],
     dictionary: &[u64],
     cap: usize,
+    clock: &SearchClock,
 ) {
     let extras: Vec<u64> = dictionary.iter().copied().take(8).collect();
     for i in 0..lanes.len() {
@@ -387,7 +438,7 @@ fn push_pair_candidates(
                     (value, !value),
                 ];
                 for (a, b) in pairs {
-                    if candidates.len() >= cap {
+                    if candidates.len() >= cap || clock.expired() {
                         return;
                     }
                     let mut inp = base.clone();
@@ -633,6 +684,7 @@ impl<'a> Runner<'a> {
             obs_map: BTreeSet::new(),
             obs_packet: BTreeSet::new(),
             obs_helpers: Vec::new(),
+            obs_helper_set: BTreeSet::new(),
             obs_branches: Vec::new(),
             corpus: Vec::new(),
             last_outcome: None,
@@ -662,16 +714,28 @@ impl<'a> Runner<'a> {
             self.seen_pcs.insert(*pc);
         }
         for read in &out.trace.ctx_reads {
+            if self.obs_ctx.len() >= MAX_OBSERVED_ACCESSES {
+                break;
+            }
             self.obs_ctx.insert(*read);
         }
         for acc in &out.trace.map_accesses {
+            if self.obs_map.len() >= MAX_OBSERVED_ACCESSES {
+                break;
+            }
             self.obs_map.insert(*acc);
         }
         for acc in &out.trace.packet_accesses {
+            if self.obs_packet.len() >= MAX_OBSERVED_ACCESSES {
+                break;
+            }
             self.obs_packet.insert(*acc);
         }
         for call in &out.trace.helper_calls {
-            if !self.obs_helpers.contains(call) {
+            if self.obs_helpers.len() >= MAX_OBSERVED_ACCESSES {
+                break;
+            }
+            if self.obs_helper_set.insert(*call) {
                 self.obs_helpers.push(*call);
             }
         }
@@ -698,6 +762,167 @@ impl<'a> Runner<'a> {
     }
 }
 
+/// Snapshot of the observed input accesses used for structured enumeration.
+struct Observations<'a> {
+    ctx_reads: &'a [(i32, u32)],
+    map_accs: &'a [(u32, u64, i64, u32)],
+    packet_accs: &'a [(i64, u32)],
+    helper_calls: &'a [(u32, i32)],
+}
+
+/// Build the deterministic single-lane enumeration candidate list from the
+/// observed accesses. Construction stops at `max_candidates` entries or as
+/// soon as the search clock expires, so a program with many observed accesses
+/// and a large constant dictionary cannot allocate an unbounded candidate
+/// list (each access contributes at most `MAX_LANE_VALUES` values).
+fn structured_candidates(
+    base: &RuntimeInput,
+    cfg: &RuntimeConfig,
+    dictionary: &[u64],
+    obs: &Observations<'_>,
+    max_candidates: usize,
+    clock: &SearchClock,
+) -> Vec<RuntimeInput> {
+    let mut candidates: Vec<RuntimeInput> = Vec::new();
+    let full =
+        |candidates: &Vec<RuntimeInput>| candidates.len() >= max_candidates || clock.expired();
+
+    // context field lanes
+    for (off, width) in obs.ctx_reads {
+        if full(&candidates) {
+            return candidates;
+        }
+        if *off < 0 || *width == 0 || *width > 8 {
+            continue;
+        }
+        for value in lane_values(*width as usize, dictionary) {
+            if full(&candidates) {
+                return candidates;
+            }
+            let mut inp = base.clone();
+            write_le(&mut inp.ctx, *off as usize, *width as usize, value);
+            candidates.push(inp);
+        }
+    }
+    // map payload lanes
+    for (fd, index, off, width) in obs.map_accs {
+        if full(&candidates) {
+            return candidates;
+        }
+        if *off < 0 || *width == 0 || *width > 8 {
+            continue;
+        }
+        let vsize = cfg.maps.get(fd).map(|m| m.value_size as usize).unwrap_or(8);
+        if (*off as usize) + (*width as usize) > vsize {
+            continue;
+        }
+        for value in lane_values(*width as usize, dictionary) {
+            if full(&candidates) {
+                return candidates;
+            }
+            let mut inp = base.clone();
+            let payload = inp
+                .map_values
+                .entry((*fd, *index))
+                .or_insert_with(|| vec![0u8; vsize]);
+            if payload.len() < vsize {
+                payload.resize(vsize, 0);
+            }
+            write_le(payload, *off as usize, *width as usize, value);
+            candidates.push(inp);
+        }
+    }
+    // helper scalar results
+    let mut scalar_ordinal = 0usize;
+    let mut decision_ordinal = 0usize;
+    for (_pc, id) in obs.helper_calls {
+        if full(&candidates) {
+            return candidates;
+        }
+        if helper_uses_decision(*id) {
+            let mut inp = base.clone();
+            if inp.decisions.len() <= decision_ordinal {
+                inp.decisions.resize(decision_ordinal + 1, 0);
+            }
+            inp.decisions[decision_ordinal] = 1; // miss/fail
+            candidates.push(inp);
+            decision_ordinal += 1;
+        }
+        if helper_unknown_scalar(*id) {
+            for value in lane_values(8, dictionary) {
+                if full(&candidates) {
+                    return candidates;
+                }
+                let mut inp = base.clone();
+                if inp.helper_scalars.len() <= scalar_ordinal {
+                    inp.helper_scalars.resize(scalar_ordinal + 1, 0);
+                }
+                inp.helper_scalars[scalar_ordinal] = value;
+                candidates.push(inp);
+            }
+            scalar_ordinal += 1;
+        }
+    }
+    // packet lengths and observed packet lanes
+    for len in [0usize, 1, 2, 4, 8, 15, 16, 32, 63, 64, 128, 256] {
+        if full(&candidates) {
+            return candidates;
+        }
+        let mut inp = base.clone();
+        inp.packet.resize(len, 0);
+        candidates.push(inp);
+    }
+    let packet_len = base.packet.len();
+    for (off, width) in obs.packet_accs {
+        if full(&candidates) {
+            return candidates;
+        }
+        if *off < 0 || *width == 0 || *width > 8 {
+            continue;
+        }
+        if (*off as usize) + (*width as usize) > packet_len {
+            continue;
+        }
+        for value in lane_values(*width as usize, dictionary) {
+            if full(&candidates) {
+                return candidates;
+            }
+            let mut inp = base.clone();
+            write_le(&mut inp.packet, *off as usize, *width as usize, value);
+            candidates.push(inp);
+        }
+    }
+    // whole-region sweeps (bounded)
+    for lane in [0i32, 4, 8, 72, 76, 80, 88, 152, 160] {
+        if full(&candidates) {
+            return candidates;
+        }
+        for value in [0u32, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff] {
+            if full(&candidates) {
+                return candidates;
+            }
+            let mut inp = base.clone();
+            write_le(&mut inp.ctx, lane as usize, 4, value as u64);
+            candidates.push(inp);
+        }
+    }
+    for pattern in [0x00u8, 0xff] {
+        if full(&candidates) {
+            return candidates;
+        }
+        let mut inp = base.clone();
+        inp.packet = vec![pattern; 64];
+        candidates.push(inp);
+        if full(&candidates) {
+            return candidates;
+        }
+        let mut inp = base.clone();
+        inp.ctx = vec![pattern; cfg.ctx_len.max(192)];
+        candidates.push(inp);
+    }
+    candidates
+}
+
 /// Run the baseline, boundary enumeration and coverage-guided search until a
 /// violation is found or the budgets are exhausted.
 pub fn search_runtime(
@@ -708,6 +933,7 @@ pub fn search_runtime(
     let mut runner = Runner::new(prog, cfg);
     let base = RuntimeInput::baseline(cfg);
     let dictionary = program_dictionary(prog);
+    let clock = SearchClock::new(search.time_budget);
     let mut symbolic_paths: VecDeque<(RuntimeInput, PathTrace)> = VecDeque::new();
 
     // 1. baseline (also seeds corpus and observations)
@@ -734,6 +960,9 @@ pub fn search_runtime(
     let mut enum_used = 0usize;
     let mut pair_round_done = false;
     for _round in 0..2 {
+        if clock.expired() {
+            return finish(runner, None, None);
+        }
         // re-read the observations after the previous round
         let ctx_reads: Vec<(i32, u32)> = runner.obs_ctx.iter().copied().collect();
         let map_accs: Vec<(u32, u64, i64, u32)> = runner.obs_map.iter().copied().collect();
@@ -747,11 +976,19 @@ pub fn search_runtime(
             let pair_budget = (search.max_enum_inputs / 4).clamp(1, 32);
             let lanes = observed_lanes(&runner);
             let mut pairs = Vec::new();
-            push_pair_candidates(&mut pairs, &base, cfg, &lanes, &dictionary, pair_budget);
-            pairs.sort_by_key(|i| format!("{:?}", i));
+            push_pair_candidates(
+                &mut pairs,
+                &base,
+                cfg,
+                &lanes,
+                &dictionary,
+                pair_budget,
+                &clock,
+            );
+            pairs.sort();
             pairs.dedup();
             for candidate in pairs {
-                if enum_used >= search.max_enum_inputs {
+                if enum_used >= search.max_enum_inputs || clock.expired() {
                     break;
                 }
                 if candidate == base {
@@ -766,111 +1003,35 @@ pub fn search_runtime(
                     RunResult::Continue => {}
                 }
             }
+            if clock.expired() {
+                return finish(runner, None, None);
+            }
         }
 
-        let mut candidates: Vec<RuntimeInput> = Vec::new();
-        // context field lanes
-        for (off, width) in &ctx_reads {
-            if *off < 0 || *width == 0 || *width > 8 {
-                continue;
-            }
-            for value in lane_values(*width as usize, &dictionary) {
-                let mut inp = base.clone();
-                write_le(&mut inp.ctx, *off as usize, *width as usize, value);
-                candidates.push(inp);
-            }
+        let observations = Observations {
+            ctx_reads: &ctx_reads,
+            map_accs: &map_accs,
+            packet_accs: &packet_accs,
+            helper_calls: &helper_calls,
+        };
+        let mut candidates = structured_candidates(
+            &base,
+            cfg,
+            &dictionary,
+            &observations,
+            search.max_candidates,
+            &clock,
+        );
+        if clock.expired() {
+            return finish(runner, None, None);
         }
-        // map payload lanes
-        for (fd, index, off, width) in &map_accs {
-            if *off < 0 || *width == 0 || *width > 8 {
-                continue;
-            }
-            let vsize = cfg.maps.get(fd).map(|m| m.value_size as usize).unwrap_or(8);
-            if (*off as usize) + (*width as usize) > vsize {
-                continue;
-            }
-            for value in lane_values(*width as usize, &dictionary) {
-                let mut inp = base.clone();
-                let payload = inp
-                    .map_values
-                    .entry((*fd, *index))
-                    .or_insert_with(|| vec![0u8; vsize]);
-                if payload.len() < vsize {
-                    payload.resize(vsize, 0);
-                }
-                write_le(payload, *off as usize, *width as usize, value);
-                candidates.push(inp);
-            }
-        }
-        // helper scalar results
-        let mut scalar_ordinal = 0usize;
-        let mut decision_ordinal = 0usize;
-        for (_pc, id) in &helper_calls {
-            if helper_uses_decision(*id) {
-                let mut inp = base.clone();
-                if inp.decisions.len() <= decision_ordinal {
-                    inp.decisions.resize(decision_ordinal + 1, 0);
-                }
-                inp.decisions[decision_ordinal] = 1; // miss/fail
-                candidates.push(inp);
-                decision_ordinal += 1;
-            }
-            if helper_unknown_scalar(*id) {
-                for value in lane_values(8, &dictionary) {
-                    let mut inp = base.clone();
-                    if inp.helper_scalars.len() <= scalar_ordinal {
-                        inp.helper_scalars.resize(scalar_ordinal + 1, 0);
-                    }
-                    inp.helper_scalars[scalar_ordinal] = value;
-                    candidates.push(inp);
-                }
-                scalar_ordinal += 1;
-            }
-        }
-        // packet lengths and observed packet lanes
-        for len in [0usize, 1, 2, 4, 8, 15, 16, 32, 63, 64, 128, 256] {
-            let mut inp = base.clone();
-            inp.packet.resize(len, 0);
-            candidates.push(inp);
-        }
-        let packet_len = base.packet.len();
-        for (off, width) in &packet_accs {
-            if *off < 0 || *width == 0 || *width > 8 {
-                continue;
-            }
-            if (*off as usize) + (*width as usize) > packet_len {
-                continue;
-            }
-            for value in lane_values(*width as usize, &dictionary) {
-                let mut inp = base.clone();
-                write_le(&mut inp.packet, *off as usize, *width as usize, value);
-                candidates.push(inp);
-            }
-        }
-        // whole-region sweeps (bounded)
-        for lane in [0i32, 4, 8, 72, 76, 80, 88, 152, 160] {
-            for value in [0u32, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff] {
-                let mut inp = base.clone();
-                write_le(&mut inp.ctx, lane as usize, 4, value as u64);
-                candidates.push(inp);
-            }
-        }
-        for pattern in [0x00u8, 0xff] {
-            let mut inp = base.clone();
-            inp.packet = vec![pattern; 64];
-            candidates.push(inp);
-            let mut inp = base.clone();
-            inp.ctx = vec![pattern; cfg.ctx_len.max(192)];
-            candidates.push(inp);
-        }
-
-        // dedup
-        candidates.sort_by_key(|i| format!("{:?}", i));
+        // dedup by structural ordering (no debug-string keys)
+        candidates.sort();
         candidates.dedup();
         let before = runner.tried;
         let mut ran = 0usize;
         for candidate in candidates {
-            if enum_used >= search.max_enum_inputs {
+            if enum_used >= search.max_enum_inputs || clock.expired() {
                 break;
             }
             // skip the baseline itself
@@ -887,6 +1048,9 @@ pub fn search_runtime(
                 RunResult::Continue => {}
             }
         }
+        if clock.expired() {
+            return finish(runner, None, None);
+        }
         if enum_used >= search.max_enum_inputs || ran == 0 {
             break;
         }
@@ -898,17 +1062,18 @@ pub fn search_runtime(
 
     // 3. concolic / DART: negate one branch at a time, solve with z3 when
     // enabled, and fall back to algebraic branch-distance candidates.
-    if search.concolic && search.max_smt_queries > 0 {
+    if search.concolic && search.max_smt_queries > 0 && !clock.expired() {
         let mut queries = 0usize;
-        let mut seen = BTreeSet::new();
-        seen.insert(format!("{:?}", base));
+        // Structural dedup: bounded by max_smt_queries (no debug strings).
+        let mut seen: HashSet<RuntimeInput> = HashSet::new();
+        seen.insert(base.clone());
         while let Some((seed_input, path)) = symbolic_paths.pop_front() {
-            if queries >= search.max_smt_queries {
+            if queries >= search.max_smt_queries || clock.expired() {
                 break;
             }
             let count = path.len();
             for index in (0..count).rev() {
-                if queries >= search.max_smt_queries {
+                if queries >= search.max_smt_queries || clock.expired() {
                     break;
                 }
                 queries += 1;
@@ -932,8 +1097,10 @@ pub fn search_runtime(
                     ));
                 }
                 for candidate in candidates {
-                    let key = format!("{:?}", candidate);
-                    if !seen.insert(key) {
+                    if clock.expired() {
+                        break;
+                    }
+                    if !seen.insert(candidate.clone()) {
                         continue;
                     }
                     let (result, next_path) = runner.run_symbolic(candidate.clone());
@@ -950,6 +1117,9 @@ pub fn search_runtime(
                 }
             }
         }
+        if clock.expired() {
+            return finish(runner, None, None);
+        }
     }
 
     // 4. coverage-guided mutation over the corpus
@@ -958,6 +1128,9 @@ pub fn search_runtime(
         runner.corpus.push(base.clone());
     }
     for _ in 0..search.fuzz_iters {
+        if clock.expired() {
+            return finish(runner, None, None);
+        }
         let parent_idx = rng.below(runner.corpus.len() as u64) as usize;
         let mut inp = runner.corpus[parent_idx].clone();
         mutate(&mut inp, cfg, &runner, &mut rng);
@@ -1124,5 +1297,218 @@ fn finish(
         violating_input,
         edges_seen: runner.seen_edges.len(),
         pcs_seen: runner.seen_pcs.len(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::insn::MemSize;
+
+    #[test]
+    fn lane_values_are_capped_with_large_dictionary() {
+        let dictionary: Vec<u64> = (1..=256).collect();
+        let values = lane_values(4, &dictionary);
+        assert_eq!(values.len(), MAX_LANE_VALUES);
+        assert_eq!(lane_values(8, &[]).len(), BOUNDARIES_64.len());
+    }
+
+    struct ManyObservations {
+        ctx_reads: Vec<(i32, u32)>,
+        map_accs: Vec<(u32, u64, i64, u32)>,
+        packet_accs: Vec<(i64, u32)>,
+        helper_calls: Vec<(u32, i32)>,
+    }
+
+    fn many_observations() -> ManyObservations {
+        ManyObservations {
+            ctx_reads: (0..2000).map(|i| (i * 4, 4)).collect(),
+            map_accs: (0..2000).map(|i| (1, i as u64, 0, 4)).collect(),
+            packet_accs: (0..2000).map(|i| ((i % 16) * 4, 4)).collect(),
+            helper_calls: (0..2000).map(|i| (i as u32, 4)).collect(),
+        }
+    }
+
+    #[test]
+    fn structured_candidates_are_bounded() {
+        let cfg = RuntimeConfig::default();
+        let base = RuntimeInput::baseline(&cfg);
+        let dictionary: Vec<u64> = (1..=256).map(|v| v * 0x10001).collect();
+        let observations = many_observations();
+        let obs = Observations {
+            ctx_reads: &observations.ctx_reads,
+            map_accs: &observations.map_accs,
+            packet_accs: &observations.packet_accs,
+            helper_calls: &observations.helper_calls,
+        };
+        let clock = SearchClock::new(None);
+        let started = Instant::now();
+        let candidates = structured_candidates(&base, &cfg, &dictionary, &obs, 512, &clock);
+        assert_eq!(
+            candidates.len(),
+            512,
+            "construction stops at max_candidates"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "bounded construction must be fast"
+        );
+        // Every lane contributes at most MAX_LANE_VALUES candidates.
+        let small_ctx = vec![(0i32, 4u32)];
+        let single_obs = Observations {
+            ctx_reads: &small_ctx,
+            map_accs: &[],
+            packet_accs: &[],
+            helper_calls: &[],
+        };
+        let one_access = structured_candidates(&base, &cfg, &dictionary, &single_obs, 4096, &clock);
+        // One ctx lane plus the fixed packet-length/pattern/sweep candidates.
+        assert!(one_access.len() <= MAX_LANE_VALUES + 64);
+    }
+
+    #[test]
+    fn time_budget_stops_construction_and_search() {
+        let cfg = RuntimeConfig::default();
+        let base = RuntimeInput::baseline(&cfg);
+        let dictionary: Vec<u64> = (1..=256).collect();
+        let ctx_reads: Vec<(i32, u32)> = (0..2000).map(|i| (i * 4, 4)).collect();
+        let obs = Observations {
+            ctx_reads: &ctx_reads,
+            map_accs: &[],
+            packet_accs: &[],
+            helper_calls: &[],
+        };
+        let expired = SearchClock::new(Some(Duration::ZERO));
+        assert!(expired.expired());
+        let candidates = structured_candidates(&base, &cfg, &dictionary, &obs, 4096, &expired);
+        assert!(
+            candidates.is_empty(),
+            "an expired clock must abort candidate construction immediately"
+        );
+
+        let prog = vec![
+            BpfInsn::LdMem {
+                dst: 0,
+                base: 1,
+                offset: 0,
+                size: MemSize::W,
+                sign_extend: false,
+            },
+            BpfInsn::Exit,
+        ];
+        let search = SearchConfig {
+            max_enum_inputs: 64,
+            fuzz_iters: 50,
+            time_budget: Some(Duration::ZERO),
+            ..SearchConfig::default()
+        };
+        let res = search_runtime(&prog, &cfg, &search);
+        assert_eq!(
+            res.inputs_tried, 1,
+            "only the baseline may run once the budget is spent"
+        );
+        assert!(res.violation().is_none());
+    }
+
+    #[test]
+    fn structural_dedup_matches_legacy_debug_key_dedup() {
+        let cfg = RuntimeConfig::default();
+        let base = RuntimeInput::baseline(&cfg);
+        let dictionary = vec![1u64, 2, 7, 0x42];
+        let ctx_reads: Vec<(i32, u32)> = (0..4).map(|i| (i * 4, 4)).collect();
+        let packet_accs: Vec<(i64, u32)> = vec![(0, 2), (0, 2), (2, 4)];
+        let helper_calls: Vec<(u32, i32)> = vec![(4, 4), (4, 4)];
+        let obs = Observations {
+            ctx_reads: &ctx_reads,
+            map_accs: &[],
+            packet_accs: &packet_accs,
+            helper_calls: &helper_calls,
+        };
+        let clock = SearchClock::new(None);
+        let raw = structured_candidates(&base, &cfg, &dictionary, &obs, 4096, &clock);
+
+        let mut structural = raw.clone();
+        structural.sort();
+        structural.dedup();
+
+        // The legacy path sorted/deduplicated by the Debug representation.
+        let mut legacy = raw.clone();
+        legacy.sort_by_key(|i| format!("{:?}", i));
+        legacy.dedup();
+
+        assert!(structural.len() < raw.len(), "duplicates must be removed");
+        assert_eq!(structural.len(), legacy.len());
+        let structural_keys: BTreeSet<String> =
+            structural.iter().map(|i| format!("{:?}", i)).collect();
+        let legacy_keys: BTreeSet<String> = legacy.iter().map(|i| format!("{:?}", i)).collect();
+        assert_eq!(
+            structural_keys, legacy_keys,
+            "structural dedup must keep the same unique inputs"
+        );
+    }
+
+    #[test]
+    fn pathological_many_accesses_and_constants_stays_bounded() {
+        let cfg = RuntimeConfig::default();
+        let mut prog = Vec::new();
+        for i in 0..128i32 {
+            prog.push(BpfInsn::MovImm {
+                dst: 2,
+                imm: 0x1000 + i * 7,
+            });
+        }
+        // Valid socket_filter scalar ctx reads: 1/2/4-byte narrow reads in
+        // offsets 0..72 give 126 distinct (off, size) observations.
+        for off in 0..72i16 {
+            prog.push(BpfInsn::LdMem {
+                dst: 0,
+                base: 1,
+                offset: off,
+                size: MemSize::B,
+                sign_extend: false,
+            });
+        }
+        for off in (0..72i16).step_by(2) {
+            prog.push(BpfInsn::LdMem {
+                dst: 0,
+                base: 1,
+                offset: off,
+                size: MemSize::H,
+                sign_extend: false,
+            });
+        }
+        for off in (0..72i16).step_by(4) {
+            prog.push(BpfInsn::LdMem {
+                dst: 0,
+                base: 1,
+                offset: off,
+                size: MemSize::W,
+                sign_extend: false,
+            });
+        }
+        prog.push(BpfInsn::Exit);
+        let search = SearchConfig {
+            max_enum_inputs: 64,
+            fuzz_iters: 0,
+            concolic: false,
+            max_candidates: 128,
+            ..SearchConfig::default()
+        };
+        let started = Instant::now();
+        let res = search_runtime(&prog, &cfg, &search);
+        assert!(
+            res.violation().is_none(),
+            "unexpected: {:?}",
+            res.violation()
+        );
+        assert!(
+            res.inputs_tried <= 1 + 64,
+            "enumeration must stay bounded by max_enum_inputs: {}",
+            res.inputs_tried
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "pathological candidate construction must stay fast"
+        );
     }
 }

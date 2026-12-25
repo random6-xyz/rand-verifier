@@ -573,7 +573,7 @@ impl Default for RuntimeConfig {
 /// Helpers without fixed return semantics consume `helper_scalars` in call
 /// order; map lookups / ringbuf reservations consume `decisions` in call
 /// order (bit 0: 1 = miss/failure, 0 = success).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct RuntimeInput {
     pub ctx: Vec<u8>,
     pub packet: Vec<u8>,

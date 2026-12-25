@@ -86,6 +86,7 @@ fn usage() -> String {
        --stack-limit <n>      runtime stack frame limit (default 512; bpf-next JIT: 2048)\n\
        --seed <n>             input search seed\n\
        --max-enum <n>         boundary enumeration budget (default 512)\n\
+       --max-candidates <n>   candidate-list cap per program (default 4096)\n\
        --fuzz-iters <n>       coverage-guided mutation iterations (default 2000)\n\
        --no-fuzz              disable the mutation phase\n\
        --concolic             enable concolic/SMT input synthesis (default)\n\
@@ -180,6 +181,11 @@ fn parse_args_from(argv: &[String]) -> Result<Args, String> {
                 search.max_enum_inputs = next(&mut i, arg)?
                     .parse()
                     .map_err(|_| "invalid --max-enum".to_string())?;
+            }
+            "--max-candidates" => {
+                search.max_candidates = next(&mut i, arg)?
+                    .parse()
+                    .map_err(|_| "invalid --max-candidates".to_string())?;
             }
             "--fuzz-iters" => {
                 search.fuzz_iters = next(&mut i, arg)?
