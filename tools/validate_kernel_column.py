@@ -17,8 +17,11 @@ not verdicts and must never appear as rows.  Every row carries the schema:
 
 Extra fields (``errno``, ``prog_type``, ``caps``, ``use_unpriv``, ...) are
 allowed so the recorded artifact stays forward-compatible with the producer.
-A column must come from a single kernel: provenance is required on every row
-and must agree across rows.  ``--expected-kernel-commit`` and
+The optional ``nr_cpu_ids`` field records the guest CPU count (#203): the
+kernel bounds bpf_get_smp_processor_id (helper 8) to ``[0, nr_cpu_ids - 1]``,
+so when present it must be a positive integer (or null) and agree across
+rows. A column must come from a single kernel: provenance is required on
+every row and must agree across rows.  ``--expected-kernel-commit`` and
 ``--expected-kernel-version`` pin the recorded provenance to a known image.
 
 The tool uses only the Python standard library and performs no privileged
@@ -130,6 +133,7 @@ def validate_lines(
     seen_ids: dict[str, int] = {}
     first_provenance: dict[str, tuple[str, int]] = {}
     reported_mismatches: set[tuple[str, str]] = set()
+    first_nr_cpu_ids: tuple[int, int] | None = None
 
     for lineno, raw_line in enumerate(lines, 1):
         if not raw_line.strip():
@@ -195,6 +199,26 @@ def validate_lines(
             ):
                 errors.append(
                     f"{prefix}: field 'insn_idx' must be a non-negative integer"
+                )
+
+        # optional guest CPU count (#203): positive integer or null
+        if "nr_cpu_ids" in obj and obj["nr_cpu_ids"] is not None:
+            nr_cpu_ids = obj["nr_cpu_ids"]
+            if (
+                isinstance(nr_cpu_ids, bool)
+                or not isinstance(nr_cpu_ids, int)
+                or nr_cpu_ids < 1
+            ):
+                errors.append(
+                    f"{prefix}: field 'nr_cpu_ids' must be a positive integer "
+                    "or null"
+                )
+            elif first_nr_cpu_ids is None:
+                first_nr_cpu_ids = (nr_cpu_ids, lineno)
+            elif nr_cpu_ids != first_nr_cpu_ids[0]:
+                errors.append(
+                    f"{prefix}: nr_cpu_ids mismatch: {nr_cpu_ids} differs "
+                    f"from line {first_nr_cpu_ids[1]} ({first_nr_cpu_ids[0]})"
                 )
 
         provenance: dict[str, str] = {}

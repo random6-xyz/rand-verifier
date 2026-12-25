@@ -338,7 +338,7 @@ for j in $(seq 0 $((JOBS - 1))); do
     if [ "${DRY_RUN:-0}" = "1" ]; then
         STRICT_FLAG=""
         [ "$STRICT" = "1" ] && STRICT_FLAG=" --strict"
-        echo "    [dry-run] cargo run --release --bin fuzz -- --seed $SEED_J --iters $ITERS --mode $MODE --kernel${STRICT_FLAG} --qemu-dir $GS --out-dir $OUT_J"
+        echo "    [dry-run] RV_NR_CPU_IDS=$PER_GUEST_SMP cargo run --release --bin fuzz -- --seed $SEED_J --iters $ITERS --mode $MODE --kernel${STRICT_FLAG} --qemu-dir $GS --out-dir $OUT_J"
         continue
     fi
 
@@ -347,9 +347,10 @@ for j in $(seq 0 $((JOBS - 1))); do
     if [ "$STRICT" = "1" ]; then
         FUZZ_ARGS+=(--strict)
     fi
-    # run in background, log to run.log
+    # run in background, log to run.log. RV_NR_CPU_IDS pins the model's
+    # helper 8 (bpf_get_smp_processor_id) return range to the guest smp (#203).
     (
-        cd "$PROJECT_ROOT" && "$CARGO" run --release --bin fuzz -- "${FUZZ_ARGS[@]}" > "$OUT_J/run.log" 2>&1
+        cd "$PROJECT_ROOT" && RV_NR_CPU_IDS="$PER_GUEST_SMP" "$CARGO" run --release --bin fuzz -- "${FUZZ_ARGS[@]}" > "$OUT_J/run.log" 2>&1
         echo "$?" > "$OUT_J/exit.code"
     ) &
     PIDS+=("$!")

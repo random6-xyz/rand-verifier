@@ -514,6 +514,7 @@ fn load_corpus_seeds(args: &Args) -> anyhow::Result<Vec<Seed>> {
                 continue;
             };
             let mut env = BpfVerifierEnv::new();
+            env.set_nr_cpu_ids(rand_verifier::env::nr_cpu_ids_from_env());
             // setup_prog loads the sibling `<name>.maps` sidecar (#134)
             env.setup_prog(path.to_string_lossy().into_owned())?;
             let verdict =
@@ -626,6 +627,7 @@ fn run_program(
 
     // rand-verifier side (mini + concrete)
     let mut env = BpfVerifierEnv::new();
+    env.set_nr_cpu_ids(rand_verifier::env::nr_cpu_ids_from_env());
     if let Err(err) = env.setup_prog_bytes(&bytes) {
         // decode errors and unregistered map fds mean "the model cannot
         // judge this program", never "the kernel is wrong" (#131)
@@ -925,9 +927,11 @@ fn save_finding(dir: &Path, env: &BpfVerifierEnv, result: &ProgramResult) -> any
         fs::write(dir.join("kernel.log"), format!("{msg}\n"))?;
     }
 
-    let spec = rand_verifier::fuzz::oracle::spec_side(&rand_verifier::spec::verify_spec(
+    let spec = rand_verifier::fuzz::oracle::spec_side(&rand_verifier::spec::verify_spec_with_cpus(
         env.program_insns(),
         env.maps(),
+        env.prog_type(),
+        env.nr_cpu_ids(),
     ));
     fs::write(
         dir.join("meta.json"),

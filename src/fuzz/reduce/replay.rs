@@ -339,8 +339,12 @@ pub fn evaluate_bytes_with_maps(
     } else {
         (SideVerdict::Skipped, None)
     };
-    let spec =
-        crate::fuzz::oracle::spec_side(&crate::spec::verify_spec(env.program_insns(), &env.maps));
+    let spec = crate::fuzz::oracle::spec_side(&crate::spec::verify_spec_with_cpus(
+        env.program_insns(),
+        &env.maps,
+        env.prog_type(),
+        env.nr_cpu_ids(),
+    ));
     Ok(Sides {
         mini,
         mini_reason,

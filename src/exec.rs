@@ -519,7 +519,7 @@ pub(crate) fn step(
                 // bpf_dynptr_data's return carries the dynptr's id —
                 // the helper already set it
                 if *imm != 203 {
-                    next.regs[0] = helper.return_type;
+                    next.regs[0] = helper.return_type.resolve(state.nr_cpu_ids);
                 }
             } else if helper_releases_ref(*imm) {
                 // release helpers: R1 must hold a live reference; the
@@ -554,9 +554,9 @@ pub(crate) fn step(
                 // Release invalidates aliases in every active frame, including
                 // caller frames saved across BPF-to-BPF calls.
                 invalidate_reference_aliases(&mut next, id);
-                next.regs[0] = helper.return_type;
+                next.regs[0] = helper.return_type.resolve(state.nr_cpu_ids);
             } else {
-                next.regs[0] = helper.return_type;
+                next.regs[0] = helper.return_type.resolve(state.nr_cpu_ids);
             }
             // argument registers are scratch — invalidated by the call
             for reg in 1..=5 {

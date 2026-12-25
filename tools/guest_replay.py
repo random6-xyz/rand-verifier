@@ -24,10 +24,13 @@ program, verifier timeout, not-privileged, missing/unparseable output)
 are *not* kernel verdicts and are never written as fake rows; they are
 counted and reported as skipped.
 
-The guest writes its ``/proc/version`` and kernel release into the
-share so each emitted row carries kernel provenance (``kernel_version``,
-``kernel_release``, ``kernel_commit`` when a commit is present in the
-version string or supplied with ``--kernel-commit``).
+The guest writes its ``/proc/version``, kernel release and CPU count
+into the share so each emitted row carries kernel provenance
+(``kernel_version``, ``kernel_release``, ``kernel_commit`` when a commit is
+present in the version string or supplied with ``--kernel-commit``). The
+optional ``nr_cpu_ids`` field records the guest CPU count (#203): the kernel
+bounds ``bpf_get_smp_processor_id`` (helper 8) to ``[0, nr_cpu_ids - 1]``, so
+verdicts that depend on the CPU count are comparable.
 
 Usage:
 
@@ -68,6 +71,10 @@ BATCH_DONE_GRACE = 0.5
 
 GUEST_VERSION_FILE = "guest-kernel-version"
 GUEST_RELEASE_FILE = "guest-kernel-release"
+# Guest CPU count (#203): the kernel bounds bpf_get_smp_processor_id
+# (helper 8) to [0, nr_cpu_ids - 1], so verdicts that depend on it are
+# only comparable when the CPU count is recorded with the column.
+GUEST_NR_CPUS_FILE = "guest-nr-cpus"
 
 CAP_MODES = ("priv", "cap-bpf", "cap-bpf-perfmon", "unpriv")
 _CAP_ALIASES = {
@@ -235,6 +242,7 @@ _RUN_SCRIPT_TEMPLATE = """#!/bin/sh
 export AGENT_LOG_DIR=/mnt/host/out
 cat /proc/version > "/mnt/host/{version_file}" 2>/dev/null
 cat /proc/sys/kernel/osrelease > "/mnt/host/{release_file}" 2>/dev/null
+grep -c ^processor /proc/cpuinfo > "/mnt/host/{nr_cpus_file}" 2>/dev/null
 ls -la /mnt/host/job/ > /mnt/host/out/.diag-jobls 2>&1
 ls /mnt/host/job/ >/dev/null 2>&1
 id > /mnt/host/out/.diag-id 2>&1
@@ -303,12 +311,16 @@ class KernelProvenance:
     commit: str | None = None
     version: str | None = None
     release: str | None = None
+    # Optional guest CPU count (#203): the bpf_get_smp_processor_id
+    # (helper 8) return range is [0, nr_cpu_ids - 1].
+    nr_cpu_ids: int | None = None
 
-    def as_dict(self) -> dict[str, str | None]:
+    def as_dict(self) -> dict[str, Any]:
         return {
             "kernel_commit": self.commit,
             "kernel_version": self.version,
             "kernel_release": self.release,
+            "nr_cpu_ids": self.nr_cpu_ids,
         }
 
 
@@ -560,6 +572,7 @@ def render_run_script(caps: str, flags: str | None = "none") -> str:
         agent_flags=agent_flags,
         version_file=GUEST_VERSION_FILE,
         release_file=GUEST_RELEASE_FILE,
+        nr_cpus_file=GUEST_NR_CPUS_FILE,
     )
 
 
@@ -791,11 +804,20 @@ def _commit_from_path(share: Path) -> str | None:
     return None
 
 
+def _parse_nr_cpus(text: str) -> int | None:
+    try:
+        value = int(text.strip())
+    except (TypeError, ValueError):
+        return None
+    return value if value >= 1 else None
+
+
 def read_provenance(
     share: Path | str,
     *,
     kernel_commit: str | None = None,
     kernel_version: str | None = None,
+    nr_cpus: int | None = None,
 ) -> KernelProvenance:
     """Collect the guest kernel provenance when available."""
     share = Path(share)
@@ -843,7 +865,19 @@ def read_provenance(
     if commit is None:
         commit = _commit_from_path(share)
 
-    return KernelProvenance(commit=commit, version=version, release=release)
+    # Guest CPU count (#203): explicit --nr-cpus, then the guest's
+    # recorded /proc/cpuinfo processor count, then RV_NR_CPU_IDS.
+    cpu_count: int | None = nr_cpus if nr_cpus is not None and nr_cpus >= 1 else None
+    if cpu_count is None:
+        candidate = share / GUEST_NR_CPUS_FILE
+        if candidate.is_file():
+            cpu_count = _parse_nr_cpus(candidate.read_text(errors="replace"))
+    if cpu_count is None:
+        cpu_count = _parse_nr_cpus(os.environ.get("RV_NR_CPU_IDS", ""))
+
+    return KernelProvenance(
+        commit=commit, version=version, release=release, nr_cpu_ids=cpu_count
+    )
 
 
 def build_column_row(
@@ -981,6 +1015,7 @@ def execute_jobs(
     batch_done_grace: float = BATCH_DONE_GRACE,
     kernel_commit: str | None = None,
     kernel_version: str | None = None,
+    nr_cpus: int | None = None,
     log_dir: Path | str | None = None,
 ) -> tuple[list[dict[str, Any]], list[tuple[Job, str]]]:
     """Run all jobs in batches and return (column rows, skipped jobs)."""
@@ -1001,7 +1036,10 @@ def execute_jobs(
             collect_logs(share, batch, log_dir) if log_dir is not None else {}
         )
         provenance = read_provenance(
-            share, kernel_commit=kernel_commit, kernel_version=kernel_version
+            share,
+            kernel_commit=kernel_commit,
+            kernel_version=kernel_version,
+            nr_cpus=nr_cpus,
         )
         for job, parsed in results:
             if parsed.verdict is None:
@@ -1118,6 +1156,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="kernel version string to record (overrides the guest's /proc/version)",
     )
+    parser.add_argument(
+        "--nr-cpus",
+        type=int,
+        default=None,
+        help=(
+            "guest CPU count to record as nr_cpu_ids (#203; overrides the "
+            "guest's guest-nr-cpus file and RV_NR_CPU_IDS)"
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -1161,12 +1208,15 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
 
+        if args.nr_cpus is not None and args.nr_cpus < 1:
+            raise ReplayError(f"--nr-cpus must be >= 1 (got {args.nr_cpus})")
         column_rows, skipped = execute_jobs(
             args.share,
             jobs,
             caps,
             kernel_commit=args.kernel_commit,
             kernel_version=args.kernel_version,
+            nr_cpus=args.nr_cpus,
             log_dir=log_dir,
         )
 
@@ -1179,6 +1229,7 @@ def main(argv: list[str] | None = None) -> int:
             args.share,
             kernel_commit=args.kernel_commit,
             kernel_version=args.kernel_version,
+            nr_cpus=args.nr_cpus,
         )
         print(
             f"guest_replay: selected {len(selected)}/{len(rows)} rows "
@@ -1188,11 +1239,16 @@ def main(argv: list[str] | None = None) -> int:
             f"wrote {len(column_rows)} verdicts, skipped {len(skipped)} "
             f"infrastructure failures -> {args.out}"
         )
-        if provenance.version or provenance.release or provenance.commit:
+        if (
+            provenance.version
+            or provenance.release
+            or provenance.commit
+            or provenance.nr_cpu_ids is not None
+        ):
             print(
                 "guest_replay: kernel provenance: "
                 f"commit={provenance.commit} release={provenance.release} "
-                f"version={provenance.version}",
+                f"version={provenance.version} nr_cpu_ids={provenance.nr_cpu_ids}",
                 file=sys.stderr,
             )
         if skipped:

@@ -66,6 +66,10 @@ pub enum SpecVerdict {
 pub(crate) struct SpecLimits {
     pub(crate) max_states: usize,
     pub(crate) max_steps: usize,
+    /// The modeled kernel `nr_cpu_ids` (#203): bounds the
+    /// `bpf_get_smp_processor_id` (helper 8) return to
+    /// `[0, nr_cpu_ids - 1]`.
+    pub(crate) nr_cpu_ids: u32,
 }
 
 impl Default for SpecLimits {
@@ -73,6 +77,7 @@ impl Default for SpecLimits {
         Self {
             max_states: 8192,
             max_steps: 200_000,
+            nr_cpu_ids: crate::env::DEFAULT_NR_CPU_IDS,
         }
     }
 }
@@ -104,6 +109,22 @@ pub fn verify_spec_with(
     verify_spec_limited(program, maps, &SpecLimits::default(), prog_type)
 }
 
+/// [`verify_spec_with`] with the modeled kernel `nr_cpu_ids` (#203):
+/// bounds the `bpf_get_smp_processor_id` (helper 8) return to
+/// `[0, nr_cpu_ids - 1]`.
+pub fn verify_spec_with_cpus(
+    program: &[BpfInsn],
+    maps: &HashMap<u32, MapInfo>,
+    prog_type: crate::prog_type::ProgType,
+    nr_cpu_ids: u32,
+) -> SpecVerdict {
+    let limits = SpecLimits {
+        nr_cpu_ids: nr_cpu_ids.max(1),
+        ..SpecLimits::default()
+    };
+    verify_spec_limited(program, maps, &limits, prog_type)
+}
+
 pub(crate) fn verify_spec_limited(
     program: &[BpfInsn],
     maps: &HashMap<u32, MapInfo>,
@@ -120,6 +141,7 @@ pub(crate) fn verify_spec_limited(
         aux_ptr_types: vec![None; program.len()],
         limits: *limits,
         prog_type,
+        nr_cpu_ids: limits.nr_cpu_ids.max(1),
     };
     runner.run()
 }
@@ -176,6 +198,8 @@ struct SpecRunner<'a> {
     limits: SpecLimits,
     /// The program type of the run (#135): selects the ctx model.
     prog_type: crate::prog_type::ProgType,
+    /// The modeled kernel `nr_cpu_ids` (#203).
+    nr_cpu_ids: u32,
 }
 
 /// One worklist item.
@@ -1769,6 +1793,12 @@ impl<'a> SpecRunner<'a> {
             SpecRet::UnknownU32 => {
                 state.set_reg(0, SpecValue::scalar_range(0, u32::MAX as u64));
             }
+            SpecRet::CpuId => {
+                state.set_reg(
+                    0,
+                    SpecValue::scalar_range(0, u64::from(self.nr_cpu_ids.saturating_sub(1))),
+                );
+            }
             SpecRet::MapValueOrNull => {
                 let size = match state.reg(1) {
                     SpecValue::PtrToMap { value_size, .. } => value_size,
@@ -3029,6 +3059,7 @@ mod tests {
             next_ref_id: 0x4000_0000,
             limits: SpecLimits::default(),
             prog_type: crate::prog_type::ProgType::SocketFilter,
+            nr_cpu_ids: crate::env::DEFAULT_NR_CPU_IDS,
         }
     }
 
@@ -3692,6 +3723,34 @@ mod tests {
             count, 51,
             "expected the full reject corpus (58 files minus 7 .maps sidecars); accepted: {accepted:#?}"
         );
+    }
+
+    fn run_with_cpus(insns: &[[u8; 8]], nr_cpu_ids: u32) -> SpecVerdict {
+        let bytes: Vec<u8> = insns.iter().flatten().copied().collect();
+        let program = crate::insn::decode_program(&bytes).expect("decode");
+        verify_spec_with_cpus(
+            &program,
+            &HashMap::new(),
+            crate::prog_type::ProgType::SocketFilter,
+            nr_cpu_ids,
+        )
+    }
+
+    #[test]
+    fn spec_smp_processor_id_bounds_and_branch_pruning() {
+        // 0: call 8; 1: if r0 == 0 goto +1; 2: r0 = *(u64 *)(r0 + 0);
+        // 3: exit. The helper return is [0, nr_cpu_ids - 1] (#203): on
+        // one CPU r0 == 0 is statically taken, so the scalar
+        // dereference at pc 2 is pruned (Accept); on four CPUs the
+        // non-zero branch survives and the dereference is rejected.
+        let insns = [
+            insn_bytes(0x85, 0, 0, 0, 8),
+            insn_bytes(0x15, 0, 0, 1, 0),
+            insn_bytes(0x79, 0, 0, 0, 0),
+            insn_bytes(0x95, 0, 0, 0, 0),
+        ];
+        assert_eq!(run_with_cpus(&insns, 1), SpecVerdict::Accept);
+        assert!(matches!(run_with_cpus(&insns, 4), SpecVerdict::Reject(_)));
     }
 
     #[test]

@@ -254,6 +254,39 @@ impl SymState {
         self.input_var(InputVar::HelperScalar { pc, ordinal })
     }
 
+    /// `bpf_get_smp_processor_id` (helper 8): the return is bounded to
+    /// `[0, nr_cpu_ids - 1]` (#203). The symbolic value is the raw
+    /// channel value modulo `nr_cpu_ids` — the same reduction the
+    /// executor applies to the concrete value — and a 1-CPU environment
+    /// is the constant 0 (no input dependency).
+    pub(crate) fn bounded_helper_scalar(
+        &mut self,
+        pc: u32,
+        ordinal: u32,
+        nr_cpu_ids: u32,
+    ) -> SymVal {
+        let n = u64::from(nr_cpu_ids.max(1));
+        if n == 1 {
+            return SymVal::constant(0);
+        }
+        let sym = self.helper_scalar(pc, ordinal);
+        #[cfg(feature = "smt")]
+        {
+            let Some(bv) = sym.bv.as_ref() else {
+                return sym;
+            };
+            let bounded = bv.bvurem(BV::from_u64(n, 64));
+            SymVal {
+                deps: sym.deps,
+                bv: Some(bounded),
+            }
+        }
+        #[cfg(not(feature = "smt"))]
+        {
+            sym
+        }
+    }
+
     pub(crate) fn decision(&mut self, pc: u32, ordinal: u32) -> SymVal {
         self.input_var(InputVar::Decision { pc, ordinal })
     }

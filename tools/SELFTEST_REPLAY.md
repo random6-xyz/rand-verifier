@@ -79,6 +79,19 @@ counted and skipped, never written as fake verdicts. The rows carry that
 provenance, so commit the column together with the report (`--json`) and
 a later review can tell which kernel produced it.
 
+The optional `nr_cpu_ids` field records the guest CPU count (#203): the
+kernel bounds `bpf_get_smp_processor_id` (helper 8) to
+`[0, nr_cpu_ids - 1]`, so the same program is kernel-REJECT on a 2-CPU
+guest and kernel-ACCEPT on a 1-CPU guest. The guest run script writes
+`grep -c ^processor /proc/cpuinfo` into `<share>/guest-nr-cpus`;
+`--nr-cpus <n>` overrides it (then `RV_NR_CPU_IDS`). When present the
+field must be a positive integer (or `null`) and agree across rows, and
+`replay --kernel-column` uses it as the modeled `nr_cpu_ids` unless
+`--nr-cpu-ids` / `RV_NR_CPU_IDS` pins one. The model default is 1 (the
+campaign/kernel-column guest `smp=1`), and every model config
+(`VerifierLimits`, `ConcreteLimits`, `SpecLimits`, `RuntimeConfig`)
+carries the same `nr_cpu_ids` parameter.
+
 ## Baseline gate
 
 `tools/replay-baseline.json` lists the findings that are already known and
@@ -292,7 +305,8 @@ Schema and validation rules:
   and skipped results are not verdicts and must never be written as rows).
 - `message`: optional (or `null`) string; `insn_idx`: optional non-negative
   integer. Extra producer fields such as `errno`, `prog_type`, `caps` and
-  `use_unpriv` are allowed.
+  `use_unpriv` are allowed. `nr_cpu_ids` is an optional positive integer
+  (or `null`); when present it must agree across rows.
 - Provenance is required on **every** row: `kernel_commit` (7-40
   hexadecimal characters from the pinned kernel SHA), `kernel_version`
   (non-empty, from `/proc/version` or an explicit version pin) and

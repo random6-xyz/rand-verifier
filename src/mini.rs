@@ -28,6 +28,11 @@ pub struct VerifierLimits {
     /// The program type of the run (#135): selects the context model
     /// the executor uses for `ldx [r1 + off]`.
     pub(crate) prog_type: crate::prog_type::ProgType,
+    /// The modeled kernel `nr_cpu_ids` (#203): bounds the
+    /// `bpf_get_smp_processor_id` (helper 8) return to
+    /// `[0, nr_cpu_ids - 1]`. Defaults to the kernel-column guest
+    /// CPU count (1).
+    pub(crate) nr_cpu_ids: u32,
 }
 
 impl Default for VerifierLimits {
@@ -39,6 +44,7 @@ impl Default for VerifierLimits {
             // loop budget must stay below max_states / 2 to fire first
             max_loop_iterations: 256,
             prog_type: crate::prog_type::ProgType::SocketFilter,
+            nr_cpu_ids: crate::env::DEFAULT_NR_CPU_IDS,
         }
     }
 }
@@ -738,7 +744,7 @@ fn verify_mini_core(
     let prune_points = compute_prune_points(program);
     let mut worklist = vec![WorkItem {
         pc: 0,
-        state: VerifierState::initial_with(limits.prog_type),
+        state: VerifierState::initial_with_env(limits.prog_type, limits.nr_cpu_ids),
         last_cp: None,
         history: Vec::new(),
     }];
@@ -1371,6 +1377,91 @@ mod tests {
                 "helper {imm} should be accepted"
             );
         }
+    }
+
+    #[test]
+    fn verify_mini_smp_processor_id_range_and_branch_pruning() {
+        // helper 8 (bpf_get_smp_processor_id) returns [0, nr_cpu_ids - 1]
+        // (#203): 0: call 8; 1: if r0 == 0 goto +1; 2: r0 = 1; 3: exit
+        let program = vec![
+            BpfInsn::Call { imm: 8 },
+            BpfInsn::JeqImm {
+                dst: 0,
+                imm: 0,
+                offset: 2,
+            },
+            BpfInsn::AddImm { dst: 0, imm: 1 },
+            BpfInsn::Exit,
+            BpfInsn::Exit,
+        ];
+        let scalar =
+            |states: &HashMap<u32, Vec<VerifierState>>, pc: u32| match states[&pc][0].regs[0] {
+                RegState::Scalar(b) => b,
+                other => panic!("r0 at pc {pc} is not a scalar: {other:?}"),
+            };
+
+        // one CPU: R0 is the constant 0, so `if r0 == 0` is statically
+        // taken and the fall-through path (pc 2) is pruned
+        let one = VerifierLimits {
+            nr_cpu_ids: 1,
+            ..VerifierLimits::default()
+        };
+        let (_, states) = verify_mini_with_states(&program, &[], &one).unwrap();
+        let b = scalar(&states, 1);
+        assert!(b.is_constant());
+        assert_eq!((b.umin, b.umax), (0, 0));
+        assert!(!states.contains_key(&2), "fall-through must be pruned");
+        assert!(states.contains_key(&4));
+
+        // four CPUs: R0 is bounded to [0, 3], both branches are possible
+        // and the non-zero branch refines to [1, 3]
+        let four = VerifierLimits {
+            nr_cpu_ids: 4,
+            ..VerifierLimits::default()
+        };
+        let (_, states) = verify_mini_with_states(&program, &[], &four).unwrap();
+        let b = scalar(&states, 1);
+        assert_eq!((b.umin, b.umax), (0, 3));
+        assert!(states.contains_key(&2), "fall-through must be reachable");
+        let b = scalar(&states, 2);
+        assert_eq!((b.umin, b.umax), (1, 3));
+    }
+
+    #[test]
+    fn verify_mini_smp_processor_id_campaign_shape_accepted() {
+        // the campaign shape (#203): helper 8 result compared against 0
+        // and then used as a pointer on the non-zero path. On a 1-CPU
+        // guest the kernel proves R0 == 0, prunes the dereference and
+        // accepts — mini must agree.
+        let program = vec![
+            BpfInsn::Call { imm: 8 },
+            BpfInsn::JeqImm {
+                dst: 0,
+                imm: 0,
+                offset: 1,
+            },
+            BpfInsn::LdMem {
+                dst: 4,
+                base: 0,
+                offset: 0,
+                size: crate::insn::MemSize::DW,
+                sign_extend: false,
+            },
+            BpfInsn::Exit,
+        ];
+        let one = VerifierLimits {
+            nr_cpu_ids: 1,
+            ..VerifierLimits::default()
+        };
+        if let Err(e) = verify_mini_with_limits(&program, &[], &one) {
+            panic!("one-CPU mini rejected: {} at pc {}", e.message, e.insn_idx);
+        }
+        // with four CPUs the dereference of the non-zero scalar survives
+        let four = VerifierLimits {
+            nr_cpu_ids: 4,
+            ..VerifierLimits::default()
+        };
+        assert!(verify_mini_with_limits(&program, &[], &four).is_err());
     }
 
     #[test]

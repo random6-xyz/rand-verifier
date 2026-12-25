@@ -102,8 +102,11 @@ say_step 3 5 "fuzz campaign (qemu kernel column)"
 ensure_dir "$OUT_DIR"
 FUZZ_ARGS=(--seed "$SEED" --iters "$ITERS" --mode "$MODE" --kernel --strict \
     --qemu-dir "$QEMU_SHARE" --out-dir "$OUT_DIR")
+# the model's helper 8 (bpf_get_smp_processor_id) return range follows
+# the guest CPU count (#203)
+export RV_NR_CPU_IDS="$QEMU_SMP"
 if [ "${DRY_RUN:-0}" = "1" ]; then
-    echo "    [dry-run] cargo run --release --bin fuzz -- ${FUZZ_ARGS[*]}"
+    echo "    [dry-run] RV_NR_CPU_IDS=$RV_NR_CPU_IDS cargo run --release --bin fuzz -- ${FUZZ_ARGS[*]}"
 else
     (cd "$PROJECT_ROOT" && "$CARGO" run --release --bin fuzz -- "${FUZZ_ARGS[@]}")
 fi

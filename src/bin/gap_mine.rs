@@ -31,14 +31,18 @@ use std::process;
 use std::time::{Duration, Instant};
 
 use rand_verifier::diff::SideVerdict;
-use rand_verifier::env::{BpfVerifierEnv, MapInfo, MapType, maps_to_sidecar_json};
+use rand_verifier::env::{
+    BpfVerifierEnv, MapInfo, MapType, maps_to_sidecar_json, parse_nr_cpu_ids,
+};
 use rand_verifier::error::Verdict;
 use rand_verifier::fuzz::generator::{GenConfig, Generator};
 use rand_verifier::fuzz::insn_lib;
 use rand_verifier::fuzz::mutator::Mutator;
 use rand_verifier::fuzz::oracle::finding_status;
 use rand_verifier::fuzz::prng::mix_seed;
-use rand_verifier::fuzz::qemu::{QEMU_BATCH, QemuAskResult, QemuBatch, QemuJobMeta};
+use rand_verifier::fuzz::qemu::{
+    QEMU_BATCH, QemuAskResult, QemuBatch, QemuJobMeta, read_guest_nr_cpus,
+};
 use rand_verifier::insn::{BpfInsn, decode_program, disassemble};
 use rand_verifier::klog::{ReasonCategory, parse_verifier_claims};
 use rand_verifier::krun::{
@@ -94,6 +98,9 @@ struct Args {
     stack_limit: usize,
     save_all: bool,
     all_selftest: bool,
+    /// Modeled kernel `nr_cpu_ids` (#203): bounds the helper 8
+    /// (`bpf_get_smp_processor_id`) return to `[0, nr_cpu_ids - 1]`.
+    nr_cpu_ids: u32,
 }
 
 impl Args {
@@ -125,6 +132,10 @@ fn usage() -> &'static str {
        --fuzz-iters <n>       runtime search mutation budget (default 100)\n\
        --max-steps <n>        per-run instruction budget (default 1000000)\n\
        --stack-limit <n>      runtime stack frame limit (default 2048 for bpf-next JIT)\n\
+       --nr-cpu-ids <n>       modeled kernel nr_cpu_ids for the helper 8\n\
+                              (bpf_get_smp_processor_id) return range\n\
+                              (default: RV_NR_CPU_IDS, else the qemu guest's\n\
+                              recorded CPU count, else 1)\n\
        --unpriv               unprivileged runtime rules (default privileged)\n\
        --strict               alias of --unpriv for runtime/guest strict rules\n\
        --kernel none|host|qemu kernel verifier column (default none)\n\
@@ -181,6 +192,7 @@ fn parse_args_from(argv: &[String]) -> Result<Args, String> {
     let mut verdict_cache = None;
     let mut kernel_tag = None;
     let mut search_budget_secs = 0.0f64;
+    let mut nr_cpu_ids: Option<u32> = None;
 
     let mut i = 0usize;
     let next = |i: &mut usize, flag: &str| -> Result<String, String> {
@@ -278,6 +290,13 @@ fn parse_args_from(argv: &[String]) -> Result<Args, String> {
                     return Err("--search-budget-secs must be >= 0".to_string());
                 }
             }
+            "--nr-cpu-ids" => {
+                let v = next(&mut i, arg)?;
+                nr_cpu_ids = Some(
+                    parse_nr_cpu_ids(&v)
+                        .ok_or_else(|| format!("invalid --nr-cpu-ids {v} (expected >= 1)"))?,
+                );
+            }
             "--out-dir" => out_dir = Some(PathBuf::from(next(&mut i, arg)?)),
             "--progress" => {
                 progress = next(&mut i, arg)?
@@ -308,6 +327,17 @@ fn parse_args_from(argv: &[String]) -> Result<Args, String> {
             "--verdict-cache requires the kernel-first funnel (--kernel host|qemu)".to_string(),
         );
     }
+    // CPU count precedence (#203): explicit --nr-cpu-ids, then
+    // RV_NR_CPU_IDS, then the qemu guest's recorded CPU count, else 1
+    // (the campaign/kernel-column guest default).
+    let nr_cpu_ids = nr_cpu_ids
+        .or_else(|| {
+            std::env::var("RV_NR_CPU_IDS")
+                .ok()
+                .and_then(|v| parse_nr_cpu_ids(&v))
+        })
+        .or_else(|| qemu_dir.as_deref().and_then(read_guest_nr_cpus))
+        .unwrap_or(rand_verifier::env::DEFAULT_NR_CPU_IDS);
     Ok(Args {
         mode,
         seed,
@@ -337,6 +367,7 @@ fn parse_args_from(argv: &[String]) -> Result<Args, String> {
         stack_limit,
         save_all,
         all_selftest,
+        nr_cpu_ids,
     })
 }
 
@@ -532,13 +563,14 @@ fn dump_program(insns: &[BpfInsn]) -> String {
 /// Mini prefilter with the candidate's map registry and program type
 /// registered (#204): map-using programs must be judged against the same
 /// map metadata the kernel and runtime columns receive.
-fn mini_accepts(cand: &Candidate) -> bool {
+fn mini_accepts(cand: &Candidate, nr_cpu_ids: u32) -> bool {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut env = BpfVerifierEnv::new();
         for (fd, info) in &cand.maps {
             env.register_map(*fd, *info);
         }
         env.set_prog_type(cand.prog_type);
+        env.set_nr_cpu_ids(nr_cpu_ids);
         env.setup_prog_bytes(&cand.bytes).is_ok() && matches!(env.verify(), Ok(Verdict::Safe))
     }))
     .unwrap_or(false)
@@ -784,6 +816,7 @@ fn kernel_json_row(
     krow: &KernelRow,
     strict: bool,
     prog_flags: ProgFlags,
+    nr_cpu_ids: u32,
 ) -> String {
     let verdict = match krow.verdict {
         KernelVerdict::Accept => "ACCEPT",
@@ -802,6 +835,7 @@ fn kernel_json_row(
         "prog_flags": prog_flags.bits(),
         "prog_flags_names": prog_flags.names(),
         "source": cand.source_name.as_str(),
+        "nr_cpu_ids": nr_cpu_ids,
     })
     .to_string()
 }
@@ -922,6 +956,10 @@ struct VerdictCacheRow {
     strict: bool,
     prog_flags: u32,
     prog_type: String,
+    /// The modeled kernel `nr_cpu_ids` (#203): the kernel verdict of
+    /// `bpf_get_smp_processor_id` programs depends on the guest CPU
+    /// count, so it is part of the cache identity.
+    nr_cpu_ids: u32,
     verdict: KernelVerdict,
     message: Option<String>,
     insn_idx: Option<u32>,
@@ -968,6 +1006,7 @@ fn verdict_cache_key(
     strict: bool,
     prog_flags: u32,
     prog_type: &str,
+    nr_cpu_ids: u32,
     maps: &HashMap<u32, MapInfo>,
     bytes: &[u8],
 ) -> u64 {
@@ -977,6 +1016,7 @@ fn verdict_cache_key(
     fnv1a(&mut hash, &[strict as u8]);
     fnv1a(&mut hash, &prog_flags.to_le_bytes());
     fnv1a(&mut hash, prog_type.as_bytes());
+    fnv1a(&mut hash, &nr_cpu_ids.to_le_bytes());
     hash_maps(&mut hash, maps);
     fnv1a(&mut hash, &[0]);
     fnv1a(&mut hash, bytes);
@@ -1054,6 +1094,7 @@ impl VerdictCache {
                         strict: row.get("strict").and_then(|v| v.as_bool()).unwrap_or(false),
                         prog_flags: get_u32("prog_flags"),
                         prog_type: prog_type.to_string(),
+                        nr_cpu_ids: get_u32("nr_cpu_ids").max(1),
                         verdict,
                         message: row
                             .get("message")
@@ -1080,15 +1121,25 @@ impl VerdictCache {
         strict: bool,
         prog_flags: u32,
         prog_type: &str,
+        nr_cpu_ids: u32,
         maps: &HashMap<u32, MapInfo>,
         bytes: &[u8],
     ) -> Option<KernelRow> {
-        let key = verdict_cache_key(&self.kernel_tag, strict, prog_flags, prog_type, maps, bytes);
+        let key = verdict_cache_key(
+            &self.kernel_tag,
+            strict,
+            prog_flags,
+            prog_type,
+            nr_cpu_ids,
+            maps,
+            bytes,
+        );
         let row = self.entries.get(&key)?;
         if row.kernel_tag != self.kernel_tag
             || row.strict != strict
             || row.prog_flags != prog_flags
             || row.prog_type != prog_type
+            || row.nr_cpu_ids != nr_cpu_ids
         {
             return None;
         }
@@ -1102,7 +1153,14 @@ impl VerdictCache {
         })
     }
 
-    fn insert(&mut self, strict: bool, prog_flags: u32, cand: &Candidate, row: &KernelRow) {
+    fn insert(
+        &mut self,
+        strict: bool,
+        prog_flags: u32,
+        nr_cpu_ids: u32,
+        cand: &Candidate,
+        row: &KernelRow,
+    ) {
         if !matches!(row.verdict, KernelVerdict::Accept | KernelVerdict::Reject) {
             return;
         }
@@ -1111,6 +1169,7 @@ impl VerdictCache {
             strict,
             prog_flags,
             cand.prog_type.name(),
+            nr_cpu_ids,
             &cand.maps,
             &cand.bytes,
         );
@@ -1121,6 +1180,7 @@ impl VerdictCache {
                 strict,
                 prog_flags,
                 prog_type: cand.prog_type.name().to_string(),
+                nr_cpu_ids,
                 verdict: row.verdict,
                 message: row.message.clone(),
                 insn_idx: row.insn_idx,
@@ -1146,6 +1206,7 @@ impl VerdictCache {
                     "strict": row.strict,
                     "prog_flags": row.prog_flags,
                     "prog_type": row.prog_type,
+                    "nr_cpu_ids": row.nr_cpu_ids,
                     "verdict": verdict,
                     "message": row.message,
                     "insn_idx": row.insn_idx,
@@ -1399,11 +1460,13 @@ impl<'a> FunnelState<'a> {
     fn cached_row(&mut self, cand: &Candidate) -> Option<KernelRow> {
         let strict = self.strict;
         let flags = self.args.prog_flags.bits();
+        let nr_cpu_ids = self.args.nr_cpu_ids;
         let cache = self.verdict_cache.as_mut()?;
         cache.lookup(
             strict,
             flags,
             cand.prog_type.name(),
+            nr_cpu_ids,
             &cand.maps,
             &cand.bytes,
         )
@@ -1412,8 +1475,9 @@ impl<'a> FunnelState<'a> {
     fn cache_row(&mut self, cand: &Candidate, row: &KernelRow) {
         let strict = self.strict;
         let flags = self.args.prog_flags.bits();
+        let nr_cpu_ids = self.args.nr_cpu_ids;
         if let Some(cache) = self.verdict_cache.as_mut() {
-            cache.insert(strict, flags, cand, row);
+            cache.insert(strict, flags, nr_cpu_ids, cand, row);
         }
     }
 
@@ -1425,6 +1489,7 @@ impl<'a> FunnelState<'a> {
             privileged: !self.strict,
             stack_limit: self.args.stack_limit,
             record_register_values,
+            nr_cpu_ids: self.args.nr_cpu_ids,
             ..RuntimeConfig::default()
         }
     }
@@ -1556,10 +1621,11 @@ impl<'a> FunnelState<'a> {
                     &row,
                     self.strict,
                     self.args.prog_flags,
+                    self.args.nr_cpu_ids,
                 ));
                 self.kernel_jsonl.push('\n');
 
-                let mini_accept = mini_accepts(&cand);
+                let mini_accept = mini_accepts(&cand, self.args.nr_cpu_ids);
                 if mini_accept {
                     self.mini_accepted += 1;
                 } else {
@@ -1687,6 +1753,7 @@ impl<'a> FunnelState<'a> {
                     &row,
                     self.strict,
                     self.args.prog_flags,
+                    self.args.nr_cpu_ids,
                 ));
                 self.kernel_jsonl.push('\n');
 
@@ -1971,6 +2038,7 @@ impl<'a> FunnelState<'a> {
             "verdict_cache_hits": cache_hits,
             "verdict_cache_entries": cache_entries,
             "search_budget_exhausted": self.search_budget_exhausted,
+            "nr_cpu_ids": self.args.nr_cpu_ids,
             "kpi": kpi,
         });
         let _ = fs::write(
@@ -2118,6 +2186,7 @@ fn run_legacy(args: Args, seeds: Vec<Seed>) {
             max_steps: args.max_steps,
             privileged: !strict,
             stack_limit: args.stack_limit,
+            nr_cpu_ids: args.nr_cpu_ids,
             ..RuntimeConfig::default()
         };
         // P2-2 budget scheduling: past the campaign-wide search budget,
@@ -2183,7 +2252,7 @@ fn run_legacy(args: Args, seeds: Vec<Seed>) {
         if matches!(result.outcome.status, RuntimeStatus::Violation(_)) {
             violations += 1;
             let v = result.violation().unwrap();
-            let mini_accept = mini_accepts(&cand);
+            let mini_accept = mini_accepts(&cand, args.nr_cpu_ids);
             if mini_accept {
                 mini_accept_violations += 1;
             }
@@ -2605,6 +2674,7 @@ mod tests {
                 strict,
                 a.prog_flags.bits(),
                 cand.prog_type.name(),
+                a.nr_cpu_ids,
                 &cand.maps,
                 &cand.bytes,
             );
@@ -2615,6 +2685,7 @@ mod tests {
                     strict,
                     prog_flags: a.prog_flags.bits(),
                     prog_type: cand.prog_type.name().to_string(),
+                    nr_cpu_ids: a.nr_cpu_ids,
                     verdict: KernelVerdict::Accept,
                     message: None,
                     insn_idx: None,
@@ -2797,11 +2868,15 @@ mod tests {
                 max_entries: 4096,
             },
         )]);
-        let base = verdict_cache_key("tag", false, 0, "socket_filter", &empty, b"prog");
-        let array_key = verdict_cache_key("tag", false, 0, "socket_filter", &array, b"prog");
-        let ringbuf_key = verdict_cache_key("tag", false, 0, "socket_filter", &ringbuf, b"prog");
+        let base = verdict_cache_key("tag", false, 0, "socket_filter", 1, &empty, b"prog");
+        let array_key = verdict_cache_key("tag", false, 0, "socket_filter", 1, &array, b"prog");
+        let ringbuf_key = verdict_cache_key("tag", false, 0, "socket_filter", 1, &ringbuf, b"prog");
         assert_ne!(base, array_key);
         assert_ne!(array_key, ringbuf_key);
+        // the CPU count is part of the key (#203): helper 8 verdicts
+        // depend on the guest's nr_cpu_ids
+        let two_cpus = verdict_cache_key("tag", false, 0, "socket_filter", 2, &empty, b"prog");
+        assert_ne!(base, two_cpus);
     }
 
     /// #204: finding artifacts written by the miner carry maps.json and

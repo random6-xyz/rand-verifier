@@ -171,6 +171,7 @@ class RunScriptTests(unittest.TestCase):
         self.assertIn("--caps unpriv", script)
         self.assertIn("/proc/version", script)
         self.assertIn(guest_replay.GUEST_VERSION_FILE, script)
+        self.assertIn(guest_replay.GUEST_NR_CPUS_FILE, script)
         self.assertIn("AGENT-TIMEOUT", script)
         self.assertIn("/mnt/host/batch-done", script)
         # canonical aliases map to the agent spelling
@@ -287,6 +288,28 @@ class ProvenanceTests(unittest.TestCase):
         self.assertEqual(prov.commit, "f79066c78402")
         self.assertTrue((prov.version or "").startswith("Linux version 7.2.0"))
 
+    def test_guest_nr_cpus_file_supplies_cpu_count(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            share = Path(tmp)
+            (share / guest_replay.GUEST_NR_CPUS_FILE).write_text("1\n")
+            prov = guest_replay.read_provenance(share)
+        self.assertEqual(prov.nr_cpu_ids, 1)
+        self.assertEqual(prov.as_dict()["nr_cpu_ids"], 1)
+
+    def test_explicit_nr_cpus_overrides_guest_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            share = Path(tmp)
+            (share / guest_replay.GUEST_NR_CPUS_FILE).write_text("2\n")
+            prov = guest_replay.read_provenance(share, nr_cpus=4)
+        self.assertEqual(prov.nr_cpu_ids, 4)
+
+    def test_invalid_guest_nr_cpus_is_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            share = Path(tmp)
+            (share / guest_replay.GUEST_NR_CPUS_FILE).write_text("0\n")
+            prov = guest_replay.read_provenance(share)
+        self.assertIsNone(prov.nr_cpu_ids)
+
     def test_asset_directory_can_supply_commit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             share = Path(tmp) / "kernel-a30c772627b2-unpriv" / "share"
@@ -305,6 +328,7 @@ class ProvenanceTests(unittest.TestCase):
                 "kernel_commit": None,
                 "kernel_version": None,
                 "kernel_release": None,
+                "nr_cpu_ids": None,
             },
         )
 

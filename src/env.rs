@@ -17,6 +17,27 @@ use crate::error::{Verdict, VerificationFailure};
 use crate::insn::{BpfInsn, decode_program};
 use crate::mini::{VerifierLimits, verify_mini_with_states};
 
+/// Default CPU count for the helper-return model (kernel `nr_cpu_ids`,
+/// #203). The QEMU kernel-column guests are booted with `smp=1`, so the
+/// default matches the campaign/kernel-column environment; set
+/// `RV_NR_CPU_IDS` (or the per-binary `--nr-cpu-ids` flag) for a
+/// different guest CPU count.
+pub const DEFAULT_NR_CPU_IDS: u32 = 1;
+
+/// Parse a CPU count string into a valid `nr_cpu_ids` (`>= 1`).
+pub fn parse_nr_cpu_ids(text: &str) -> Option<u32> {
+    text.trim().parse::<u32>().ok().filter(|n| *n >= 1)
+}
+
+/// The model CPU count from the `RV_NR_CPU_IDS` environment variable,
+/// falling back to [`DEFAULT_NR_CPU_IDS`].
+pub fn nr_cpu_ids_from_env() -> u32 {
+    match std::env::var("RV_NR_CPU_IDS") {
+        Ok(v) => parse_nr_cpu_ids(&v).unwrap_or(DEFAULT_NR_CPU_IDS),
+        Err(_) => DEFAULT_NR_CPU_IDS,
+    }
+}
+
 /// Candidate map sidecar paths for a program path, in precedence order:
 /// `<path>.maps`, `<path-without-.bin>.maps` (the manifest-id sidecar
 /// convention), then `maps.json` in the program's directory (the finding
@@ -153,7 +174,6 @@ pub(crate) struct BpfProg {
 
 /// The verifier environment: owns the loaded program and runs the
 /// full verification pipeline on it.
-#[derive(Default)]
 pub struct BpfVerifierEnv {
     pub(crate) prog: BpfProg, // BPF program data
     /// The concrete-side report of the last `verify()` call (v0.5).
@@ -165,6 +185,22 @@ pub struct BpfVerifierEnv {
     /// The program type (#135): selects the context model for every
     /// axis (mini, spec, concrete) and the kernel load.
     prog_type: crate::prog_type::ProgType,
+    /// The modeled kernel `nr_cpu_ids` (#203): bounds the
+    /// `bpf_get_smp_processor_id` (helper 8) return to
+    /// `[0, nr_cpu_ids - 1]` on every axis.
+    nr_cpu_ids: u32,
+}
+
+impl Default for BpfVerifierEnv {
+    fn default() -> Self {
+        Self {
+            prog: BpfProg::default(),
+            concrete_report: None,
+            maps: HashMap::new(),
+            prog_type: crate::prog_type::ProgType::SocketFilter,
+            nr_cpu_ids: DEFAULT_NR_CPU_IDS,
+        }
+    }
 }
 
 impl BpfVerifierEnv {
@@ -330,6 +366,18 @@ impl BpfVerifierEnv {
         self.prog_type = prog_type;
     }
 
+    /// The modeled kernel `nr_cpu_ids` (#203).
+    pub fn nr_cpu_ids(&self) -> u32 {
+        self.nr_cpu_ids
+    }
+
+    /// Set the modeled kernel `nr_cpu_ids` (#203). Affects the helper 8
+    /// return range on the next `verify()`, the spec axis and the
+    /// runtime model of the same environment.
+    pub fn set_nr_cpu_ids(&mut self, nr_cpu_ids: u32) {
+        self.nr_cpu_ids = nr_cpu_ids.max(1);
+    }
+
     pub fn verify(&mut self) -> Result<Verdict> {
         self.concrete_report = None;
         // a decode failure is a rejection: the program could not even be
@@ -361,6 +409,7 @@ impl BpfVerifierEnv {
         // path exploration (mini), collecting the per-pc abstract states
         let limits = VerifierLimits {
             prog_type: self.prog_type,
+            nr_cpu_ids: self.nr_cpu_ids,
             ..VerifierLimits::default()
         };
         match verify_mini_with_states(&self.prog.insns, &loop_heads, &limits) {
@@ -379,6 +428,7 @@ impl BpfVerifierEnv {
                 let mut report = ConcreteReport::default();
                 let concrete_limits = ConcreteLimits {
                     prog_type: self.prog_type,
+                    nr_cpu_ids: self.nr_cpu_ids,
                     ..ConcreteLimits::default()
                 };
                 match run_concrete_with_maps(
@@ -426,6 +476,7 @@ impl BpfVerifierEnv {
         let mut report = ConcreteReport::default();
         let concrete_limits = ConcreteLimits {
             prog_type: self.prog_type,
+            nr_cpu_ids: self.nr_cpu_ids,
             ..ConcreteLimits::default()
         };
         match run_concrete_with_maps(&self.prog.insns, loop_heads, &concrete_limits, &self.maps) {
@@ -926,6 +977,70 @@ mod tests {
         let mut env = BpfVerifierEnv::new();
         env.register_map(1, MapInfo::array_default());
         check(&mut env, &map_delete, "helper 3");
+    }
+
+    #[test]
+    fn smp_processor_id_campaign_shape_agrees_on_one_cpu() {
+        // the campaign shape (#203, mut-2026122580-587): helper 8
+        // result compared against 0, then dereferenced on the non-zero
+        // path. With nr_cpu_ids = 1 the kernel proves r0 == 0 and
+        // accepts; mini, concrete and spec must all agree.
+        let insns = [
+            insn_bytes(opcode::LD_IMM64, 1, opcode::PSEUDO_MAP_FD, 0, 1),
+            insn_bytes(0, 0, 0, 0, 0),
+            insn_bytes(opcode::MOV_REG, 2, 10, 0, 0),
+            insn_bytes(opcode::ADD_IMM, 2, 0, 0, -8),
+            insn_bytes(opcode::MOV_IMM, 3, 0, 0, 0),
+            insn_bytes(opcode::ST_STACK, 10, 3, -8, 0),
+            insn_bytes(opcode::CALL, 0, 0, 0, 8),
+            insn_bytes(opcode::JEQ_IMM, 0, 0, 7, 0),
+            insn_bytes(0x79, 4, 0, 0, 0), // r4 = *(u64 *)(r0 + 0)
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 1),
+            insn_bytes(opcode::MOV_REG, 6, 1, 0, 0),
+            insn_bytes(0x61, 2, 6, 0, 0), // r2 = *(u32 *)(r6 + 0)
+            insn_bytes(opcode::JGT_IMM, 2, 0, 2, 16),
+            insn_bytes(opcode::ST_STACK, 10, 2, -8, 0),
+            insn_bytes(0x79, 0, 10, -8, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let mut one = BpfVerifierEnv::new();
+        one.register_map(1, MapInfo::array_default());
+        one.set_nr_cpu_ids(1);
+        one.setup_prog_bytes(&prog_bytes(&insns)).unwrap();
+        assert!(matches!(one.verify().unwrap(), Verdict::Safe));
+        let report = one.concrete_report.as_ref().expect("concrete report");
+        assert!(report.violations.is_empty(), "{:?}", report.violations);
+        assert!(report.unexpected_failure.is_none());
+        assert_eq!(
+            crate::spec::verify_spec_with_cpus(
+                one.program_insns(),
+                one.maps(),
+                one.prog_type(),
+                one.nr_cpu_ids()
+            ),
+            crate::spec::SpecVerdict::Accept
+        );
+
+        // with four CPUs the non-zero branch survives and every axis
+        // rejects the scalar dereference at pc 8
+        let mut four = BpfVerifierEnv::new();
+        four.register_map(1, MapInfo::array_default());
+        four.set_nr_cpu_ids(4);
+        four.setup_prog_bytes(&prog_bytes(&insns)).unwrap();
+        let verdict = four.verify().unwrap();
+        assert!(
+            matches!(verdict, Verdict::Unsafe(_)),
+            "four CPUs must reject: {verdict:?}"
+        );
+        assert!(matches!(
+            crate::spec::verify_spec_with_cpus(
+                four.program_insns(),
+                four.maps(),
+                four.prog_type(),
+                four.nr_cpu_ids()
+            ),
+            crate::spec::SpecVerdict::Reject(_)
+        ));
     }
 
     #[test]

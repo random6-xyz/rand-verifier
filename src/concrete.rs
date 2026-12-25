@@ -15,7 +15,7 @@ use crate::env::MapInfo;
 use crate::exec::{
     AluOp, AluWidth, CondOp, alu_const32, alu_const64, branch_target, call_branch_target,
 };
-use crate::helper::{ArgType, HelperPrototype, helper_prototype};
+use crate::helper::{ArgType, HelperPrototype, HelperReturn, helper_prototype};
 use crate::insn::{BpfInsn, disassemble};
 use crate::liveness::{Liveness, analyze};
 use crate::state::{
@@ -154,6 +154,10 @@ pub(crate) struct ConcreteState {
     pub(crate) ret_pc: u32,
     /// The program type of the run (#135): selects the context model.
     pub(crate) prog_type: crate::prog_type::ProgType,
+    /// The modeled kernel `nr_cpu_ids` (#203): bounds the
+    /// `bpf_get_smp_processor_id` (helper 8) return seeds to
+    /// `[0, nr_cpu_ids - 1]`.
+    pub(crate) nr_cpu_ids: u32,
     /// The preceding call's callee left through unwind_exit (#169);
     /// mirrors `VerifierState::unwound`.
     pub(crate) unwound: bool,
@@ -192,6 +196,12 @@ impl ConcreteState {
 
     /// [`Self::initial`] for a specific program type (#135).
     pub(crate) fn initial_with(prog_type: crate::prog_type::ProgType) -> Self {
+        Self::initial_with_env(prog_type, crate::env::DEFAULT_NR_CPU_IDS)
+    }
+
+    /// [`Self::initial_with`] with the modeled kernel `nr_cpu_ids`
+    /// (#203).
+    pub(crate) fn initial_with_env(prog_type: crate::prog_type::ProgType, nr_cpu_ids: u32) -> Self {
         let mut regs = [None; NUM_REGS];
         regs[1] = Some(ConcreteValue::CtxPtr(CTX_BASE));
         regs[10] = Some(ConcreteValue::StackPtr {
@@ -205,6 +215,7 @@ impl ConcreteState {
             curframe: 0,
             ret_pc: 0,
             prog_type,
+            nr_cpu_ids: nr_cpu_ids.max(1),
             unwound: false,
         }
     }
@@ -1576,6 +1587,10 @@ pub(crate) struct ConcreteLimits {
     pub(crate) max_loop_iterations: usize,
     /// The program type of the run (#135): selects the context model.
     pub(crate) prog_type: crate::prog_type::ProgType,
+    /// The modeled kernel `nr_cpu_ids` (#203): bounds the
+    /// `bpf_get_smp_processor_id` (helper 8) return to
+    /// `[0, nr_cpu_ids - 1]`.
+    pub(crate) nr_cpu_ids: u32,
 }
 
 impl Default for ConcreteLimits {
@@ -1585,6 +1600,7 @@ impl Default for ConcreteLimits {
             max_steps: 100_000,
             max_loop_iterations: 256,
             prog_type: crate::prog_type::ProgType::SocketFilter,
+            nr_cpu_ids: crate::env::DEFAULT_NR_CPU_IDS,
         }
     }
 }
@@ -1660,7 +1676,10 @@ pub(crate) fn run_concrete_with_maps(
     }
     let liveness = analyze(program);
     let mut mem = MapMem::default();
-    let mut worklist = vec![(0u32, ConcreteState::initial_with(limits.prog_type))];
+    let mut worklist = vec![(
+        0u32,
+        ConcreteState::initial_with_env(limits.prog_type, limits.nr_cpu_ids),
+    )];
     // states already visited at each pc, for exact-state deduplication
     let mut visited: HashMap<u32, Vec<ConcreteState>> = HashMap::new();
     // visit order of the distinct states — the input of #52 (cleaned
@@ -2244,7 +2263,7 @@ fn concrete_call(
     for reg in 1..=5 {
         base.regs[reg] = None;
     }
-    let seeds = helper_return_seeds(pc, imm, helper.return_type)?;
+    let seeds = helper_return_seeds(pc, imm, helper.return_type, state.nr_cpu_ids)?;
     Ok(seeds
         .into_iter()
         .map(|seed| {
@@ -2361,7 +2380,7 @@ fn concrete_map_call(
         // unknown-scalar seeds
         3 => {
             let helper = helper_prototype(imm).expect("map_delete_elem is in the helper table");
-            let seeds = helper_return_seeds(pc, imm, helper.return_type)?;
+            let seeds = helper_return_seeds(pc, imm, helper.return_type, state.nr_cpu_ids)?;
             Ok(seeds
                 .into_iter()
                 .map(|seed| {
@@ -2493,23 +2512,40 @@ fn concrete_map_access(
 /// The return seeds for a helper call, derived from the abstract return
 /// type: a constant return gets exactly the constant, an unknown scalar
 /// gets the default boundary seeds (always covered by the abstract full
-/// range). Seed selection for narrow scalar ranges is a follow-up.
+/// range), and the CPU id helper (helper 8) gets seeds inside its
+/// `[0, nr_cpu_ids - 1]` range (#203). Seed selection for other narrow
+/// scalar ranges is a follow-up.
 fn helper_return_seeds(
     pc: u32,
     imm: i32,
-    return_type: RegState,
+    return_type: HelperReturn,
+    nr_cpu_ids: u32,
 ) -> Result<Vec<ConcreteValue>, ConcreteFailure> {
     match return_type {
-        RegState::Scalar(bounds) if bounds.is_constant() => {
+        HelperReturn::Fixed(RegState::Scalar(bounds)) if bounds.is_constant() => {
             Ok(vec![ConcreteValue::Scalar(bounds.smin as u64)])
         }
-        RegState::Scalar(_) => Ok(vec![0, 1, u64::MAX]
+        HelperReturn::Fixed(RegState::Scalar(_)) => Ok(vec![0, 1, u64::MAX]
             .into_iter()
             .map(ConcreteValue::Scalar)
             .collect()),
+        // bpf_get_smp_processor_id: [0, nr_cpu_ids - 1] (kernel
+        // reg_set_urange64). With one CPU the single seed is 0, which
+        // makes an `if r0 == 0` branch statically taken (#203).
+        HelperReturn::CpuId => {
+            let max = u64::from(nr_cpu_ids.saturating_sub(1));
+            let mut seeds = vec![0u64];
+            if max >= 1 {
+                seeds.push(1);
+            }
+            if max >= 2 {
+                seeds.push(max);
+            }
+            Ok(seeds.into_iter().map(ConcreteValue::Scalar).collect())
+        }
         // acquire results: a concrete buffer address (NULL is the
         // scalar 0, matching the abstract null refinement, #101)
-        RegState::PtrToMemOrNull { .. } | RegState::PtrToMem { .. } => {
+        HelperReturn::Fixed(RegState::PtrToMemOrNull { .. } | RegState::PtrToMem { .. }) => {
             Ok(vec![ConcreteValue::MemPtr(0x5000)])
         }
         // pointer returns have no concrete address class yet; reaching
@@ -4303,7 +4339,7 @@ mod tests {
         // get_prandom_u32 (7) — mirrors the abstract unknown-scalar
         // return (mseed-52555-5091 shape, mseed-65537-4391
         // socket-filter set; ids per include/uapi/linux/bpf.h, #171)
-        for imm in [5, 8, 14, 15, 42, 80, 118, 125, 160, 208] {
+        for imm in [5, 14, 15, 42, 80, 118, 125, 160, 208] {
             let program = vec![BpfInsn::Call { imm }, BpfInsn::Exit];
             let run = run_concrete(&program, &[]).unwrap();
             assert!(!run.inconclusive, "helper {imm}");
@@ -4322,6 +4358,68 @@ mod tests {
                 "helper {imm}"
             );
         }
+    }
+
+    #[test]
+    fn run_smp_processor_id_seeds_follow_nr_cpu_ids() {
+        // helper 8 (bpf_get_smp_processor_id) is bounded to
+        // [0, nr_cpu_ids - 1] (#203): one CPU yields the constant 0,
+        // four CPUs fork over seeds inside [0, 3].
+        let program = vec![BpfInsn::Call { imm: 8 }, BpfInsn::Exit];
+        let one = ConcreteLimits {
+            nr_cpu_ids: 1,
+            ..ConcreteLimits::default()
+        };
+        let run = run_concrete_with_limits(&program, &[], &one).unwrap();
+        assert_eq!(run.outcomes.len(), 1);
+        assert_eq!(
+            run.outcomes[0].state.regs[0],
+            Some(ConcreteValue::Scalar(0))
+        );
+
+        let four = ConcreteLimits {
+            nr_cpu_ids: 4,
+            ..ConcreteLimits::default()
+        };
+        let run = run_concrete_with_limits(&program, &[], &four).unwrap();
+        let mut r0s: Vec<u64> = run
+            .outcomes
+            .iter()
+            .map(|o| match o.state.regs[0] {
+                Some(ConcreteValue::Scalar(v)) => v,
+                other => panic!("unexpected r0 {other:?}"),
+            })
+            .collect();
+        r0s.sort_unstable();
+        r0s.dedup();
+        assert_eq!(r0s, vec![0, 1, 3]);
+
+        // with one CPU `if r0 == 0` is statically taken: the
+        // fall-through (pc 2) is never visited; with four CPUs both
+        // branches are explored
+        let branch = vec![
+            BpfInsn::Call { imm: 8 },
+            BpfInsn::JeqImm {
+                dst: 0,
+                imm: 0,
+                offset: 1,
+            },
+            BpfInsn::MovImm { dst: 0, imm: 7 },
+            BpfInsn::Exit,
+        ];
+        let run = run_concrete_with_limits(&branch, &[], &one).unwrap();
+        assert!(run.visited.iter().all(|(pc, _)| *pc != 2));
+        assert_eq!(
+            run.outcomes[0].state.regs[0],
+            Some(ConcreteValue::Scalar(0))
+        );
+        let run = run_concrete_with_limits(&branch, &[], &four).unwrap();
+        assert!(run.visited.iter().any(|(pc, _)| *pc == 2));
+        assert!(
+            run.outcomes
+                .iter()
+                .any(|o| o.state.regs[0] == Some(ConcreteValue::Scalar(7)))
+        );
     }
 
     #[test]
