@@ -572,6 +572,13 @@ impl SymState {
 
     /// Symbolic result of a map lookup: zero on the miss/out-of-range path,
     /// a nonzero synthetic pointer value on success.
+    ///
+    /// `elide_nullness` mirrors `can_elide_value_nullness()`
+    /// (kernel/bpf/verifier.c:13659): an ARRAY map lookup returns NULL exactly
+    /// when the index is out of range (`array_map_lookup_elem()`), and the
+    /// verifier clears `PTR_MAYBE_NULL` once the key is proven below
+    /// `max_entries`. The miss decision then does not affect the result and is
+    /// not part of the dependencies.
     pub(crate) fn map_lookup_result(
         &mut self,
         decision: &SymVal,
@@ -579,21 +586,34 @@ impl SymState {
         index_sym: Option<&SymVal>,
         max_entries: u64,
         nonzero_ptr_bits: u64,
+        elide_nullness: bool,
     ) -> SymVal {
-        let mut deps = decision.deps.clone();
+        let mut deps = if elide_nullness {
+            BTreeSet::new()
+        } else {
+            decision.deps.clone()
+        };
         if let Some(idx) = index_sym {
             deps.extend(idx.deps.iter().copied());
         }
         #[cfg(feature = "smt")]
-        let bv = decision.bv.as_ref().map(|d| {
-            let miss = d.bvand(BV::from_u64(1, 64)).eq(BV::from_u64(0, 64)).not();
+        let bv = if elide_nullness {
             let out = match index_sym.and_then(|v| v.bv.as_ref()) {
                 Some(idx) => idx.bvuge(BV::from_u64(max_entries, 64)),
                 None => Bool::from_bool(index_bits >= max_entries),
             };
-            let fail = Bool::or(&[&miss, &out]);
-            fail.ite(&BV::from_u64(0, 64), &BV::from_u64(nonzero_ptr_bits, 64))
-        });
+            Some(out.ite(&BV::from_u64(0, 64), &BV::from_u64(nonzero_ptr_bits, 64)))
+        } else {
+            decision.bv.as_ref().map(|d| {
+                let miss = d.bvand(BV::from_u64(1, 64)).eq(BV::from_u64(0, 64)).not();
+                let out = match index_sym.and_then(|v| v.bv.as_ref()) {
+                    Some(idx) => idx.bvuge(BV::from_u64(max_entries, 64)),
+                    None => Bool::from_bool(index_bits >= max_entries),
+                };
+                let fail = Bool::or(&[&miss, &out]);
+                fail.ite(&BV::from_u64(0, 64), &BV::from_u64(nonzero_ptr_bits, 64))
+            })
+        };
         SymVal {
             deps,
             #[cfg(feature = "smt")]
