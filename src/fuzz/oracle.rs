@@ -16,7 +16,7 @@ use crate::diff::{SideVerdict, whitelisted};
 use crate::env::BpfVerifierEnv;
 use crate::klog::ReasonCategory;
 use crate::runtime::{RuntimeOutcome, RuntimeStatus};
-use crate::spec::{SpecVerdict, verify_spec_with};
+use crate::spec::{SpecVerdict, verify_spec_with_cpus};
 
 /// The spec side of one program — the fourth verdict axis (issue
 /// #113): the independent safety spec (src/spec) either accepts,
@@ -617,7 +617,12 @@ pub fn classify_env_with_gap(
     // decoded program. A spec rejection whose message names an
     // unmodelled surface is a gap, not evidence about the kernel
     // (#131/#135: e.g. `xdp_md.data` has no pointer model yet).
-    let spec_verdict = verify_spec_with(env.program_insns(), &env.maps, env.prog_type());
+    let spec_verdict = verify_spec_with_cpus(
+        env.program_insns(),
+        &env.maps,
+        env.prog_type(),
+        env.nr_cpu_ids(),
+    );
     let spec = spec_side(&spec_verdict);
     if surface_gap.is_none()
         && let crate::spec::SpecVerdict::Reject(failure) = &spec_verdict

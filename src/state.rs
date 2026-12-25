@@ -117,6 +117,31 @@ impl ScalarBounds {
         bounds.synced()
     }
 
+    /// Bounds from an unsigned range `[min, max]` (the kernel's
+    /// `reg_set_urange64`): the signed range is the same interval when
+    /// it fits in the non-negative half, otherwise the signed range is
+    /// the full range and the unsigned interval is the constraint.
+    pub(crate) fn from_unsigned(min: u64, max: u64) -> Self {
+        if max <= i64::MAX as u64 {
+            return Self::from_signed(min as i64, max as i64);
+        }
+        Self {
+            smin: i64::MIN,
+            smax: i64::MAX,
+            umin: min,
+            umax: max,
+            s32_min: i32::MIN,
+            s32_max: i32::MAX,
+            u32_min: 0,
+            u32_max: u32::MAX,
+            tnum: Tnum::unknown(),
+            precise: false,
+            id: 0,
+            delta: 0,
+        }
+        .synced()
+    }
+
     /// Whether every bit of the value is known in both interpretations
     /// and the tnum agrees (consistent states satisfy this together).
     pub(crate) fn is_constant(&self) -> bool {
@@ -593,6 +618,11 @@ pub(crate) struct VerifierState {
     pub(crate) refs_cnt: u8,
     /// The program type (#135): selects the context-access model.
     pub(crate) prog_type: crate::prog_type::ProgType,
+    /// The kernel's `nr_cpu_ids`: the model environment parameter for
+    /// `bpf_get_smp_processor_id` (helper 8), whose return is bounded
+    /// to `[0, nr_cpu_ids - 1]` (#203). Defaults to the kernel-column
+    /// guest CPU count (1).
+    pub(crate) nr_cpu_ids: u32,
     /// The callee of the preceding call left through `unwind_exit`
     /// (#169, kernel state->unwound): the next instruction may be an
     /// `unwind_goto` that catches the unwind; anywhere else the frame
@@ -621,6 +651,13 @@ impl VerifierState {
     /// selects the context-access model the executor uses for
     /// `ldx [r1 + off]`.
     pub(crate) fn initial_with(prog_type: crate::prog_type::ProgType) -> Self {
+        Self::initial_with_env(prog_type, crate::env::DEFAULT_NR_CPU_IDS)
+    }
+
+    /// [`Self::initial_with`] with the CPU count of the modeled
+    /// environment (#203): `bpf_get_smp_processor_id` returns
+    /// `[0, nr_cpu_ids - 1]`.
+    pub(crate) fn initial_with_env(prog_type: crate::prog_type::ProgType, nr_cpu_ids: u32) -> Self {
         Self {
             regs: initial_reg_state(),
             stack: StackState::new(),
@@ -630,6 +667,7 @@ impl VerifierState {
             refs: [0; MAX_REFS],
             refs_cnt: 0,
             prog_type,
+            nr_cpu_ids: nr_cpu_ids.max(1),
             unwound: false,
             id_gen: 0,
         }

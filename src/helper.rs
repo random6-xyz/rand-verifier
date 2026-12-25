@@ -2,7 +2,6 @@
 
 use crate::error::VerificationFailure;
 use crate::state::{RegState, ScalarBounds, VerifierState, read_reg};
-use crate::tnum::Tnum;
 
 /// Expected type of one helper argument (R1..R5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,11 +171,39 @@ pub(crate) fn helper_releases_ref(id: i32) -> bool {
     matches!(id, 132 | 133)
 }
 
+/// The R0 result of a helper call (the modeled subset of the kernel's
+/// `bpf_func_proto.ret_type`). Most helpers return a fixed abstract
+/// state; `bpf_get_smp_processor_id` (helper 8) is bounded by the
+/// environment's CPU count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HelperReturn {
+    /// A fixed abstract register state, independent of the environment.
+    Fixed(RegState),
+    /// `bpf_get_smp_processor_id` (helper 8): the kernel bounds the
+    /// return to `[0, nr_cpu_ids - 1]` (kernel/bpf/verifier.c
+    /// `case BPF_FUNC_get_smp_processor_id: reg_set_urange64(ret, 0,
+    /// nr_cpu_ids - 1)`), so the range depends on the modeled CPU count.
+    CpuId,
+}
+
+impl HelperReturn {
+    /// The abstract R0 state under the modeled CPU count (`nr_cpu_ids`).
+    pub(crate) fn resolve(self, nr_cpu_ids: u32) -> RegState {
+        match self {
+            HelperReturn::Fixed(state) => state,
+            HelperReturn::CpuId => RegState::Scalar(ScalarBounds::from_unsigned(
+                0,
+                u64::from(nr_cpu_ids.saturating_sub(1)),
+            )),
+        }
+    }
+}
+
 /// Helper function prototype: argument types and the register state
 /// placed in R0 after the call (cf. the kernel's bpf_func_proto).
 pub(crate) struct HelperPrototype {
     pub(crate) args: &'static [ArgType],
-    pub(crate) return_type: RegState,
+    pub(crate) return_type: HelperReturn,
 }
 
 /// The register state after a helper with an unknown scalar return
@@ -184,14 +211,20 @@ pub(crate) struct HelperPrototype {
 /// concrete return value is covered).
 const UNKNOWN_SCALAR: RegState = RegState::Scalar(ScalarBounds::unknown());
 
+/// The scalar constant 0 (RET_VOID returns).
+const UNKNOWN_SCALAR_ZERO: RegState = RegState::Scalar(ScalarBounds::constant(0));
+
+/// Helper return for the unknown scalar family.
+const UNKNOWN_SCALAR_RET: HelperReturn = HelperReturn::Fixed(UNKNOWN_SCALAR);
+
+/// Helper return for the constant-zero family.
+const ZERO_RET: HelperReturn = HelperReturn::Fixed(UNKNOWN_SCALAR_ZERO);
+
 /// ringbuf_submit / ringbuf_discard: (mem, flags) → 0.
 const RINGBUF_RELEASE: HelperPrototype = HelperPrototype {
     args: &[ArgType::PtrToMem, ArgType::Scalar],
-    return_type: UNKNOWN_SCALAR_ZERO,
+    return_type: ZERO_RET,
 };
-
-/// The scalar constant 0 (RET_VOID returns).
-const UNKNOWN_SCALAR_ZERO: RegState = RegState::Scalar(ScalarBounds::constant(0));
 
 /// The helper table: id → prototype (#28). The immediate of a
 /// `BPF_JMP|BPF_CALL` instruction is the helper id (kernel convention);
@@ -203,10 +236,10 @@ pub(crate) fn helper_prototype(id: i32) -> Option<&'static HelperPrototype> {
             args: &[ArgType::PtrToMap, ArgType::PtrToStack],
             // the value size is filled from R1's map metadata at the
             // call site (the kernel builds the return from the map)
-            return_type: RegState::PtrToMapValueOrNull {
+            return_type: HelperReturn::Fixed(RegState::PtrToMapValueOrNull {
                 value_size: 0,
                 id: 0,
-            },
+            }),
         }),
         // BPF_FUNC_map_update_elem: map_update(map, key, value, flags)
         2 => Some(&HelperPrototype {
@@ -216,45 +249,33 @@ pub(crate) fn helper_prototype(id: i32) -> Option<&'static HelperPrototype> {
                 ArgType::PtrToStack,
                 ArgType::Scalar,
             ],
-            return_type: RegState::Scalar(ScalarBounds {
-                smin: 0,
-                smax: 0,
-                umin: 0,
-                umax: 0,
-                s32_min: 0,
-                s32_max: 0,
-                u32_min: 0,
-                u32_max: 0,
-                tnum: Tnum { value: 0, mask: 0 },
-                precise: false,
-                id: 0,
-                delta: 0,
-            }),
+            return_type: ZERO_RET,
         }),
         // BPF_FUNC_map_delete_elem: map_delete(map, key) → scalar
         // (kernel RET_INTEGER; the dynamic key-buffer contract is
         // checked in exec::check_map_helper_args, #171)
         3 => Some(&HelperPrototype {
             args: &[ArgType::PtrToMap, ArgType::PtrToStack],
-            return_type: UNKNOWN_SCALAR,
+            return_type: UNKNOWN_SCALAR_RET,
         }),
         // BPF_FUNC_ktime_get_ns: no arguments, unknown u64 scalar
         // (kernel RET_INTEGER, bpf_base_func_proto)
         5 => Some(&HelperPrototype {
             args: &[],
-            return_type: UNKNOWN_SCALAR,
+            return_type: UNKNOWN_SCALAR_RET,
         }),
         // BPF_FUNC_get_prandom_u32: no arguments, unknown u32 scalar
         7 => Some(&HelperPrototype {
             args: &[],
-            return_type: UNKNOWN_SCALAR,
+            return_type: UNKNOWN_SCALAR_RET,
         }),
-        // BPF_FUNC_get_smp_processor_id: no arguments, unknown scalar
-        // (kernel RET_INTEGER, bpf_base_func_proto — allowed
-        // unprivileged; mseed-52555-5091/-5206/-5265)
+        // BPF_FUNC_get_smp_processor_id: no arguments; the kernel
+        // bounds the return to [0, nr_cpu_ids - 1]
+        // (reg_set_urange64(ret, 0, nr_cpu_ids - 1), #203), so on a
+        // 1-CPU guest R0 is the constant 0.
         8 => Some(&HelperPrototype {
             args: &[],
-            return_type: UNKNOWN_SCALAR,
+            return_type: HelperReturn::CpuId,
         }),
         // bpf_base_func_proto scalar helpers with no arguments
         // (kernel RET_INTEGER): get_current_pid_tgid (14),
@@ -268,25 +289,25 @@ pub(crate) fn helper_prototype(id: i32) -> Option<&'static HelperPrototype> {
         // takes no argument).
         14 | 15 | 42 | 80 | 118 => Some(&HelperPrototype {
             args: &[],
-            return_type: UNKNOWN_SCALAR,
+            return_type: UNKNOWN_SCALAR_RET,
         }),
         // BPF_FUNC_get_current_ancestor_cgroup_id (123):
         // ancestor_cgroup_id(ancestor_level) → scalar (ARG_ANYTHING,
         // RET_INTEGER; bpf_base_func_proto, #171)
         123 => Some(&HelperPrototype {
             args: &[ArgType::Scalar],
-            return_type: UNKNOWN_SCALAR,
+            return_type: UNKNOWN_SCALAR_RET,
         }),
         // BPF_FUNC_ringbuf_reserve: reserve(ringbuf_map, size, flags)
         // → PTR_TO_MEM_OR_NULL with a fresh reference (#101; the ref
         // id is assigned at the call site)
         131 => Some(&HelperPrototype {
             args: &[ArgType::PtrToMap, ArgType::Scalar, ArgType::Scalar],
-            return_type: RegState::PtrToMemOrNull {
+            return_type: HelperReturn::Fixed(RegState::PtrToMemOrNull {
                 id: 0,
                 parent_id: 0,
                 size: 0,
-            },
+            }),
         }),
         // BPF_FUNC_dynptr_from_mem (197): from_mem(data, size, flags,
         // ptr) — initializes the 16-byte dynptr at the stack pointer in
@@ -298,7 +319,7 @@ pub(crate) fn helper_prototype(id: i32) -> Option<&'static HelperPrototype> {
                 ArgType::Scalar,
                 ArgType::PtrToDynptr,
             ],
-            return_type: UNKNOWN_SCALAR_ZERO,
+            return_type: ZERO_RET,
         }),
         // BPF_FUNC_dynptr_read (201): read(dst, len, src_dynptr,
         // offset, flags) — copies out of the dynptr into the dst
@@ -311,7 +332,7 @@ pub(crate) fn helper_prototype(id: i32) -> Option<&'static HelperPrototype> {
                 ArgType::Scalar,
                 ArgType::Scalar,
             ],
-            return_type: UNKNOWN_SCALAR_ZERO,
+            return_type: ZERO_RET,
         }),
         // BPF_FUNC_dynptr_write (202): write(dst_dynptr, offset, src,
         // len, flags) — copies the src buffer into the dynptr
@@ -323,7 +344,7 @@ pub(crate) fn helper_prototype(id: i32) -> Option<&'static HelperPrototype> {
                 ArgType::Scalar,
                 ArgType::Scalar,
             ],
-            return_type: UNKNOWN_SCALAR_ZERO,
+            return_type: ZERO_RET,
         }),
         // BPF_FUNC_dynptr_data (203): data(ptr, offset, len) → a
         // nullable referenced slice of the dynptr (kernel
@@ -331,11 +352,11 @@ pub(crate) fn helper_prototype(id: i32) -> Option<&'static HelperPrototype> {
         // call site
         203 => Some(&HelperPrototype {
             args: &[ArgType::PtrToDynptr, ArgType::Scalar, ArgType::Scalar],
-            return_type: RegState::PtrToMemOrNull {
+            return_type: HelperReturn::Fixed(RegState::PtrToMemOrNull {
                 id: 0,
                 parent_id: 0,
                 size: 0,
-            },
+            }),
         }),
         // BPF_FUNC_ringbuf_submit / BPF_FUNC_ringbuf_discard:
         // submit(mem, flags) — releases the reference in R1 and
@@ -353,7 +374,7 @@ pub(crate) fn helper_prototype(id: i32) -> Option<&'static HelperPrototype> {
         // the kernel).
         125 | 160 | 208 => Some(&HelperPrototype {
             args: &[],
-            return_type: UNKNOWN_SCALAR,
+            return_type: UNKNOWN_SCALAR_RET,
         }),
         _ => None,
     }
@@ -420,17 +441,30 @@ mod tests {
         // get_current_ancestor_cgroup_id (123).
         let delete = helper_prototype(3).expect("map_delete_elem");
         assert_eq!(delete.args, &[ArgType::PtrToMap, ArgType::PtrToStack]);
-        assert_eq!(delete.return_type, UNKNOWN_SCALAR);
+        assert_eq!(delete.return_type, UNKNOWN_SCALAR_RET);
 
         for id in [14, 15, 42, 80, 118] {
             let proto = helper_prototype(id).unwrap_or_else(|| panic!("helper {id}"));
             assert!(proto.args.is_empty(), "helper {id}");
-            assert_eq!(proto.return_type, UNKNOWN_SCALAR, "helper {id}");
+            assert_eq!(proto.return_type, UNKNOWN_SCALAR_RET, "helper {id}");
         }
 
         let ancestor = helper_prototype(123).expect("get_current_ancestor_cgroup_id");
         assert_eq!(ancestor.args, &[ArgType::Scalar]);
-        assert_eq!(ancestor.return_type, UNKNOWN_SCALAR);
+        assert_eq!(ancestor.return_type, UNKNOWN_SCALAR_RET);
+
+        // helper 8 (bpf_get_smp_processor_id) is bounded by nr_cpu_ids
+        let smp = helper_prototype(8).expect("get_smp_processor_id");
+        assert!(smp.args.is_empty());
+        assert_eq!(smp.return_type, HelperReturn::CpuId);
+        assert_eq!(
+            smp.return_type.resolve(1),
+            RegState::Scalar(ScalarBounds::constant(0))
+        );
+        assert_eq!(
+            smp.return_type.resolve(4),
+            RegState::Scalar(ScalarBounds::from_unsigned(0, 3))
+        );
 
         // l3_csum_replace is 10 and remains unmodelled; get_numa_node_id
         // is 42 (not 10); get_cgroup_classid (17) has a program-type-

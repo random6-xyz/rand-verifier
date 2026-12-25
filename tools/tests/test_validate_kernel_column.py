@@ -61,6 +61,24 @@ class ValidColumnTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual([row["id"] for row in rows], ["basic__000", "basic__001"])
 
+    def test_optional_nr_cpu_ids_accepted_and_must_agree(self) -> None:
+        rows, errors = validator.validate_lines(
+            jsonl(column_row(nr_cpu_ids=1), column_row(id="basic__001", nr_cpu_ids=None))
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(len(rows), 2)
+
+        _, errors = validator.validate_lines(jsonl(column_row(nr_cpu_ids=0)))
+        self.assertTrue(any("nr_cpu_ids" in err for err in errors))
+
+        _, errors = validator.validate_lines(jsonl(column_row(nr_cpu_ids="1")))
+        self.assertTrue(any("nr_cpu_ids" in err for err in errors))
+
+        _, errors = validator.validate_lines(
+            jsonl(column_row(nr_cpu_ids=1), column_row(id="basic__001", nr_cpu_ids=2))
+        )
+        self.assertTrue(any("nr_cpu_ids mismatch" in err for err in errors))
+
     def test_message_and_insn_idx_are_optional(self) -> None:
         row = column_row()
         row.pop("message")

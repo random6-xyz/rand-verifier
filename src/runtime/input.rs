@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::fuzz::prng::SplitMix64;
-use crate::helper::helper_prototype;
+use crate::helper::{HelperReturn, helper_prototype};
 use crate::insn::BpfInsn;
 use crate::state::RegState;
 
@@ -242,9 +242,17 @@ fn write_le(buf: &mut Vec<u8>, off: usize, width: usize, value: u64) {
     buf[off..off + width].copy_from_slice(&bytes[..width]);
 }
 
-fn helper_unknown_scalar(id: i32) -> bool {
+/// Whether the helper's R0 is an attacker-selectable scalar input
+/// channel. `bpf_get_smp_processor_id` (helper 8) is a bounded channel
+/// only when more than one CPU is modeled (#203): with `nr_cpu_ids == 1`
+/// the return is the constant 0 and no channel exists.
+fn helper_unknown_scalar(id: i32, nr_cpu_ids: u32) -> bool {
     match helper_prototype(id) {
-        Some(proto) => matches!(proto.return_type, RegState::Scalar(b) if !b.is_constant()),
+        Some(proto) => match proto.return_type {
+            HelperReturn::Fixed(RegState::Scalar(b)) => !b.is_constant(),
+            HelperReturn::CpuId => nr_cpu_ids > 1,
+            _ => false,
+        },
         None => false,
     }
 }
@@ -403,7 +411,7 @@ fn observed_lanes(runner: &Runner<'_>) -> Vec<Lane> {
             });
             *ordinal += 1;
         }
-        if helper_unknown_scalar(*id) {
+        if helper_unknown_scalar(*id, runner.cfg.nr_cpu_ids) {
             let ordinal = scalar_ordinals.entry(*pc).or_insert(0);
             lanes.push(Lane::HelperScalar {
                 pc: *pc,
@@ -848,7 +856,7 @@ fn structured_candidates(
             candidates.push(inp);
             decision_ordinal += 1;
         }
-        if helper_unknown_scalar(*id) {
+        if helper_unknown_scalar(*id, cfg.nr_cpu_ids) {
             for value in lane_values(8, dictionary) {
                 if full(&candidates) {
                     return candidates;
@@ -1198,7 +1206,7 @@ fn mutate(inp: &mut RuntimeInput, cfg: &RuntimeConfig, runner: &Runner<'_>, rng:
             let calls = runner
                 .obs_helpers
                 .iter()
-                .filter(|(_, id)| helper_unknown_scalar(*id))
+                .filter(|(_, id)| helper_unknown_scalar(*id, cfg.nr_cpu_ids))
                 .count()
                 .max(1);
             let idx = rng.below(calls as u64) as usize;

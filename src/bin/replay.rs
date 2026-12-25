@@ -35,7 +35,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rand_verifier::diff::SideVerdict;
-use rand_verifier::env::{BpfVerifierEnv, MapInfo, MapType};
+use rand_verifier::env::{BpfVerifierEnv, DEFAULT_NR_CPU_IDS, MapInfo, MapType, parse_nr_cpu_ids};
 use rand_verifier::error::Verdict;
 use rand_verifier::fuzz::oracle::{
     Finding, SurfaceGapKind, classify_env_with_gap, surface_gap_kind,
@@ -43,7 +43,7 @@ use rand_verifier::fuzz::oracle::{
 use rand_verifier::klog::ReasonCategory;
 use rand_verifier::krun::referenced_map_fds;
 use rand_verifier::prog_type::ProgType;
-use rand_verifier::spec::{SpecVerdict, verify_spec_with};
+use rand_verifier::spec::{SpecVerdict, verify_spec_with_cpus};
 
 #[derive(serde::Deserialize)]
 struct Row {
@@ -72,6 +72,10 @@ struct KernelColumnRow {
     kernel_commit: String,
     kernel_version: String,
     kernel_release: String,
+    /// Optional modeled CPU count of the kernel-column guest (#203):
+    /// helper 8 (`bpf_get_smp_processor_id`) verdicts depend on it.
+    #[serde(default)]
+    nr_cpu_ids: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,6 +99,8 @@ impl KernelProvenance {
 struct KernelColumn {
     rows: HashMap<String, (String, Option<String>)>,
     provenance: KernelProvenance,
+    /// Optional `nr_cpu_ids` recorded on the kernel-column rows (#203).
+    nr_cpu_ids: Option<u32>,
 }
 
 struct Args {
@@ -108,12 +114,24 @@ struct Args {
     strict: bool,
     only_file: Option<String>,
     quiet: bool,
+    /// Modeled kernel `nr_cpu_ids` (#203): explicit flag, else
+    /// `RV_NR_CPU_IDS`, else the kernel column's recorded value, else 1.
+    nr_cpu_ids: Option<u32>,
 }
 
 fn main() {
     let args = parse_args();
     let rows = read_manifest(&args.manifest);
     let column = args.kernel_column.as_ref().map(|p| read_kernel_column(p));
+    let nr_cpu_ids = args
+        .nr_cpu_ids
+        .or_else(|| {
+            env::var("RV_NR_CPU_IDS")
+                .ok()
+                .and_then(|v| parse_nr_cpu_ids(&v))
+        })
+        .or_else(|| column.as_ref().and_then(|c| c.nr_cpu_ids))
+        .unwrap_or(DEFAULT_NR_CPU_IDS);
 
     let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut agreement: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -154,6 +172,7 @@ fn main() {
 
         let mut env = BpfVerifierEnv::new();
         env.set_prog_type(prog_type);
+        env.set_nr_cpu_ids(nr_cpu_ids);
         register_maps(&mut env, &path, &bytes, &row.fixups);
         if let Err(err) = env.setup_prog_bytes(&bytes) {
             let message = format!("{err:#}");
@@ -237,7 +256,8 @@ fn main() {
         };
         *agreement.entry(agreement_label).or_insert(0) += 1;
 
-        let spec_verdict = verify_spec_with(env.program_insns(), env.maps(), prog_type);
+        let spec_verdict =
+            verify_spec_with_cpus(env.program_insns(), env.maps(), prog_type, env.nr_cpu_ids());
         let (spec_label, spec_reason) = match &spec_verdict {
             SpecVerdict::Accept => ("ACCEPT", None),
             SpecVerdict::Reject(f) => ("REJECT", Some(f.message.clone())),
@@ -283,8 +303,14 @@ fn main() {
     print_summary(&agreement, &counts, &per_file, &surface, args.quiet);
     if let Some(column) = &column {
         println!(
-            "\nkernel column provenance: commit={} release={} version={}",
-            column.provenance.commit, column.provenance.release, column.provenance.version
+            "\nkernel column provenance: commit={} release={} version={} nr_cpu_ids={}",
+            column.provenance.commit,
+            column.provenance.release,
+            column.provenance.version,
+            column
+                .nr_cpu_ids
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "-".to_string())
         );
     }
 
@@ -293,6 +319,7 @@ fn main() {
             "generated_by": "replay",
             "kernel_source": if column.is_some() { "column" } else { "expected" },
             "kernel_provenance": column.as_ref().map(|c| c.provenance.as_json()),
+            "nr_cpu_ids": nr_cpu_ids,
             "strict": args.strict,
             "cases": cases,
             "summary": {
@@ -358,6 +385,7 @@ fn parse_args() -> Args {
         strict: has("--strict"),
         only_file: value("--only-file"),
         quiet: has("--quiet"),
+        nr_cpu_ids: value("--nr-cpu-ids").and_then(|v| parse_nr_cpu_ids(&v)),
     }
 }
 
@@ -365,7 +393,8 @@ fn usage() -> ! {
     eprintln!(
         "usage: replay --manifest <jsonl> --programs <dir>\n\
          \x20             [--kernel-column <jsonl>] [--baseline <json>] [--json <out>]\n\
-         \x20             [--gate] [--write-baseline] [--strict] [--only-file <substr>] [--quiet]"
+         \x20             [--gate] [--write-baseline] [--strict] [--only-file <substr>]\n\
+         \x20             [--nr-cpu-ids <n>] [--quiet]"
     );
     std::process::exit(2)
 }
@@ -395,6 +424,7 @@ fn read_kernel_column(path: &Path) -> KernelColumn {
 fn parse_kernel_column(path: &Path, text: &str) -> Result<KernelColumn, String> {
     let mut rows = HashMap::new();
     let mut provenance: Option<KernelProvenance> = None;
+    let mut nr_cpu_ids: Option<u32> = None;
     for (index, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
@@ -418,6 +448,24 @@ fn parse_kernel_column(path: &Path, text: &str) -> Result<KernelColumn, String> 
                 path.display(),
                 row.verdict
             ));
+        }
+        if let Some(n) = row.nr_cpu_ids {
+            if n == 0 {
+                return Err(format!(
+                    "{}:{lineno}: nr_cpu_ids must be >= 1",
+                    path.display()
+                ));
+            }
+            match nr_cpu_ids {
+                None => nr_cpu_ids = Some(n),
+                Some(existing) if existing != n => {
+                    return Err(format!(
+                        "{}:{lineno}: nr_cpu_ids mismatch ({n} != {existing})",
+                        path.display()
+                    ));
+                }
+                Some(_) => {}
+            }
         }
         let row_prov = KernelProvenance {
             commit: row.kernel_commit.trim().to_string(),
@@ -470,7 +518,11 @@ fn parse_kernel_column(path: &Path, text: &str) -> Result<KernelColumn, String> 
     }
     let provenance =
         provenance.ok_or_else(|| format!("{}: kernel column contains no rows", path.display()))?;
-    Ok(KernelColumn { rows, provenance })
+    Ok(KernelColumn {
+        rows,
+        provenance,
+        nr_cpu_ids,
+    })
 }
 
 fn valid_commit(commit: &str) -> bool {
@@ -871,6 +923,25 @@ mod tests {
         other_kernel["kernel_release"] = serde_json::json!("7.3.0-rc1");
         let err = parse_column(&[column_row("basic__000", "ACCEPT"), other_kernel]).unwrap_err();
         assert!(err.contains("kernel provenance mismatch"), "{err}");
+    }
+
+    #[test]
+    fn kernel_column_accepts_optional_nr_cpu_ids_and_rejects_mismatch() {
+        let mut with_cpus = column_row("basic__000", "ACCEPT");
+        with_cpus["nr_cpu_ids"] = serde_json::json!(1);
+        let column = parse_column(&[with_cpus]).unwrap();
+        assert_eq!(column.nr_cpu_ids, Some(1));
+
+        // rows without the optional field still parse
+        let column = parse_column(&[column_row("basic__000", "ACCEPT")]).unwrap();
+        assert_eq!(column.nr_cpu_ids, None);
+
+        let mut two = column_row("basic__001", "REJECT");
+        two["nr_cpu_ids"] = serde_json::json!(2);
+        let mut one = column_row("basic__000", "ACCEPT");
+        one["nr_cpu_ids"] = serde_json::json!(1);
+        let err = parse_column(&[one, two]).unwrap_err();
+        assert!(err.contains("nr_cpu_ids mismatch"), "{err}");
     }
 
     #[test]

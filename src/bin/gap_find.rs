@@ -19,7 +19,9 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use rand_verifier::env::MapInfo;
-use rand_verifier::env::{maps_to_sidecar_json, parse_maps_sidecar};
+use rand_verifier::env::{
+    maps_to_sidecar_json, nr_cpu_ids_from_env, parse_maps_sidecar, parse_nr_cpu_ids,
+};
 use rand_verifier::fuzz::oracle::{Finding, classify_with_runtime, finding_status};
 use rand_verifier::insn::{BpfInsn, decode_program, disassemble};
 use rand_verifier::klog::parse_verifier_claims;
@@ -60,6 +62,9 @@ struct Args {
     /// `input.json` instead of the input search. Exit 1 iff the stored
     /// input reproduces the violation.
     replay_input: Option<PathBuf>,
+    /// Modeled kernel `nr_cpu_ids` (#203): bounds the helper 8
+    /// (`bpf_get_smp_processor_id`) return to `[0, nr_cpu_ids - 1]`.
+    nr_cpu_ids: u32,
 }
 
 impl Args {
@@ -84,6 +89,10 @@ fn usage() -> String {
        --privileged           allow_ptr_leaks rules in the runtime model\n\
                               (default unless --strict)\n\
        --stack-limit <n>      runtime stack frame limit (default 512; bpf-next JIT: 2048)\n\
+       --nr-cpu-ids <n>       modeled kernel nr_cpu_ids for the helper 8\n\
+                              (bpf_get_smp_processor_id) return range\n\
+                              (default: RV_NR_CPU_IDS or 1, the kernel-column\n\
+                              guest smp)\n\
        --seed <n>             input search seed\n\
        --max-enum <n>         boundary enumeration budget (default 512)\n\
        --max-candidates <n>   candidate-list cap per program (default 4096)\n\
@@ -131,6 +140,7 @@ fn parse_args_from(argv: &[String]) -> Result<Args, String> {
     let mut json = false;
     let mut quiet = false;
     let mut replay_input = None;
+    let mut nr_cpu_ids = nr_cpu_ids_from_env();
 
     let mut i = 0usize;
     let next = |i: &mut usize, flag: &str| -> Result<String, String> {
@@ -213,6 +223,11 @@ fn parse_args_from(argv: &[String]) -> Result<Args, String> {
             }
             "--out-dir" => out_dir = Some(PathBuf::from(next(&mut i, arg)?)),
             "--replay-input" => replay_input = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--nr-cpu-ids" => {
+                let v = next(&mut i, arg)?;
+                nr_cpu_ids = parse_nr_cpu_ids(&v)
+                    .ok_or_else(|| format!("invalid --nr-cpu-ids {v} (expected >= 1)"))?;
+            }
             "--json" => json = true,
             "--quiet" => quiet = true,
             a if a.starts_with('-') => return Err(format!("unknown flag {a}")),
@@ -248,6 +263,7 @@ fn parse_args_from(argv: &[String]) -> Result<Args, String> {
         json,
         quiet,
         replay_input,
+        nr_cpu_ids,
     })
 }
 
@@ -460,6 +476,7 @@ fn main() {
         privileged,
         stack_limit: args.stack_limit,
         record_register_values: args.claim_enabled(),
+        nr_cpu_ids: args.nr_cpu_ids,
         ..RuntimeConfig::default()
     };
 

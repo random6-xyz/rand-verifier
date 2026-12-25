@@ -42,6 +42,9 @@ pub const QEMU_RUN_SCRIPT: &str = r###"#!/bin/sh
 STRICT=""
 [ -f /mnt/host/strict ] && STRICT="--strict"
 export AGENT_LOG_DIR=/mnt/host/out
+# Record the guest CPU count for kernel-column provenance (#203): the
+# bpf_get_smp_processor_id (helper 8) return range is [0, nr_cpu_ids-1].
+grep -c ^processor /proc/cpuinfo > /mnt/host/guest-nr-cpus 2>/dev/null
 # Force a fresh 9p readdir of the job dir BEFORE reading the manifest:
 # the 9p client can serve a stale directory listing, so a job file
 # written just now may not appear in a glob yet. An explicit ls
@@ -91,6 +94,15 @@ pub struct QemuBatch {
     handle: Option<std::thread::JoinHandle<()>>,
     /// Batches that needed the one-shot retry (#142).
     retries: Arc<AtomicUsize>,
+}
+
+/// The guest CPU count recorded by the guest run script
+/// (`guest-nr-cpus` in the 9p share, #203): the kernel's `nr_cpu_ids`
+/// for the kernel column (the helper 8 return is `[0, nr_cpu_ids - 1]`).
+/// `None` when the guest has not written it yet.
+pub fn read_guest_nr_cpus(dir: &Path) -> Option<u32> {
+    let text = fs::read_to_string(dir.join("guest-nr-cpus")).ok()?;
+    text.trim().parse::<u32>().ok().filter(|n| *n >= 1)
 }
 
 /// Per-job loader metadata staged as sidecars next to `job/<name>.bin`.

@@ -41,6 +41,9 @@ pub(crate) enum SpecRet {
     UnknownScalar,
     /// An unknown u32 (zero-extended — get_prandom_u32 etc.).
     UnknownU32,
+    /// `bpf_get_smp_processor_id` (helper 8): the kernel bounds the
+    /// return to `[0, nr_cpu_ids - 1]` (reg_set_urange64, #203).
+    CpuId,
     /// A nullable map value pointer; the value size is filled from the
     /// map metadata at the call site.
     MapValueOrNull,
@@ -83,14 +86,20 @@ pub(crate) fn spec_helper(id: i32) -> Option<&'static SpecHelper> {
         // bpf_base_func_proto scalar helpers with no arguments
         // (kernel RET_INTEGER): get_current_pid_tgid (14),
         // get_current_uid_gid (15), get_numa_node_id (42),
-        // get_current_cgroup_id (80), jiffies64 (118), plus the
-        // ktime/processor-id family (5, 8, 125, 160, 208). Ids follow
+        // get_current_cgroup_id (80), jiffies64 (118), plus the ktime
+        // family (5, 125, 160, 208). Ids follow
         // include/uapi/linux/bpf.h (#171). get_cgroup_classid (17) is
         // omitted: its prototype varies by program type (SCHED_CLS
         // requires R1 = ctx).
-        5 | 8 | 14 | 15 | 42 | 80 | 118 | 125 | 160 | 208 => Some(&SpecHelper {
+        5 | 14 | 15 | 42 | 80 | 118 | 125 | 160 | 208 => Some(&SpecHelper {
             args: &[],
             ret: SpecRet::UnknownScalar,
+        }),
+        // BPF_FUNC_get_smp_processor_id: no arguments, the return is
+        // bounded to [0, nr_cpu_ids - 1] (#203)
+        8 => Some(&SpecHelper {
+            args: &[],
+            ret: SpecRet::CpuId,
         }),
         // BPF_FUNC_get_current_ancestor_cgroup_id (123):
         // ancestor_cgroup_id(ancestor_level) → scalar (ARG_ANYTHING,

@@ -550,6 +550,12 @@ pub struct RuntimeConfig {
     /// Record conditional branch constraints and input provenance into the
     /// trace (off by default: zero overhead when unused).
     pub record_branch_constraints: bool,
+    /// The modeled kernel `nr_cpu_ids` (#203): bounds the
+    /// `bpf_get_smp_processor_id` (helper 8) return to
+    /// `[0, nr_cpu_ids - 1]`. Defaults to the kernel-column guest CPU
+    /// count (1); with 1 the helper return is the constant 0 and no
+    /// input channel is consumed.
+    pub nr_cpu_ids: u32,
 }
 
 impl Default for RuntimeConfig {
@@ -564,6 +570,7 @@ impl Default for RuntimeConfig {
             stack_limit: 512,
             record_register_values: false,
             record_branch_constraints: false,
+            nr_cpu_ids: crate::env::DEFAULT_NR_CPU_IDS,
         }
     }
 }
@@ -826,6 +833,139 @@ mod tests {
             out.status
         );
         assert_eq!(out.trace.retval, Some(42));
+    }
+
+    #[test]
+    fn smp_processor_id_bounded_by_nr_cpu_ids() {
+        // helper 8 (bpf_get_smp_processor_id): R0 is bounded to
+        // [0, nr_cpu_ids - 1] (#203).
+        let prog = vec![BpfInsn::Call { imm: 8 }, exit(0)];
+        // one CPU: R0 is the constant 0 even when the helper scalar
+        // channel carries a value (the kernel proves R0 == 0)
+        let mut one = cfg();
+        one.nr_cpu_ids = 1;
+        let mut input = RuntimeInput::baseline(&one);
+        input.set_helper_scalar(0, 0, 0x4000_0000);
+        let out = run_runtime(&prog, &one, &input);
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        assert_eq!(out.trace.retval, Some(0));
+
+        // four CPUs: helper scalar inputs are reduced into [0, 3]
+        let mut four = cfg();
+        four.nr_cpu_ids = 4;
+        for (raw, expect) in [(0u64, 0u64), (1, 1), (3, 3), (4, 0), (7, 3), (u64::MAX, 3)] {
+            let mut input = RuntimeInput::baseline(&four);
+            input.set_helper_scalar(0, 0, raw);
+            let out = run_runtime(&prog, &four, &input);
+            assert!(
+                matches!(out.status, RuntimeStatus::Clean),
+                "raw {raw}: {:?}",
+                out.status
+            );
+            assert_eq!(out.trace.retval, Some(expect), "raw {raw}");
+        }
+    }
+
+    #[test]
+    fn smp_processor_id_campaign_shape_clean_on_one_cpu() {
+        // the campaign shape (#203, mut-2026122580-587): call 8; if r0 == 0
+        // goto exit; r4 = *(u64 *)(r0+0) ... — on a 1-CPU guest the kernel
+        // proves r0 == 0 and prunes the dereference; the runtime must not
+        // report the G3 scalar-dereference violation.
+        let prog = vec![
+            BpfInsn::LdMapFd {
+                dst: 1,
+                fd: 1,
+                key_size: 4,
+                value_size: 8,
+                map_type: 0,
+            },
+            BpfInsn::LdImm64Second { imm_hi: 0 },
+            BpfInsn::MovReg { dst: 2, src: 10 },
+            BpfInsn::AddImm { dst: 2, imm: -8 },
+            BpfInsn::MovImm { dst: 3, imm: 0 },
+            BpfInsn::StMem {
+                src: 3,
+                base: 10,
+                offset: -8,
+                size: MemSize::DW,
+            },
+            BpfInsn::Call { imm: 8 },
+            BpfInsn::JeqImm {
+                dst: 0,
+                imm: 0,
+                offset: 7,
+            },
+            BpfInsn::LdMem {
+                dst: 4,
+                base: 0,
+                offset: 0,
+                size: MemSize::DW,
+                sign_extend: false,
+            },
+            BpfInsn::MovImm { dst: 0, imm: 1 },
+            BpfInsn::MovReg { dst: 6, src: 1 },
+            BpfInsn::LdMem {
+                dst: 2,
+                base: 6,
+                offset: 0,
+                size: MemSize::W,
+                sign_extend: false,
+            },
+            BpfInsn::JgtImm {
+                dst: 2,
+                imm: 16,
+                offset: 2,
+            },
+            BpfInsn::StMem {
+                src: 2,
+                base: 10,
+                offset: -8,
+                size: MemSize::DW,
+            },
+            BpfInsn::LdMem {
+                dst: 0,
+                base: 10,
+                offset: -8,
+                size: MemSize::DW,
+                sign_extend: false,
+            },
+            BpfInsn::Exit,
+        ];
+        let search = SearchConfig {
+            max_enum_inputs: 64,
+            fuzz_iters: 200,
+            ..SearchConfig::default()
+        };
+        let mut one = cfg();
+        one.nr_cpu_ids = 1;
+        let result = search_runtime(&prog, &one, &search);
+        assert!(
+            result.violation().is_none(),
+            "1-CPU model must not report a violation: {:?}",
+            result.violation()
+        );
+        assert_eq!(
+            classify_gap(KernelVerdict::Accept, &result.outcome),
+            GapVerdict::NoGapFound
+        );
+
+        // with four CPUs the non-zero branch survives and the scalar
+        // dereference is a genuine (kernel-rejected) violation
+        let mut four = cfg();
+        four.nr_cpu_ids = 4;
+        let mut input = RuntimeInput::baseline(&four);
+        input.set_helper_scalar(6, 0, 1);
+        let out = run_runtime(&prog, &four, &input);
+        assert!(
+            matches!(out.status, RuntimeStatus::Violation(_)),
+            "{:?}",
+            out.status
+        );
     }
 
     #[test]

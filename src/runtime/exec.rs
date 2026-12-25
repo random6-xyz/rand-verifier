@@ -38,8 +38,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::env::MapInfo;
 use crate::exec::{AluOp, AluWidth, alu_const32, alu_const64, branch_target};
 use crate::helper::{
-    ArgType, KfuncArgKind, KfuncOp, KfuncReturnKind, helper_prototype, kfunc_prototype,
-    kfunc_runtime_contract,
+    ArgType, HelperReturn, KfuncArgKind, KfuncOp, KfuncReturnKind, helper_prototype,
+    kfunc_prototype, kfunc_runtime_contract,
 };
 use crate::insn::{BpfInsn, Jmp32Op, MemSize, MulHigh, disassemble};
 use crate::prog_type::ProgType;
@@ -3173,6 +3173,37 @@ impl Exec<'_> {
         Ok((fd, info))
     }
 
+    /// `bpf_get_smp_processor_id` (helper 8): the kernel bounds the
+    /// return to `[0, nr_cpu_ids - 1]` (#203). With one CPU the return
+    /// is the constant 0 and no input channel is consumed (the kernel
+    /// proves R0 == 0); otherwise the helper scalar channel is reduced
+    /// modulo `nr_cpu_ids`, matching the symbolic axis.
+    fn next_cpu_id(&mut self, id: i32, pc: u32) -> RtValue {
+        let n = self.cfg.nr_cpu_ids.max(1);
+        if n == 1 {
+            self.call_sym = self.sym_const(0);
+            return RtValue::scalar(0, Origin::Helper { id, pc });
+        }
+        let legacy_idx = self.scalar_cursor;
+        self.scalar_cursor += 1;
+        let ordinal = next_ordinal(&mut self.helper_scalar_ordinals, pc);
+        let raw = self
+            .input
+            .resolve_helper_scalar(pc, ordinal, legacy_idx)
+            .map(|resolved| resolved.value)
+            .unwrap_or(match legacy_idx % 3 {
+                0 => 0,
+                1 => 1,
+                _ => u64::MAX,
+            });
+        let value = raw % u64::from(n);
+        if let Some(sym) = self.sym.as_mut() {
+            let sym_val = sym.bounded_helper_scalar(pc, ordinal, n);
+            self.call_sym = Some(sym_val);
+        }
+        RtValue::scalar(value, Origin::Helper { id, pc })
+    }
+
     fn helper_result(
         &mut self,
         pc: u32,
@@ -3180,12 +3211,15 @@ impl Exec<'_> {
         proto: &crate::helper::HelperPrototype,
     ) -> R<RtValue> {
         match proto.return_type {
-            crate::state::RegState::Scalar(bounds) if bounds.is_constant() => {
+            HelperReturn::Fixed(crate::state::RegState::Scalar(bounds)) if bounds.is_constant() => {
                 let value = bounds.smin as u64;
                 self.call_sym = self.sym_const(value);
                 Ok(RtValue::scalar(value, Origin::Helper { id, pc }))
             }
-            crate::state::RegState::Scalar(_) => Ok(self.next_helper_scalar(id, pc)),
+            HelperReturn::Fixed(crate::state::RegState::Scalar(_)) => {
+                Ok(self.next_helper_scalar(id, pc))
+            }
+            HelperReturn::CpuId => Ok(self.next_cpu_id(id, pc)),
             _ => Err(self.unsupported(pc, format!("helper {id} pointer return not modeled"))),
         }
     }
