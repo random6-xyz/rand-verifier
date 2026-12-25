@@ -995,8 +995,14 @@ pub fn parse_insn(bytes: &[u8]) -> Result<BpfInsn, DecodeError> {
             } else {
                 None
             };
-            if (is_x && imm != 0) || (!is_x && src != 0) || high.is_none() {
-                let message = if op == opcode::MOV_IMM || op == opcode::MOV_REG {
+            // BPF_NEG has no source operand and reserves src_reg, off
+            // and imm (kernel check_alu_fields: BPF_SRC == BPF_K,
+            // src_reg == 0, off == 0, imm == 0).
+            let neg = matches!(op, opcode::NEG | opcode::NEG32);
+            if (is_x && imm != 0) || (!is_x && src != 0) || high.is_none() || (neg && imm != 0) {
+                let message = if neg {
+                    "BPF_NEG uses reserved fields"
+                } else if op == opcode::MOV_IMM || op == opcode::MOV_REG {
                     "BPF_MOV uses reserved fields"
                 } else {
                     "BPF_ALU uses reserved fields"
@@ -1184,17 +1190,19 @@ pub fn parse_insn(bytes: &[u8]) -> Result<BpfInsn, DecodeError> {
             })
         }
         // BPF_LD|BPF_ABS / BPF_IND (#136): the legacy packet loads.
-        // dst_reg must be R0; ABS reserves src_reg, IND uses it as the
-        // index register.
+        // dst_reg must be R0 and off is reserved; ABS reserves src_reg,
+        // IND uses it as the index register (kernel check_insn_fields:
+        // "BPF_LD_[ABS|IND] uses reserved fields").
         op @ (opcode::LD_ABS
         | opcode::LD_ABS_H
         | opcode::LD_ABS_B
         | opcode::LD_IND
         | opcode::LD_IND_H
         | opcode::LD_IND_B) => {
-            if dst != 0 {
+            let abs = op < 0x40;
+            if dst != 0 || offset != 0 || (abs && src != 0) {
                 return Err(DecodeError::ReservedFields {
-                    message: "BPF_LD ABS/IND uses reserved fields",
+                    message: "BPF_LD_[ABS|IND] uses reserved fields",
                 });
             }
             let size = match (op >> 3) & 0x3 {
@@ -1203,12 +1211,7 @@ pub fn parse_insn(bytes: &[u8]) -> Result<BpfInsn, DecodeError> {
                 0x2 => MemSize::B,
                 _ => MemSize::DW,
             };
-            if op < 0x40 {
-                if src != 0 {
-                    return Err(DecodeError::ReservedFields {
-                        message: "BPF_LD ABS uses reserved fields",
-                    });
-                }
+            if abs {
                 Ok(BpfInsn::LdAbs { size, imm })
             } else {
                 Ok(BpfInsn::LdInd { src, size, imm })
@@ -1284,8 +1287,11 @@ pub fn parse_insn(bytes: &[u8]) -> Result<BpfInsn, DecodeError> {
         // every width (#100); BPF_STX|BPF_MEM stores a register,
         // BPF_ST|BPF_MEM stores an immediate. The low 3 bits carry the
         // access class (1 = LDX, 2 = ST, 3 = STX), bits 3-4 the size.
+        // BPF_MEMSX only exists for B/H/W sizes: LDX|MEMSX|DW (0x99) is
+        // not in the kernel instruction table ("unknown opcode 99"), so
+        // it falls through to the unknown-opcode arm.
         op if (op & 0xe0 == 0x60 && (1..=3).contains(&(op & 0x07)))
-            || (op & 0xe0 == 0x80 && op & 0x07 == 0x01) =>
+            || (op & 0xe0 == 0x80 && op & 0x07 == 0x01 && op & 0x18 != 0x18) =>
         {
             let size = match (op >> 3) & 0x3 {
                 0x0 => MemSize::W,
@@ -1307,12 +1313,21 @@ pub fn parse_insn(bytes: &[u8]) -> Result<BpfInsn, DecodeError> {
                     size,
                     sign_extend,
                 }),
-                0x02 => Ok(BpfInsn::StMemImm {
-                    imm,
-                    base: dst,
-                    offset,
-                    size,
-                }),
+                // BPF_ST stores an immediate; src_reg is reserved
+                // (kernel check_insn_fields: src_reg == BPF_REG_0).
+                0x02 => {
+                    if src != 0 {
+                        return Err(DecodeError::ReservedFields {
+                            message: "BPF_ST uses reserved fields",
+                        });
+                    }
+                    Ok(BpfInsn::StMemImm {
+                        imm,
+                        base: dst,
+                        offset,
+                        size,
+                    })
+                }
                 0x03 => Ok(BpfInsn::StMem {
                     src,
                     base: dst,
@@ -2413,6 +2428,132 @@ mod tests {
                 message: "memory access uses reserved fields"
             }
         );
+    }
+
+    #[test]
+    fn parse_insn_st_reserved_src_reg() {
+        // BPF_ST|BPF_MEM (0x62/0x6a/0x72/0x7a) stores an immediate; the
+        // kernel's check_insn_fields requires src_reg == BPF_REG_0
+        // ("BPF_ST uses reserved fields").
+        for (op, size) in [
+            (0x62, MemSize::W),
+            (0x6a, MemSize::H),
+            (0x72, MemSize::B),
+            (0x7a, MemSize::DW),
+        ] {
+            let err = parse_insn(&insn_bytes(op, 10, 1, -8, 7)).unwrap_err();
+            assert_eq!(
+                err,
+                DecodeError::ReservedFields {
+                    message: "BPF_ST uses reserved fields"
+                }
+            );
+            // the legal form (src_reg = 0, imm carried) still decodes
+            assert_eq!(
+                parse_insn(&insn_bytes(op, 10, 0, -8, 7)).unwrap(),
+                BpfInsn::StMemImm {
+                    imm: 7,
+                    base: 10,
+                    offset: -8,
+                    size
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn parse_insn_ld_abs_ind_reserved_off() {
+        // BPF_LD|BPF_ABS/BPF_IND: dst_reg must be R0, off is reserved,
+        // and ABS reserves src_reg (kernel check_insn_fields:
+        // "BPF_LD_[ABS|IND] uses reserved fields").
+        for op in [
+            opcode::LD_ABS,
+            opcode::LD_ABS_H,
+            opcode::LD_ABS_B,
+            opcode::LD_IND,
+            opcode::LD_IND_H,
+            opcode::LD_IND_B,
+        ] {
+            for bytes in [
+                insn_bytes(op, 0, 0, 1, 0), // off != 0
+                insn_bytes(op, 1, 0, 0, 0), // dst_reg != R0
+            ] {
+                let err = parse_insn(&bytes).unwrap_err();
+                assert_eq!(
+                    err,
+                    DecodeError::ReservedFields {
+                        message: "BPF_LD_[ABS|IND] uses reserved fields"
+                    }
+                );
+            }
+            // legal forms still decode: ABS uses src_reg 0, IND any index
+            let src = if op < 0x40 { 0 } else { 6 };
+            let parsed = parse_insn(&insn_bytes(op, 0, src, 0, 16)).unwrap();
+            assert!(
+                matches!(parsed, BpfInsn::LdAbs { .. } | BpfInsn::LdInd { .. }),
+                "op {op:#04x} should decode, got {parsed:?}"
+            );
+        }
+        // ABS reserves src_reg
+        let err = parse_insn(&insn_bytes(opcode::LD_ABS, 0, 1, 0, 0)).unwrap_err();
+        assert_eq!(
+            err,
+            DecodeError::ReservedFields {
+                message: "BPF_LD_[ABS|IND] uses reserved fields"
+            }
+        );
+    }
+
+    #[test]
+    fn parse_insn_neg_reserved_fields() {
+        // BPF_NEG / BPF_NEG32 have no source operand and reserve src_reg,
+        // off and imm (kernel check_alu_fields: "BPF_NEG uses reserved
+        // fields").
+        for op in [opcode::NEG, opcode::NEG32] {
+            for (src, off, imm) in [
+                (0u8, 0i16, 7i32),
+                (0, 0, -1),
+                (2, 0, 0),
+                (0, 4, 0),
+                (0, -1, 0),
+            ] {
+                let err = parse_insn(&insn_bytes(op, 1, src, off, imm)).unwrap_err();
+                assert_eq!(
+                    err,
+                    DecodeError::ReservedFields {
+                        message: "BPF_NEG uses reserved fields"
+                    }
+                );
+            }
+            let expected = if op == opcode::NEG {
+                BpfInsn::Neg { dst: 1 }
+            } else {
+                BpfInsn::Neg32 { dst: 1 }
+            };
+            assert_eq!(parse_insn(&insn_bytes(op, 1, 0, 0, 0)).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn parse_insn_ldx_memsx_dw_unknown_opcode() {
+        // BPF_LDX|BPF_MEMSX|BPF_DW (0x99) is not in the kernel's
+        // instruction table (MEMSX only has B/H/W sizes): the kernel
+        // reports "unknown opcode 99".
+        let err = parse_insn(&insn_bytes(0x99, 0, 10, -8, 0)).unwrap_err();
+        assert_eq!(err, DecodeError::UnknownOpcode { op: 0x99 });
+        // the B/H/W MEMSX loads still decode
+        for (op, size) in [(0x81, MemSize::W), (0x89, MemSize::H), (0x91, MemSize::B)] {
+            assert_eq!(
+                parse_insn(&insn_bytes(op, 0, 10, -8, 0)).unwrap(),
+                BpfInsn::LdMem {
+                    dst: 0,
+                    base: 10,
+                    offset: -8,
+                    size,
+                    sign_extend: true
+                }
+            );
+        }
     }
 
     #[test]
