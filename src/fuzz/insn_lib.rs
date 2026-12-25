@@ -163,7 +163,12 @@ pub fn encode(insn: &BpfInsn) -> [u8; 8] {
                 (crate::insn::MemSize::W, true) => 0x81,
                 (crate::insn::MemSize::H, true) => 0x89,
                 (crate::insn::MemSize::B, true) => 0x91,
-                (crate::insn::MemSize::DW, true) => unreachable!(),
+                // BPF_LDX|BPF_MEMSX|BPF_DW (0x99) is not in the kernel
+                // instruction table; parse_insn rejects it as an unknown
+                // opcode, so no decoded instruction reaches this arm. Encode
+                // it as 0x99 anyway instead of panicking, keeping encode
+                // total for directly constructed instructions.
+                (crate::insn::MemSize::DW, true) => 0x99,
             },
             *dst,
             *base,
@@ -1033,5 +1038,46 @@ mod tests {
         assert!(REGS.contains(&10));
         assert_eq!(ALU_REGS.len(), 10);
         assert!(!ALU_REGS.contains(&10), "R10 must not be an ALU operand");
+    }
+
+    /// Every instruction the decoder accepts re-encodes without panicking
+    /// and decodes back to itself. In particular 0x99
+    /// (BPF_LDX|BPF_MEMSX|BPF_DW) is rejected at decode, so no decoded
+    /// instruction can reach an invalid MEMSX encoding.
+    #[test]
+    fn decoded_instructions_roundtrip_through_encode() {
+        for op in 0u8..=255 {
+            for (dst, src, off, imm) in [
+                (0u8, 0u8, 0i16, 0i32),
+                (1, 0, 0, 0),
+                (0, 1, 0, 0),
+                (0, 0, 1, 0),
+                (0, 0, 0, 1),
+                (10, 10, -8, -1),
+            ] {
+                let bytes = insn_bytes(op, dst, src, off, imm);
+                let Ok(insn) = parse_insn(&bytes) else {
+                    continue;
+                };
+                let reencoded = encode(&insn);
+                let decoded = parse_insn(&reencoded).unwrap_or_else(|e| {
+                    panic!(
+                        "op {op:#04x}: {insn:?} re-encoded to {reencoded:?} which fails to decode: {e}"
+                    )
+                });
+                assert_eq!(decoded, insn, "op {op:#04x} round-trip mismatch");
+            }
+        }
+        // 0x99 is rejected as an unknown opcode (kernel: MEMSX has no
+        // DW size), so it never becomes a BpfInsn to encode.
+        assert!(matches!(
+            parse_insn(&insn_bytes(0x99, 0, 10, -8, 0)),
+            Err(crate::insn::DecodeError::UnknownOpcode { op: 0x99 })
+        ));
+        // Encoding a directly constructed LDX|MEMSX|DW stays panic-free.
+        assert_eq!(
+            encode(&ld_mem(0, 10, -8, crate::insn::MemSize::DW, true))[0],
+            0x99
+        );
     }
 }
