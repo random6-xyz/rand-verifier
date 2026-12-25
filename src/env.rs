@@ -1481,5 +1481,53 @@ mod tests {
         assert!(report.unexpected_failure.is_none());
     }
 
+    // ── adversarial negation overflow (#223) ─────────────────────────────────
+
+    #[test]
+    fn verify_ldx_r10_i16_min_offset_rejects_without_overflow() {
+        // #223 reproducer 1: `ldx r0, [r10-32768]; exit` — the LdMem
+        // offset is i16::MIN; the stack-depth pass negates it and used to
+        // overflow in debug builds (release wrapped to a bogus depth of 0)
+        let insns = [
+            insn_bytes(opcode::LD_STACK, 0, 10, i16::MIN, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let (verdict, _env) = verify_temp_program(&insns);
+        match verdict {
+            Verdict::Safe => panic!("out-of-frame stack access was accepted"),
+            Verdict::Unsafe(failure) => {
+                assert_eq!(failure.insn_idx, 0);
+                assert!(
+                    failure.message.contains("exceeds the 512 byte frame"),
+                    "{}",
+                    failure.message
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn verify_linked_scalar_sub_i64_min_constant_accepts_without_overflow() {
+        // #223 reproducer 2: r6 = *(u32 *)(r1+0); r2 = r6;
+        // r3 = 0x8000000000000000; r2 -= r3; r0 = 0; exit — the linked
+        // scalar minus an i64::MIN constant negated the delta and used to
+        // overflow in debug builds. The delta 2^63 is out of the s32
+        // range, so the link is simply cleared and the program is valid.
+        let insns = [
+            insn_bytes(0x61, 6, 1, 0, 0),             // r6 = *(u32 *)(r1+0)
+            insn_bytes(opcode::MOV_REG, 2, 6, 0, 0),  // r2 = r6
+            insn_bytes(opcode::LD_IMM64, 3, 0, 0, 0), // r3 = 0x8000000000000000
+            insn_bytes(0x00, 0, 0, 0, i32::MIN),
+            insn_bytes(opcode::SUB_REG, 2, 3, 0, 0), // r2 -= r3
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 0), // r0 = 0
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let (verdict, env) = verify_temp_program(&insns);
+        assert!(matches!(verdict, Verdict::Safe), "{verdict:?}");
+        let report = env.concrete_report.as_ref().expect("concrete report");
+        assert!(report.violations.is_empty(), "{:?}", report.violations);
+        assert!(report.unexpected_failure.is_none());
+    }
+
     // ── Worklist (v0.3) ──────────────────────────────────────────────────────
 }
