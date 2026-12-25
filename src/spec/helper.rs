@@ -179,8 +179,11 @@ pub(crate) fn spec_known_helper(id: i32) -> bool {
     spec_helper(id).is_some()
 }
 
-/// The slot index of a dynptr slot start (16-byte aligned, so the
-/// slot pair).
+/// The slot index pair of a dynptr stack slot start. The kernel's
+/// stack_slot_obj_get_spi requires a constant offset with
+/// off < 0 && off % BPF_REG_SIZE == 0 (8-byte aligned, not 16-byte
+/// aligned, #216); the 16-byte span is the BPF_DYNPTR_NR_SLOTS = 2
+/// slot pair, which must stay inside the frame.
 pub(crate) fn dynptr_slots_of(off: i64) -> Option<(usize, usize)> {
     // the dynptr occupies 16 bytes; look up via the byte index
     let idx = spec_stack_base_check(off)?;
@@ -189,7 +192,7 @@ pub(crate) fn dynptr_slots_of(off: i64) -> Option<(usize, usize)> {
 
 const fn spec_stack_base_check(off: i64) -> Option<usize> {
     let idx = 512i64 + off;
-    if idx >= 0 && (idx as usize) + 16 <= 512 {
+    if idx >= 0 && idx % 8 == 0 && (idx as usize) + 16 <= 512 {
         Some(idx as usize)
     } else {
         None
@@ -236,7 +239,16 @@ mod tests {
         let (a, b) = dynptr_slots_of(-56).unwrap();
         assert_eq!((a, b), (57, 58));
         assert!(dynptr_ok(-32));
+        // #216: an 8-byte but not 16-byte aligned slot (fp-40) is valid
+        // (kernel stack_slot_obj_get_spi checks off % BPF_REG_SIZE)
+        let (a, b) = dynptr_slots_of(-40).unwrap();
+        assert_eq!((a, b), (59, 60));
+        assert!(dynptr_ok(-40));
+        // a slot that is not 8-byte aligned still rejects
+        assert!(!dynptr_ok(-36));
+        assert!(dynptr_slots_of(-36).is_none());
         assert!(!dynptr_ok(-513));
         assert!(!dynptr_ok(-4)); // too close to the frame top
+        assert!(!dynptr_ok(-8)); // 16-byte span does not fit
     }
 }

@@ -4189,10 +4189,14 @@ impl Exec<'_> {
                 Origin::Unknown,
             ));
         };
-        // The kernel resolves the slot through `dynptr_get_spi`: two stack
-        // slots (16 bytes) starting at an aligned offset inside the frame.
+        // The kernel resolves the slot through `dynptr_get_spi` ->
+        // `stack_slot_obj_get_spi` (kernel/bpf/verifier.c): the offset must
+        // be 8-byte aligned (`off % BPF_REG_SIZE`), and the 16-byte slot
+        // pair (`BPF_DYNPTR_NR_SLOTS = 2`) must fit inside the frame
+        // (`spi + 1 >= nr_slots` => off <= -16). The offset is NOT required
+        // to be 16-byte aligned (#216).
         let limit = self.cfg.stack_limit as i64;
-        if offset.rem_euclid(16) != 0 || offset > -16 || offset < -limit {
+        if offset.rem_euclid(8) != 0 || offset > -16 || offset < -limit {
             return Err(self.viol(
                 pc,
                 insn,
@@ -4200,7 +4204,7 @@ impl Exec<'_> {
                 format!("stack[frame={frame}]"),
                 offset,
                 16,
-                "dynptr_from_mem arg #4 is not an aligned 16-byte stack slot",
+                "dynptr_from_mem arg #4 is not an 8-byte-aligned 16-byte stack slot",
                 Origin::Unknown,
             ));
         }
@@ -5506,6 +5510,56 @@ mod tests {
             out.status
         );
         assert_eq!(out.trace.retval, Some(0));
+    }
+
+    #[test]
+    fn dynptr_from_mem_accepts_8_but_not_16_aligned_slot() {
+        let cfg = helper_cfg();
+        // from_mem(r10 - 64 stack buffer, 8, 0, r10 - 40 /*8-byte aligned,
+        // not 16-byte aligned*/); read(r10 - 56, 8, r10 - 40, 0, 0)
+        let prog = vec![
+            BpfInsn::MovReg { dst: 1, src: 10 },
+            BpfInsn::AddImm { dst: 1, imm: -64 },
+            BpfInsn::MovImm { dst: 2, imm: 8 },
+            BpfInsn::MovImm { dst: 3, imm: 0 },
+            BpfInsn::MovReg { dst: 4, src: 10 },
+            BpfInsn::AddImm { dst: 4, imm: -40 },
+            call(197),
+            BpfInsn::MovReg { dst: 6, src: 0 },
+            BpfInsn::MovReg { dst: 1, src: 10 },
+            BpfInsn::AddImm { dst: 1, imm: -56 },
+            BpfInsn::MovImm { dst: 2, imm: 8 },
+            BpfInsn::MovReg { dst: 3, src: 10 },
+            BpfInsn::AddImm { dst: 3, imm: -40 },
+            BpfInsn::MovImm { dst: 4, imm: 0 },
+            BpfInsn::MovImm { dst: 5, imm: 0 },
+            call(201),
+            exit(),
+        ];
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        assert_eq!(out.trace.retval, Some(0));
+
+        // a slot that is not 8-byte aligned (fp-36) still violates the
+        // helper contract
+        let prog = vec![
+            BpfInsn::MovReg { dst: 1, src: 10 },
+            BpfInsn::AddImm { dst: 1, imm: -64 },
+            BpfInsn::MovImm { dst: 2, imm: 8 },
+            BpfInsn::MovImm { dst: 3, imm: 0 },
+            BpfInsn::MovReg { dst: 4, src: 10 },
+            BpfInsn::AddImm { dst: 4, imm: -36 },
+            call(197),
+            exit(),
+        ];
+        let out = run(&prog, &cfg, &base(&cfg));
+        let v = violation(&out);
+        assert_eq!(v.class, GapClass::G4);
+        assert!(v.detail.contains("8-byte-aligned"), "{}", v.detail);
     }
 
     #[test]
