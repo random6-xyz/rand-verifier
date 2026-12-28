@@ -2331,7 +2331,7 @@ fn concrete_call(
         .into_iter()
         .map(|seed| {
             let mut next = base;
-            next.regs[0] = Some(seed);
+            next.regs[0] = seed;
             (pc + 1, next)
         })
         .collect())
@@ -2435,9 +2435,18 @@ fn concrete_map_call(
                 }
                 mem.write((fd, index, 0), info.value_size as usize, value);
             }
-            let mut next = base_state;
-            next.regs[0] = Some(ConcreteValue::Scalar(0));
-            Ok(vec![(pc + 1, next)])
+            // map_update_elem: RET_INTEGER (it can fail), so the
+            // default unknown-scalar seeds (#222)
+            let helper = helper_prototype(imm).expect("map_update_elem is in the helper table");
+            let seeds = helper_return_seeds(pc, imm, helper.return_type, state.nr_cpu_ids)?;
+            Ok(seeds
+                .into_iter()
+                .map(|seed| {
+                    let mut next = base_state;
+                    next.regs[0] = seed;
+                    (pc + 1, next)
+                })
+                .collect())
         }
         // map_delete_elem: RET_INTEGER, modeled as the default
         // unknown-scalar seeds
@@ -2448,7 +2457,7 @@ fn concrete_map_call(
                 .into_iter()
                 .map(|seed| {
                     let mut next = base_state;
-                    next.regs[0] = Some(seed);
+                    next.regs[0] = seed;
                     (pc + 1, next)
                 })
                 .collect())
@@ -2575,7 +2584,8 @@ fn concrete_map_access(
 /// The return seeds for a helper call, derived from the abstract return
 /// type: a constant return gets exactly the constant, an unknown scalar
 /// gets the default boundary seeds (always covered by the abstract full
-/// range), and the CPU id helper (helper 8) gets seeds inside its
+/// range), a RET_VOID helper leaves R0 uninitialized (a single `None`
+/// seed, #222), and the CPU id helper (helper 8) gets seeds inside its
 /// `[0, nr_cpu_ids - 1]` range (#203). Seed selection for other narrow
 /// scalar ranges is a follow-up.
 fn helper_return_seeds(
@@ -2583,15 +2593,18 @@ fn helper_return_seeds(
     imm: i32,
     return_type: HelperReturn,
     nr_cpu_ids: u32,
-) -> Result<Vec<ConcreteValue>, ConcreteFailure> {
+) -> Result<Vec<Option<ConcreteValue>>, ConcreteFailure> {
     match return_type {
         HelperReturn::Fixed(RegState::Scalar(bounds)) if bounds.is_constant() => {
-            Ok(vec![ConcreteValue::Scalar(bounds.smin as u64)])
+            Ok(vec![Some(ConcreteValue::Scalar(bounds.smin as u64))])
         }
-        HelperReturn::Fixed(RegState::Scalar(_)) => Ok(vec![0, 1, u64::MAX]
+        HelperReturn::Fixed(RegState::Scalar(_)) => Ok([0, 1, u64::MAX]
             .into_iter()
-            .map(ConcreteValue::Scalar)
+            .map(|v| Some(ConcreteValue::Scalar(v)))
             .collect()),
+        // RET_VOID (ringbuf_submit / ringbuf_discard): R0 is
+        // uninitialized after the call (#222)
+        HelperReturn::Uninit => Ok(vec![None]),
         // bpf_get_smp_processor_id: [0, nr_cpu_ids - 1] (kernel
         // reg_set_urange64). With one CPU the single seed is 0, which
         // makes an `if r0 == 0` branch statically taken (#203).
@@ -2604,12 +2617,15 @@ fn helper_return_seeds(
             if max >= 2 {
                 seeds.push(max);
             }
-            Ok(seeds.into_iter().map(ConcreteValue::Scalar).collect())
+            Ok(seeds
+                .into_iter()
+                .map(|v| Some(ConcreteValue::Scalar(v)))
+                .collect())
         }
         // acquire results: a concrete buffer address (NULL is the
         // scalar 0, matching the abstract null refinement, #101)
         HelperReturn::Fixed(RegState::PtrToMemOrNull { .. } | RegState::PtrToMem { .. }) => {
-            Ok(vec![ConcreteValue::MemPtr(0x5000)])
+            Ok(vec![Some(ConcreteValue::MemPtr(0x5000))])
         }
         // pointer returns have no concrete address class yet; reaching
         // this is a model gap, not a fake value

@@ -184,6 +184,10 @@ pub(crate) enum HelperReturn {
     /// `case BPF_FUNC_get_smp_processor_id: reg_set_urange64(ret, 0,
     /// nr_cpu_ids - 1)`), so the range depends on the modeled CPU count.
     CpuId,
+    /// The kernel's RET_VOID: the helper leaves R0 uninitialized
+    /// (kernel/bpf/verifier.c check_helper_call sets
+    /// regs[BPF_REG_0].type = NOT_INIT, #222).
+    Uninit,
 }
 
 impl HelperReturn {
@@ -195,6 +199,7 @@ impl HelperReturn {
                 0,
                 u64::from(nr_cpu_ids.saturating_sub(1)),
             )),
+            HelperReturn::Uninit => RegState::Uninit,
         }
     }
 }
@@ -214,16 +219,16 @@ const UNKNOWN_SCALAR: RegState = RegState::Scalar(ScalarBounds::unknown());
 /// The scalar constant 0 (RET_VOID returns).
 const UNKNOWN_SCALAR_ZERO: RegState = RegState::Scalar(ScalarBounds::constant(0));
 
-/// Helper return for the unknown scalar family.
+/// Helper return for the unknown scalar family (the kernel's
+/// RET_INTEGER).
 const UNKNOWN_SCALAR_RET: HelperReturn = HelperReturn::Fixed(UNKNOWN_SCALAR);
 
-/// Helper return for the constant-zero family.
-const ZERO_RET: HelperReturn = HelperReturn::Fixed(UNKNOWN_SCALAR_ZERO);
-
-/// ringbuf_submit / ringbuf_discard: (mem, flags) → 0.
+/// ringbuf_submit / ringbuf_discard: (mem, flags) → void. The kernel
+/// declares RET_VOID (kernel/bpf/ringbuf.c), so R0 is left
+/// uninitialized after the call (#222).
 const RINGBUF_RELEASE: HelperPrototype = HelperPrototype {
     args: &[ArgType::PtrToMem, ArgType::Scalar],
-    return_type: ZERO_RET,
+    return_type: HelperReturn::Uninit,
 };
 
 /// The helper table: id → prototype (#28). The immediate of a
@@ -242,6 +247,8 @@ pub(crate) fn helper_prototype(id: i32) -> Option<&'static HelperPrototype> {
             }),
         }),
         // BPF_FUNC_map_update_elem: map_update(map, key, value, flags)
+        // → scalar (kernel RET_INTEGER, kernel/bpf/helpers.c: it can
+        // fail with -EINVAL/-ENOMEM, #222)
         2 => Some(&HelperPrototype {
             args: &[
                 ArgType::PtrToMap,
@@ -249,7 +256,7 @@ pub(crate) fn helper_prototype(id: i32) -> Option<&'static HelperPrototype> {
                 ArgType::PtrToStack,
                 ArgType::Scalar,
             ],
-            return_type: ZERO_RET,
+            return_type: UNKNOWN_SCALAR_RET,
         }),
         // BPF_FUNC_map_delete_elem: map_delete(map, key) → scalar
         // (kernel RET_INTEGER; the dynamic key-buffer contract is
@@ -319,7 +326,7 @@ pub(crate) fn helper_prototype(id: i32) -> Option<&'static HelperPrototype> {
                 ArgType::Scalar,
                 ArgType::PtrToDynptr,
             ],
-            return_type: ZERO_RET,
+            return_type: UNKNOWN_SCALAR_RET,
         }),
         // BPF_FUNC_dynptr_read (201): read(dst, len, src_dynptr,
         // offset, flags) — copies out of the dynptr into the dst
@@ -332,7 +339,7 @@ pub(crate) fn helper_prototype(id: i32) -> Option<&'static HelperPrototype> {
                 ArgType::Scalar,
                 ArgType::Scalar,
             ],
-            return_type: ZERO_RET,
+            return_type: UNKNOWN_SCALAR_RET,
         }),
         // BPF_FUNC_dynptr_write (202): write(dst_dynptr, offset, src,
         // len, flags) — copies the src buffer into the dynptr
@@ -344,7 +351,7 @@ pub(crate) fn helper_prototype(id: i32) -> Option<&'static HelperPrototype> {
                 ArgType::Scalar,
                 ArgType::Scalar,
             ],
-            return_type: ZERO_RET,
+            return_type: UNKNOWN_SCALAR_RET,
         }),
         // BPF_FUNC_dynptr_data (203): data(ptr, offset, len) → a
         // nullable referenced slice of the dynptr (kernel

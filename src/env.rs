@@ -980,6 +980,130 @@ mod tests {
     }
 
     #[test]
+    fn helper_return_model_rejects_map_update_branch_pruning() {
+        // #222 reproducer 1: map_update_elem (helper 2) is RET_INTEGER in
+        // the kernel (it can fail with -EINVAL/-ENOMEM), so R0 is an
+        // unknown scalar and both sides of `if r0 != 0 goto +2` must be
+        // explored. Modeling R0 as the constant 0 prunes the taken side
+        // (which reaches "call 9999" — unknown func in the kernel).
+        let insns = [
+            insn_bytes(opcode::LD_IMM64, 1, opcode::PSEUDO_MAP_FD, 0, 1),
+            insn_bytes(0, 0, 0, 0, 0),
+            insn_bytes(opcode::MOV_REG, 2, 10, 0, 0),
+            insn_bytes(opcode::ADD_IMM, 2, 0, 0, -4),
+            insn_bytes(0x62, 10, 0, -4, 0), // *(u32 *)(r10 - 4) = 0
+            insn_bytes(opcode::MOV_REG, 3, 10, 0, 0),
+            insn_bytes(opcode::ADD_IMM, 3, 0, 0, -8),
+            insn_bytes(0x7a, 10, 0, -8, 0), // *(u64 *)(r10 - 8) = 0
+            insn_bytes(opcode::MOV_IMM, 4, 0, 0, 0),
+            insn_bytes(opcode::CALL, 0, 0, 0, 2),
+            insn_bytes(opcode::JNE_IMM, 0, 0, 2, 0), // if r0 != 0 goto +2
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+            insn_bytes(opcode::CALL, 0, 0, 0, 9999),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let mut env = BpfVerifierEnv::new();
+        env.register_map(1, MapInfo::array_default());
+        env.setup_prog_bytes(&prog_bytes(&insns)).unwrap();
+        match env.verify().unwrap() {
+            Verdict::Unsafe(failure) => assert!(
+                failure.message.contains("unknown helper"),
+                "{}",
+                failure.message
+            ),
+            other => panic!("mini must reject the pruned branch: {other:?}"),
+        }
+        // the spec does not model helper 9999, so its verdict on the exact
+        // reproducer is Inconclusive (a non-finding) — it must not accept
+        // the program either way
+        let spec = crate::spec::verify_spec_with(env.program_insns(), env.maps(), env.prog_type());
+        assert!(
+            !matches!(spec, crate::spec::SpecVerdict::Accept),
+            "spec accepted the pruned-branch program: {spec:?}"
+        );
+
+        // the same shape with a spec-visible violation on the taken side:
+        // R2 is clobbered by the call, so `r0 = r2` reads an uninitialized
+        // register (the kernel rejects both variants)
+        let visible = [
+            insn_bytes(opcode::LD_IMM64, 1, opcode::PSEUDO_MAP_FD, 0, 1),
+            insn_bytes(0, 0, 0, 0, 0),
+            insn_bytes(opcode::MOV_REG, 2, 10, 0, 0),
+            insn_bytes(opcode::ADD_IMM, 2, 0, 0, -4),
+            insn_bytes(0x62, 10, 0, -4, 0), // *(u32 *)(r10 - 4) = 0
+            insn_bytes(opcode::MOV_REG, 3, 10, 0, 0),
+            insn_bytes(opcode::ADD_IMM, 3, 0, 0, -8),
+            insn_bytes(0x7a, 10, 0, -8, 0), // *(u64 *)(r10 - 8) = 0
+            insn_bytes(opcode::MOV_IMM, 4, 0, 0, 0),
+            insn_bytes(opcode::CALL, 0, 0, 0, 2),
+            insn_bytes(opcode::JNE_IMM, 0, 0, 2, 0), // if r0 != 0 goto +2
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+            insn_bytes(opcode::MOV_REG, 0, 2, 0, 0), // r0 = r2 (uninit)
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let mut env = BpfVerifierEnv::new();
+        env.register_map(1, MapInfo::array_default());
+        env.setup_prog_bytes(&prog_bytes(&visible)).unwrap();
+        match env.verify().unwrap() {
+            Verdict::Unsafe(failure) => assert!(
+                failure.message.contains("uninitialized"),
+                "{}",
+                failure.message
+            ),
+            other => panic!("mini must reject the uninitialized read: {other:?}"),
+        }
+        assert!(matches!(
+            crate::spec::verify_spec_with(env.program_insns(), env.maps(), env.prog_type()),
+            crate::spec::SpecVerdict::Reject(_)
+        ));
+    }
+
+    #[test]
+    fn helper_return_model_rejects_r0_read_after_ringbuf_submit() {
+        // #222 reproducer 2: ringbuf_submit (helper 132) is RET_VOID in the
+        // kernel, so R0 is uninitialized after the call and the exit reads
+        // an uninitialized R0 ("R0 !read_ok"). Modeling R0 as the constant
+        // 0 accepts the program.
+        let insns = [
+            insn_bytes(opcode::LD_IMM64, 1, opcode::PSEUDO_MAP_FD, 0, 2),
+            insn_bytes(0, 0, 0, 0, 0),
+            insn_bytes(opcode::MOV_IMM, 2, 0, 0, 8),
+            insn_bytes(opcode::MOV_IMM, 3, 0, 0, 0),
+            insn_bytes(opcode::CALL, 0, 0, 0, 131),
+            insn_bytes(opcode::JEQ_IMM, 0, 0, 3, 0), // if r0 == 0 goto exit
+            insn_bytes(opcode::MOV_REG, 1, 0, 0, 0),
+            insn_bytes(opcode::MOV_IMM, 2, 0, 0, 0),
+            insn_bytes(opcode::CALL, 0, 0, 0, 132),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let mut env = BpfVerifierEnv::new();
+        env.register_map(
+            2,
+            MapInfo {
+                map_type: MapType::Ringbuf,
+                key_size: 0,
+                value_size: 0,
+                max_entries: 0,
+            },
+        );
+        env.setup_prog_bytes(&prog_bytes(&insns)).unwrap();
+        match env.verify().unwrap() {
+            Verdict::Unsafe(failure) => assert!(
+                failure.message.contains("R0") || failure.message.contains("uninitialized"),
+                "{}",
+                failure.message
+            ),
+            other => panic!("mini must reject the R0 read after RET_VOID: {other:?}"),
+        }
+        assert!(matches!(
+            crate::spec::verify_spec_with(env.program_insns(), env.maps(), env.prog_type()),
+            crate::spec::SpecVerdict::Reject(_)
+        ));
+    }
+
+    #[test]
     fn smp_processor_id_campaign_shape_agrees_on_one_cpu() {
         // the campaign shape (#203, mut-2026122580-587): helper 8
         // result compared against 0, then dereferenced on the non-zero
