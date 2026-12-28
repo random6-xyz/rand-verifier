@@ -254,7 +254,14 @@ impl ConcreteState {
         if self.curframe == 0 {
             return None;
         }
-        let ret = self.regs[0];
+        // A returned stack pointer is hidden from the caller (kernel
+        // hide_returned_stack_ptrs): the caller's R0 is uninitialized, so
+        // a caller that reads it fails like the kernel's "R0 !read_ok"
+        // (#228).
+        let ret = match self.regs[0] {
+            Some(ConcreteValue::StackPtr { .. }) => None,
+            other => other,
+        };
         self.curframe -= 1;
         let caller = self.saved[self.curframe as usize].take()?;
         self.ret_pc = caller.ret_pc;
@@ -1835,15 +1842,12 @@ pub(crate) fn run_concrete_with_maps(
         // exit"). Like the kernel (process_bpf_exit_full), a NESTED
         // exit runs no R0 init check — only the outermost exit
         // requires R0 (mseed-202608161-1098: subprog never writes R0,
-        // kernel accepts). prepare_func_exit still rejects returning
-        // the callee's own stack pointer ("cannot return stack pointer
-        // to the caller").
+        // kernel accepts). A returned stack pointer is not rejected either:
+        // hide_returned_stack_ptrs hides it from the caller, which
+        // `return_from_subprog` models as an uninitialized R0 (#228).
         let is_exit = matches!(insn, BpfInsn::Exit | BpfInsn::UnwindExit);
         if is_exit {
             if state.curframe > 0 {
-                if matches!(state.regs[0], Some(ConcreteValue::StackPtr { .. })) {
-                    return Err(ConcreteFailure::PointerArithmetic { pc, reg: 0 });
-                }
                 let return_pc = state.ret_pc;
                 let mut returned = state;
                 returned.return_from_subprog();
@@ -5092,5 +5096,59 @@ mod unwind_tests {
             "{err:?}"
         );
         assert!(err.to_string().contains("ctx store of unmodeled field"));
+    }
+}
+
+#[cfg(test)]
+mod fp_in_r0_tests {
+    use super::*;
+    use crate::insn::BpfInsn;
+
+    /// Issue #228: `fp_in_r0` — `r1 = 0; call sub (+2); r0 = 0; exit;
+    /// sub: r0 = r10; exit`. The kernel ACCEPTs it: hide_returned_stack_ptrs
+    /// hides the returned stack pointer, so the caller overwriting R0 is
+    /// legal and the run must reach the main exit.
+    #[test]
+    fn returned_stack_pointer_overwritten_by_the_caller_runs_clean() {
+        let program = vec![
+            BpfInsn::MovImm { dst: 1, imm: 0 },  // pc 0
+            BpfInsn::CallSub { offset: 2 },      // pc 1 -> pc 4
+            BpfInsn::MovImm { dst: 0, imm: 0 },  // pc 2: overwrite R0
+            BpfInsn::Exit,                       // pc 3
+            BpfInsn::MovReg { dst: 0, src: 10 }, // pc 4: leave R10 in R0
+            BpfInsn::Exit,                       // pc 5
+        ];
+        let subprogs = crate::cfg::add_subprog(&program).unwrap();
+        let heads = crate::cfg::check_cfg(&program, &subprogs).unwrap();
+        let run = run_concrete(&program, &heads).unwrap();
+        assert_eq!(run.outcomes.len(), 1);
+        assert_eq!(run.outcomes[0].pc, 3);
+        assert_eq!(
+            run.outcomes[0].state.regs[0],
+            Some(ConcreteValue::Scalar(0))
+        );
+    }
+
+    /// Issue #228: `fp_in_r0_bad` — the caller reads R0 after the call.
+    /// Kernel: REJECT "the caller cannot read the stack pointer in R0" /
+    /// "R0 !read_ok".
+    #[test]
+    fn caller_reading_the_returned_stack_pointer_is_an_uninitialized_read() {
+        let program = vec![
+            BpfInsn::MovImm { dst: 1, imm: 0 },  // pc 0
+            BpfInsn::CallSub { offset: 3 },      // pc 1 -> pc 5
+            BpfInsn::MovReg { dst: 0, src: 0 },  // pc 2: read the hidden R0
+            BpfInsn::MovImm { dst: 0, imm: 0 },  // pc 3
+            BpfInsn::Exit,                       // pc 4
+            BpfInsn::MovReg { dst: 0, src: 10 }, // pc 5: leave R10 in R0
+            BpfInsn::Exit,                       // pc 6
+        ];
+        let subprogs = crate::cfg::add_subprog(&program).unwrap();
+        let heads = crate::cfg::check_cfg(&program, &subprogs).unwrap();
+        let err = run_concrete(&program, &heads).unwrap_err();
+        assert!(
+            matches!(err, ConcreteFailure::UninitializedRead { pc: 2, reg: 0 }),
+            "{err:?}"
+        );
     }
 }

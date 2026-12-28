@@ -2830,25 +2830,13 @@ impl Exec<'_> {
 
     fn do_exit(&mut self, pc: u32, insn: &BpfInsn) -> R<Step> {
         if self.frames.len() > 1 {
-            // callee must not return its own stack pointer to the caller
-            if let Some(RtValue::Ptr(Ptr {
-                region: PtrRegion::Stack { frame },
-                ..
-            })) = self.regs[0]
-                && frame == self.curframe()
-            {
-                return Err(self.viol(
-                    pc,
-                    insn,
-                    GapClass::G3,
-                    format!("stack[frame={frame}]"),
-                    0,
-                    8,
-                    "subprogram returns a pointer to its own stack frame",
-                    Origin::Pointer,
-                ));
-            }
-            let ret = self.regs[0];
+            // A nested subprogram exit does not reject a returned stack
+            // pointer: the kernel hides it from the caller instead
+            // (prepare_func_exit -> hide_returned_stack_ptrs: "the caller
+            // cannot read the stack pointer in R%d"). The caller's R0
+            // becomes an undefined scalar, so a caller that reads it
+            // fails with G5, like the kernel's "R0 !read_ok".
+            let ret = hide_returned_stack_ptr(self.regs[0]);
             let ret_pc = self.ret_pc;
             let callee = self.curframe();
             let saved = self.saved.pop().expect("call depth tracked by frames");
@@ -2888,7 +2876,9 @@ impl Exec<'_> {
     }
 
     fn return_from_subprog(&mut self) {
-        let ret = self.regs[0];
+        // same rule as the nested exit above: a returned stack pointer is
+        // hidden from the caller (kernel hide_returned_stack_ptrs)
+        let ret = hide_returned_stack_ptr(self.regs[0]);
         let callee = self.curframe();
         let saved = self.saved.pop().expect("call depth tracked by frames");
         // A callee's dynptrs and the slices they issued die with the frame
@@ -4674,6 +4664,25 @@ fn bytes_to_u64(bytes: &[u8]) -> u64 {
         raw |= (*b as u64) << (8 * i);
     }
     raw
+}
+
+/// The kernel's `hide_returned_stack_ptrs` (prepare_func_exit): a stack
+/// pointer a nested subprogram leaves in R0 is not a rejection, but the
+/// caller cannot read it — the register becomes an undefined scalar
+/// ("the caller cannot read the stack pointer in R%d"). Any later read of
+/// R0 is a G5 violation, matching the kernel's "R0 !read_ok".
+fn hide_returned_stack_ptr(v: Option<RtValue>) -> Option<RtValue> {
+    match v {
+        Some(RtValue::Ptr(Ptr {
+            region: PtrRegion::Stack { .. },
+            ..
+        })) => Some(RtValue::Scalar {
+            bits: 0,
+            defined: false,
+            origin: Origin::Unknown,
+        }),
+        other => other,
+    }
 }
 
 #[cfg(test)]
@@ -7143,6 +7152,63 @@ mod tests {
                 "lookups: {}",
                 out.trace.helper_calls.len()
             );
+        }
+    }
+
+    /// Issue #228: a nested subprogram that leaves a stack pointer in R0 is
+    /// accepted by the kernel — `prepare_func_exit` copies R0 to the caller and
+    /// `hide_returned_stack_ptrs` marks it not-init ("the caller cannot read
+    /// the stack pointer in R%d"). The selftest `fp_in_r0` is `__success`, so
+    /// the runtime must not report a G3 gap for it.
+    mod fp_in_r0 {
+        use super::*;
+
+        /// The `fp_in_r0` shape: `r1 = 0; call sub (+2); r0 = 0; exit;
+        /// sub: r0 = r10; exit`.
+        fn fp_in_r0() -> Vec<BpfInsn> {
+            vec![
+                BpfInsn::MovImm { dst: 1, imm: 0 }, // pc 0
+                BpfInsn::CallSub { offset: 2 },     // pc 1 -> pc 4
+                BpfInsn::MovImm { dst: 0, imm: 0 }, // pc 2: overwrite R0
+                exit(),                             // pc 3
+                // subprogram
+                BpfInsn::MovReg { dst: 0, src: 10 }, // pc 4: leave R10 in R0
+                exit(),                              // pc 5
+            ]
+        }
+
+        #[test]
+        fn returned_stack_pointer_overwritten_by_the_caller_is_clean() {
+            let cfg = RuntimeConfig::default();
+            let out = run(&fp_in_r0(), &cfg, &base(&cfg));
+            assert!(
+                matches!(out.status, RuntimeStatus::Clean),
+                "kernel ACCEPTs fp_in_r0: {:?}",
+                out.status
+            );
+        }
+
+        #[test]
+        fn caller_reading_the_returned_stack_pointer_is_g5() {
+            // The `fp_in_r0_bad` shape: the caller reads R0 after the call.
+            // Kernel: REJECT "the caller cannot read the stack pointer in R0"
+            // / "R0 !read_ok".
+            let prog = vec![
+                BpfInsn::MovImm { dst: 1, imm: 0 }, // pc 0
+                BpfInsn::CallSub { offset: 3 },     // pc 1 -> pc 5
+                BpfInsn::MovReg { dst: 0, src: 0 }, // pc 2: read the hidden R0
+                BpfInsn::MovImm { dst: 0, imm: 0 }, // pc 3
+                exit(),                             // pc 4
+                // subprogram
+                BpfInsn::MovReg { dst: 0, src: 10 }, // pc 5: leave R10 in R0
+                exit(),                              // pc 6
+            ];
+            let cfg = RuntimeConfig::default();
+            let out = run(&prog, &cfg, &base(&cfg));
+            let v = violation(&out);
+            assert_eq!(v.class, GapClass::G5);
+            assert_eq!(v.pc, 2);
+            assert!(v.detail.contains("r0"), "{}", v.detail);
         }
     }
 }

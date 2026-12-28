@@ -722,7 +722,15 @@ impl VerifierState {
         if self.curframe == 0 {
             return None;
         }
-        let ret = self.regs[0];
+        // A returned stack pointer is hidden from the caller (kernel
+        // prepare_func_exit -> hide_returned_stack_ptrs: "the caller cannot
+        // read the stack pointer in R%d"): the caller's R0 becomes
+        // uninitialized, so a caller that reads it is rejected like the
+        // kernel's "R0 !read_ok" (#228).
+        let ret = match self.regs[0] {
+            RegState::PtrToStack { .. } => RegState::Uninit,
+            other => other,
+        };
         self.curframe -= 1;
         let caller = Arc::make_mut(&mut self.saved).pop()?;
         self.ret_pc = caller.ret_pc;
