@@ -35,8 +35,10 @@ pub(crate) enum SpecArg {
 /// The R0 result of a helper call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SpecRet {
-    /// The scalar constant 0 (RET_VOID).
-    Zero,
+    /// The kernel's RET_VOID: the helper leaves R0 uninitialized
+    /// (kernel/bpf/verifier.c check_helper_call sets
+    /// regs[BPF_REG_0].type = NOT_INIT, #222).
+    Uninit,
     /// An unknown scalar.
     UnknownScalar,
     /// An unknown u32 (zero-extended — get_prandom_u32 etc.).
@@ -66,7 +68,8 @@ pub(crate) fn spec_helper(id: i32) -> Option<&'static SpecHelper> {
             args: &[SpecArg::PtrToMap, SpecArg::PtrToStackInit { size: 0 }],
             ret: SpecRet::MapValueOrNull,
         }),
-        // map_update_elem(map, key, value, flags)
+        // map_update_elem(map, key, value, flags) → scalar
+        // (kernel RET_INTEGER, kernel/bpf/helpers.c, #222)
         2 => Some(&SpecHelper {
             args: &[
                 SpecArg::PtrToMap,
@@ -74,7 +77,7 @@ pub(crate) fn spec_helper(id: i32) -> Option<&'static SpecHelper> {
                 SpecArg::PtrToStackInit { size: 0 },
                 SpecArg::Scalar,
             ],
-            ret: SpecRet::Zero,
+            ret: SpecRet::UnknownScalar,
         }),
         // BPF_FUNC_map_delete_elem (3): map_delete(map, key) → scalar
         // (kernel RET_INTEGER; the key buffer's key_size bytes must be
@@ -122,14 +125,15 @@ pub(crate) fn spec_helper(id: i32) -> Option<&'static SpecHelper> {
             ret: SpecRet::MemOrNull,
         }),
         // ringbuf_submit / ringbuf_discard(mem, flags): releases the
-        // reference
+        // reference and returns void (kernel RET_VOID, #222)
         132 | 133 => Some(&SpecHelper {
             args: &[SpecArg::PtrToMem, SpecArg::Scalar],
-            ret: SpecRet::Zero,
+            ret: SpecRet::Uninit,
         }),
         // dynptr_from_mem(data, size, flags, ptr): initializes the
         // 16-byte dynptr at the stack pointer in arg4 (the slot
-        // becomes a dynptr marker)
+        // becomes a dynptr marker) and returns a scalar (kernel
+        // RET_INTEGER, #222)
         197 => Some(&SpecHelper {
             args: &[
                 SpecArg::PtrToMapValue,
@@ -137,7 +141,7 @@ pub(crate) fn spec_helper(id: i32) -> Option<&'static SpecHelper> {
                 SpecArg::Scalar,
                 SpecArg::PtrToDynptrW,
             ],
-            ret: SpecRet::Zero,
+            ret: SpecRet::UnknownScalar,
         }),
         // dynptr_read(dst, len, src_dynptr, offset, flags): the dst
         // buffer's `len` bytes are written by the helper (SP1/SP2:
@@ -150,7 +154,7 @@ pub(crate) fn spec_helper(id: i32) -> Option<&'static SpecHelper> {
                 SpecArg::Scalar,
                 SpecArg::Scalar,
             ],
-            ret: SpecRet::Zero,
+            ret: SpecRet::UnknownScalar,
         }),
         // dynptr_write(dst_dynptr, offset, src, len, flags)
         202 => Some(&SpecHelper {
@@ -161,7 +165,7 @@ pub(crate) fn spec_helper(id: i32) -> Option<&'static SpecHelper> {
                 SpecArg::Scalar,
                 SpecArg::Scalar,
             ],
-            ret: SpecRet::Zero,
+            ret: SpecRet::UnknownScalar,
         }),
         // dynptr_data(ptr, offset, len) → nullable referenced slice of
         // the dynptr
@@ -228,6 +232,21 @@ mod tests {
         assert!(!spec_known_helper(17));
         assert!(!spec_known_helper(0));
         assert!(!spec_known_helper(99));
+    }
+
+    #[test]
+    fn helper_returns_follow_the_kernel_ret_type() {
+        // #222: RET_INTEGER helpers (map_update_elem, dynptr_from_mem,
+        // dynptr_read, dynptr_write) return an unknown scalar, and the
+        // RET_VOID ringbuf_submit / ringbuf_discard leave R0 uninit.
+        for id in [2, 197, 201, 202] {
+            let proto = spec_helper(id).unwrap_or_else(|| panic!("helper {id}"));
+            assert_eq!(proto.ret, SpecRet::UnknownScalar, "helper {id}");
+        }
+        for id in [132, 133] {
+            let proto = spec_helper(id).unwrap_or_else(|| panic!("helper {id}"));
+            assert_eq!(proto.ret, SpecRet::Uninit, "helper {id}");
+        }
     }
 
     #[test]

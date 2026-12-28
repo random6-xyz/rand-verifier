@@ -256,7 +256,14 @@ impl ConcreteState {
         if self.curframe == 0 {
             return None;
         }
-        let ret = self.regs[0];
+        // A returned stack pointer is hidden from the caller (kernel
+        // hide_returned_stack_ptrs): the caller's R0 is uninitialized, so
+        // a caller that reads it fails like the kernel's "R0 !read_ok"
+        // (#228).
+        let ret = match self.regs[0] {
+            Some(ConcreteValue::StackPtr { .. }) => None,
+            other => other,
+        };
         self.curframe -= 1;
         let caller = self.saved[self.curframe as usize].take()?;
         self.ret_pc = caller.ret_pc;
@@ -1837,15 +1844,12 @@ pub(crate) fn run_concrete_with_maps(
         // exit"). Like the kernel (process_bpf_exit_full), a NESTED
         // exit runs no R0 init check — only the outermost exit
         // requires R0 (mseed-202608161-1098: subprog never writes R0,
-        // kernel accepts). prepare_func_exit still rejects returning
-        // the callee's own stack pointer ("cannot return stack pointer
-        // to the caller").
+        // kernel accepts). A returned stack pointer is not rejected either:
+        // hide_returned_stack_ptrs hides it from the caller, which
+        // `return_from_subprog` models as an uninitialized R0 (#228).
         let is_exit = matches!(insn, BpfInsn::Exit | BpfInsn::UnwindExit);
         if is_exit {
             if state.curframe > 0 {
-                if matches!(state.regs[0], Some(ConcreteValue::StackPtr { .. })) {
-                    return Err(ConcreteFailure::PointerArithmetic { pc, reg: 0 });
-                }
                 let return_pc = state.ret_pc;
                 let mut returned = state;
                 returned.return_from_subprog();
@@ -2333,7 +2337,7 @@ fn concrete_call(
         .into_iter()
         .map(|seed| {
             let mut next = base;
-            next.regs[0] = Some(seed);
+            next.regs[0] = seed;
             (pc + 1, next)
         })
         .collect())
@@ -2453,9 +2457,18 @@ fn concrete_map_call(
                 }
                 mem.write((fd, index, 0), info.value_size as usize, value);
             }
-            let mut next = base_state;
-            next.regs[0] = Some(ConcreteValue::Scalar(0));
-            Ok(vec![(pc + 1, next)])
+            // map_update_elem: RET_INTEGER (it can fail), so the
+            // default unknown-scalar seeds (#222)
+            let helper = helper_prototype(imm).expect("map_update_elem is in the helper table");
+            let seeds = helper_return_seeds(pc, imm, helper.return_type, state.nr_cpu_ids)?;
+            Ok(seeds
+                .into_iter()
+                .map(|seed| {
+                    let mut next = base_state;
+                    next.regs[0] = seed;
+                    (pc + 1, next)
+                })
+                .collect())
         }
         // map_delete_elem: RET_INTEGER, modeled as the default
         // unknown-scalar seeds
@@ -2466,7 +2479,7 @@ fn concrete_map_call(
                 .into_iter()
                 .map(|seed| {
                     let mut next = base_state;
-                    next.regs[0] = Some(seed);
+                    next.regs[0] = seed;
                     (pc + 1, next)
                 })
                 .collect())
@@ -2593,7 +2606,8 @@ fn concrete_map_access(
 /// The return seeds for a helper call, derived from the abstract return
 /// type: a constant return gets exactly the constant, an unknown scalar
 /// gets the default boundary seeds (always covered by the abstract full
-/// range), and the CPU id helper (helper 8) gets seeds inside its
+/// range), a RET_VOID helper leaves R0 uninitialized (a single `None`
+/// seed, #222), and the CPU id helper (helper 8) gets seeds inside its
 /// `[0, nr_cpu_ids - 1]` range (#203). Seed selection for other narrow
 /// scalar ranges is a follow-up.
 fn helper_return_seeds(
@@ -2601,15 +2615,18 @@ fn helper_return_seeds(
     imm: i32,
     return_type: HelperReturn,
     nr_cpu_ids: u32,
-) -> Result<Vec<ConcreteValue>, ConcreteFailure> {
+) -> Result<Vec<Option<ConcreteValue>>, ConcreteFailure> {
     match return_type {
         HelperReturn::Fixed(RegState::Scalar(bounds)) if bounds.is_constant() => {
-            Ok(vec![ConcreteValue::Scalar(bounds.smin as u64)])
+            Ok(vec![Some(ConcreteValue::Scalar(bounds.smin as u64))])
         }
-        HelperReturn::Fixed(RegState::Scalar(_)) => Ok(vec![0, 1, u64::MAX]
+        HelperReturn::Fixed(RegState::Scalar(_)) => Ok([0, 1, u64::MAX]
             .into_iter()
-            .map(ConcreteValue::Scalar)
+            .map(|v| Some(ConcreteValue::Scalar(v)))
             .collect()),
+        // RET_VOID (ringbuf_submit / ringbuf_discard): R0 is
+        // uninitialized after the call (#222)
+        HelperReturn::Uninit => Ok(vec![None]),
         // bpf_get_smp_processor_id: [0, nr_cpu_ids - 1] (kernel
         // reg_set_urange64). With one CPU the single seed is 0, which
         // makes an `if r0 == 0` branch statically taken (#203).
@@ -2622,12 +2639,15 @@ fn helper_return_seeds(
             if max >= 2 {
                 seeds.push(max);
             }
-            Ok(seeds.into_iter().map(ConcreteValue::Scalar).collect())
+            Ok(seeds
+                .into_iter()
+                .map(|v| Some(ConcreteValue::Scalar(v)))
+                .collect())
         }
         // acquire results: a concrete buffer address (NULL is the
         // scalar 0, matching the abstract null refinement, #101)
         HelperReturn::Fixed(RegState::PtrToMemOrNull { .. } | RegState::PtrToMem { .. }) => {
-            Ok(vec![ConcreteValue::MemPtr(0x5000)])
+            Ok(vec![Some(ConcreteValue::MemPtr(0x5000))])
         }
         // pointer returns have no concrete address class yet; reaching
         // this is a model gap, not a fake value
@@ -5094,5 +5114,59 @@ mod unwind_tests {
             "{err:?}"
         );
         assert!(err.to_string().contains("ctx store of unmodeled field"));
+    }
+}
+
+#[cfg(test)]
+mod fp_in_r0_tests {
+    use super::*;
+    use crate::insn::BpfInsn;
+
+    /// Issue #228: `fp_in_r0` — `r1 = 0; call sub (+2); r0 = 0; exit;
+    /// sub: r0 = r10; exit`. The kernel ACCEPTs it: hide_returned_stack_ptrs
+    /// hides the returned stack pointer, so the caller overwriting R0 is
+    /// legal and the run must reach the main exit.
+    #[test]
+    fn returned_stack_pointer_overwritten_by_the_caller_runs_clean() {
+        let program = vec![
+            BpfInsn::MovImm { dst: 1, imm: 0 },  // pc 0
+            BpfInsn::CallSub { offset: 2 },      // pc 1 -> pc 4
+            BpfInsn::MovImm { dst: 0, imm: 0 },  // pc 2: overwrite R0
+            BpfInsn::Exit,                       // pc 3
+            BpfInsn::MovReg { dst: 0, src: 10 }, // pc 4: leave R10 in R0
+            BpfInsn::Exit,                       // pc 5
+        ];
+        let subprogs = crate::cfg::add_subprog(&program).unwrap();
+        let heads = crate::cfg::check_cfg(&program, &subprogs).unwrap();
+        let run = run_concrete(&program, &heads).unwrap();
+        assert_eq!(run.outcomes.len(), 1);
+        assert_eq!(run.outcomes[0].pc, 3);
+        assert_eq!(
+            run.outcomes[0].state.regs[0],
+            Some(ConcreteValue::Scalar(0))
+        );
+    }
+
+    /// Issue #228: `fp_in_r0_bad` — the caller reads R0 after the call.
+    /// Kernel: REJECT "the caller cannot read the stack pointer in R0" /
+    /// "R0 !read_ok".
+    #[test]
+    fn caller_reading_the_returned_stack_pointer_is_an_uninitialized_read() {
+        let program = vec![
+            BpfInsn::MovImm { dst: 1, imm: 0 },  // pc 0
+            BpfInsn::CallSub { offset: 3 },      // pc 1 -> pc 5
+            BpfInsn::MovReg { dst: 0, src: 0 },  // pc 2: read the hidden R0
+            BpfInsn::MovImm { dst: 0, imm: 0 },  // pc 3
+            BpfInsn::Exit,                       // pc 4
+            BpfInsn::MovReg { dst: 0, src: 10 }, // pc 5: leave R10 in R0
+            BpfInsn::Exit,                       // pc 6
+        ];
+        let subprogs = crate::cfg::add_subprog(&program).unwrap();
+        let heads = crate::cfg::check_cfg(&program, &subprogs).unwrap();
+        let err = run_concrete(&program, &heads).unwrap_err();
+        assert!(
+            matches!(err, ConcreteFailure::UninitializedRead { pc: 2, reg: 0 }),
+            "{err:?}"
+        );
     }
 }

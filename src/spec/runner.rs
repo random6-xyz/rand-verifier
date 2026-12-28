@@ -1335,10 +1335,14 @@ impl<'a> SpecRunner<'a> {
                 BpfInsn::Exit | BpfInsn::UnwindExit => {
                     let unwinds = matches!(*insn, BpfInsn::UnwindExit);
                     if caller_exists(state.saved) {
-                        let return_value = state.cur.regs[0];
-                        if matches!(return_value, SpecValue::PtrToStack { .. }) {
-                            return self.failure(pc, "cannot return stack pointer to the caller");
-                        }
+                        // A returned stack pointer is hidden from the caller
+                        // (kernel hide_returned_stack_ptrs): the caller's R0
+                        // becomes not-init, so a caller that reads it fails
+                        // like the kernel's "R0 !read_ok" (#228).
+                        let return_value = match state.cur.regs[0] {
+                            SpecValue::PtrToStack { .. } => SpecValue::Uninit,
+                            other => other,
+                        };
                         let return_pc = state.cur.ret_pc;
                         let mut caller = pop_frame(&mut state.saved).unwrap();
                         caller.regs[0] = return_value;
@@ -1794,7 +1798,7 @@ impl<'a> SpecRunner<'a> {
             return Err(self.failure(pc, format!("release of unacquired reference id={ref_id}")));
         }
         match proto.ret {
-            SpecRet::Zero => state.set_reg(0, SpecValue::const_scalar(0)),
+            SpecRet::Uninit => state.set_reg(0, SpecValue::Uninit),
             SpecRet::UnknownScalar => state.set_reg(0, SpecValue::unknown_scalar()),
             SpecRet::UnknownU32 => {
                 state.set_reg(0, SpecValue::scalar_range(0, u32::MAX as u64));
@@ -4192,5 +4196,46 @@ mod tests {
                 SpecVerdict::Reject(_)
             ));
         }
+    }
+
+    /// Issue #228: `fp_in_r0` — `r1 = 0; call sub (+2); r0 = 0; exit;
+    /// sub: r0 = r10; exit`. The kernel ACCEPTs it: hide_returned_stack_ptrs
+    /// hides the returned stack pointer from the caller.
+    #[test]
+    fn spec_hides_a_returned_stack_pointer_from_the_caller() {
+        let insns = [
+            insn_bytes(opcode::MOV_IMM, 1, 0, 0, 0),
+            insn_bytes(opcode::CALL, 0, 1, 0, 2),
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+            insn_bytes(opcode::MOV_REG, 0, 10, 0, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+        ];
+        assert!(
+            matches!(run(&insns), SpecVerdict::Accept),
+            "{:?}",
+            run(&insns)
+        );
+    }
+
+    /// Issue #228: `fp_in_r0_bad` — the caller reads R0 after the call.
+    /// Kernel: REJECT "the caller cannot read the stack pointer in R0" /
+    /// "R0 !read_ok".
+    #[test]
+    fn spec_caller_reading_the_returned_stack_pointer_is_rejected() {
+        let insns = [
+            insn_bytes(opcode::MOV_IMM, 1, 0, 0, 0),
+            insn_bytes(opcode::CALL, 0, 1, 0, 3),
+            insn_bytes(opcode::MOV_REG, 0, 0, 0, 0),
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+            insn_bytes(opcode::MOV_REG, 0, 10, 0, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+        ];
+        assert!(
+            reject_contains(&insns, "r0 is uninitialized"),
+            "{:?}",
+            run(&insns)
+        );
     }
 }

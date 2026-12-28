@@ -8278,8 +8278,10 @@ mod tests {
 
     #[test]
     fn step_call_map_update_ok() {
-        // map_update(map, key, value, flags): all four args validated,
-        // returns 0 on success
+        // map_update(map, key, value, flags): all four args validated;
+        // the kernel declares RET_INTEGER (it can fail with -EINVAL /
+        // -ENOMEM), so R0 is an unknown scalar, not the constant 0
+        // (#222)
         let mut state = VerifierState::initial();
         state.regs[1] = RegState::PtrToMap {
             key_size: 4,
@@ -8292,7 +8294,7 @@ mod tests {
         spill_full(&mut state, 0, RegState::Scalar(ScalarBounds::constant(0)));
         spill_full(&mut state, 1, RegState::Scalar(ScalarBounds::constant(0)));
         let next = step(0, &state, &BpfInsn::Call { imm: 2 }).unwrap();
-        assert_eq!(next.regs[0], RegState::Scalar(ScalarBounds::constant(0)));
+        assert_eq!(next.regs[0], RegState::Scalar(ScalarBounds::unknown()));
     }
 
     #[test]
@@ -8910,7 +8912,8 @@ mod ref_tracking_tests {
         s.regs[2] = RegState::Scalar(ScalarBounds::constant(0));
         let next = step(0, &s, &BpfInsn::Call { imm: 132 }).unwrap();
         assert_eq!(next.refs_cnt, 0);
-        assert_eq!(next.regs[0], RegState::Scalar(ScalarBounds::constant(0)));
+        // ringbuf_submit is RET_VOID in the kernel: R0 stays uninit (#222)
+        assert_eq!(next.regs[0], RegState::Uninit);
     }
 
     #[test]
@@ -9108,7 +9111,8 @@ mod dynptr_kfunc_tests {
                 .all(|b| *b == StackByte::Dynptr)
         );
         assert_eq!(next.stack.dynptr[3], Some(DynptrState { size: 8, id: 1 }));
-        assert_eq!(next.regs[0], RegState::Scalar(ScalarBounds::constant(0)));
+        // dynptr_from_mem is RET_INTEGER: R0 is an unknown scalar (#222)
+        assert_eq!(next.regs[0], RegState::Scalar(ScalarBounds::unknown()));
     }
 
     #[test]
