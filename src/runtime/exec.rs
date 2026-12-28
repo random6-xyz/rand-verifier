@@ -875,7 +875,10 @@ impl Exec<'_> {
                 origin,
             ));
         }
-        if off.rem_euclid(size as i64) != 0 {
+        // An empty range has no alignment to check (`rem_euclid(0)` would
+        // panic). No load/store instruction reaches here with size 0, but
+        // keep this range helper total for empty ranges (#225).
+        if size != 0 && off.rem_euclid(size as i64) != 0 {
             let class = if is_write { GapClass::G1 } else { GapClass::G2 };
             return Err(self.viol(
                 pc,
@@ -894,6 +897,17 @@ impl Exec<'_> {
         Ok((off + self.cfg.stack_limit as i64) as usize)
     }
 
+    /// First and last 8-byte stack slot overlapped by the byte range
+    /// `[b, b + size)`. A zero-length range covers no byte, so it overlaps no
+    /// slot; returning `None` keeps `b + size - 1` from underflowing when
+    /// `size == 0` (#225).
+    fn stack_slot_range(b: usize, size: usize) -> Option<(usize, usize)> {
+        if size == 0 {
+            return None;
+        }
+        Some((b / 8, (b + size - 1) / 8))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn stack_store(
         &mut self,
@@ -906,8 +920,10 @@ impl Exec<'_> {
         origin: Origin,
     ) -> R<()> {
         let b = self.stack_range(pc, insn, frame, off, size, true, origin)?;
-        let first = b / 8;
-        let last = (b + size - 1) / 8;
+        // An empty store writes nothing; skip the slot math entirely (#225).
+        let Some((first, last)) = Self::stack_slot_range(b, size) else {
+            return Ok(());
+        };
         // unprivileged: a partial write over a slot holding a spilled pointer
         // is rejected (`check_stack_write_fixed_off`); privileged permits it
         // and the slot loses pointer provenance.
@@ -1055,6 +1071,15 @@ impl Exec<'_> {
         origin: Origin,
     ) -> R<RtValue> {
         let b = self.stack_range(pc, insn, frame, off, size, false, origin)?;
+        // An empty load reads no byte; yield a defined zero scalar without
+        // touching the slot arithmetic (#225).
+        let Some((first, last)) = Self::stack_slot_range(b, size) else {
+            return Ok(RtValue::Scalar {
+                bits: 0,
+                defined: true,
+                origin: Origin::Stack,
+            });
+        };
         let frame_mem = &self.frames[frame as usize];
         if let Some(i) = (b..b + size).find(|&i| !frame_mem.defined[i]) {
             // privileged loaders allow uninitialized stack reads
@@ -1087,8 +1112,6 @@ impl Exec<'_> {
         // kernel takes the variable-offset stack read path under allow_ptr_leaks
         // (`check_stack_read_fixed_off` caller: "a part of a pointer is a
         // number") and yields an unknown scalar; unprivileged rejects it.
-        let first = b / 8;
-        let last = (b + size - 1) / 8;
         if !self.cfg.privileged && (first..=last).any(|slot| frame_mem.slot_ptrs[slot].is_some()) {
             return Err(self.viol(
                 pc,
@@ -1164,6 +1187,13 @@ impl Exec<'_> {
         if (frame as usize) >= self.frames.len() {
             return Err(self.unsupported(pc, format!("{what}: stack pointer to inactive frame")));
         }
+        // A zero-length read consumes no stack byte, so the byte loop below is
+        // empty and the uninitialized-byte check never fires — matching the
+        // kernel's `check_stack_range_initialized` empty-range walk. The
+        // bounds check above still runs (#225).
+        if size == 0 {
+            return Ok(Vec::new());
+        }
         let b = (offset + self.cfg.stack_limit as i64) as usize;
         let frame_mem = &self.frames[frame as usize];
         for i in b..b + size {
@@ -1234,14 +1264,25 @@ impl Exec<'_> {
         if (frame as usize) >= self.frames.len() {
             return Err(self.unsupported(pc, "helper write to inactive frame"));
         }
+        // A zero-length helper write stores nothing, so it must leave every
+        // stack slot alone. The kernel's `check_stack_range_initialized`
+        // walks `for (i = min_off; i < max_off + access_size; i++)`
+        // (kernel/bpf/verifier.c:8345), an empty range when
+        // `access_size == 0`: no slot is clobbered to STACK_MISC, no
+        // spilled pointer is scrubbed and no dynptr slot is destroyed. The
+        // bounds check above still runs, matching
+        // `check_stack_access_within_bounds` (off 0 is rejected even for a
+        // zero-size access). `stack_slot_range` returns `None` for the empty
+        // byte range, so `b + len - 1` never underflows at `b == 0` (#225).
         let b = (offset + self.cfg.stack_limit as i64) as usize;
+        let Some((first, last)) = Self::stack_slot_range(b, bytes.len()) else {
+            return Ok(());
+        };
         let frame_mem = &mut self.frames[frame as usize];
         frame_mem.bytes[b..b + bytes.len()].copy_from_slice(bytes);
         for d in &mut frame_mem.defined[b..b + bytes.len()] {
             *d = true;
         }
-        let first = b / 8;
-        let last = (b + bytes.len() - 1) / 8;
         for slot in first..=last {
             frame_mem.slot_ptrs[slot] = None;
         }
@@ -1344,7 +1385,11 @@ impl Exec<'_> {
             ));
         }
         let map_off = base_off + total;
-        if matches!(ptr.region, PtrRegion::MapValue { .. }) && map_off.rem_euclid(size as i64) != 0
+        // `rem_euclid(0)` would panic; an empty access has no alignment to
+        // check (no load/store instruction reaches here with size 0, #225).
+        if size != 0
+            && matches!(ptr.region, PtrRegion::MapValue { .. })
+            && map_off.rem_euclid(size as i64) != 0
         {
             let class = if is_write { GapClass::G1 } else { GapClass::G2 };
             return Err(self.viol(
@@ -4200,6 +4245,12 @@ impl Exec<'_> {
     /// `destroy_if_dynptr_stack_slot` (`kernel/bpf/verifier.c`): any stack
     /// write over a dynptr slot ends the dynptr's life.
     fn invalidate_dynptrs_in_stack_range(&mut self, frame: u8, start: usize, size: usize) {
+        // An empty range covers no byte, so it cannot overlap a dynptr slot.
+        // Without this guard `slot_start < end && slot_end > start` matches
+        // any 16-byte dynptr that merely straddles `start` (#225).
+        if size == 0 {
+            return;
+        }
         let limit = self.cfg.stack_limit as i64;
         let end = start + size;
         let keys: Vec<DynptrKey> = self
@@ -5713,6 +5764,290 @@ mod tests {
         let out = run(&prog, &cfg, &base(&cfg));
         assert!(matches!(out.status, RuntimeStatus::Clean));
         assert_eq!(out.trace.retval, Some(E2BIG));
+    }
+
+    // ── zero-length helper memory accesses (#225) ─────────────────────────
+
+    /// `dynptr_from_mem(map value fd1, 8, 0, r10-16)` followed by the
+    /// zero-length-sensitive `bpf_dynptr_read` (`ARG_MEM_SIZE_OR_ZERO`,
+    /// so `len = 0` is kernel-accepted).
+    fn dynptr_read_at_prog(dst_off: i32, len: i32) -> Vec<BpfInsn> {
+        vec![
+            map_value(1, 0),
+            BpfInsn::MovImm { dst: 2, imm: 8 },
+            BpfInsn::MovImm { dst: 3, imm: 0 },
+            BpfInsn::MovReg { dst: 4, src: 10 },
+            BpfInsn::AddImm { dst: 4, imm: -16 },
+            call(197),
+            BpfInsn::MovReg { dst: 1, src: 10 },
+            BpfInsn::AddImm {
+                dst: 1,
+                imm: dst_off,
+            },
+            BpfInsn::MovImm { dst: 2, imm: len },
+            BpfInsn::MovReg { dst: 3, src: 10 },
+            BpfInsn::AddImm { dst: 3, imm: -16 },
+            BpfInsn::MovImm { dst: 4, imm: 0 },
+            BpfInsn::MovImm { dst: 5, imm: 0 },
+            call(201),
+            exit(),
+        ]
+    }
+
+    /// The same shape for `bpf_dynptr_write`: the *source* buffer is the
+    /// stack pointer under test.
+    fn dynptr_write_from_prog(src_off: i32, len: i32) -> Vec<BpfInsn> {
+        vec![
+            map_value(1, 0),
+            BpfInsn::MovImm { dst: 2, imm: 8 },
+            BpfInsn::MovImm { dst: 3, imm: 0 },
+            BpfInsn::MovReg { dst: 4, src: 10 },
+            BpfInsn::AddImm { dst: 4, imm: -16 },
+            call(197),
+            BpfInsn::MovReg { dst: 1, src: 10 },
+            BpfInsn::AddImm { dst: 1, imm: -16 },
+            BpfInsn::MovImm { dst: 2, imm: 0 },
+            BpfInsn::MovReg { dst: 3, src: 10 },
+            BpfInsn::AddImm {
+                dst: 3,
+                imm: src_off,
+            },
+            BpfInsn::MovImm { dst: 4, imm: len },
+            BpfInsn::MovImm { dst: 5, imm: 0 },
+            call(202),
+            exit(),
+        ]
+    }
+
+    /// The issue #225 reproducer: `bpf_dynptr_read(dst = r10 - stack_limit,
+    /// len = 0)`. `b + len - 1` underflowed at `b == 0` and panicked on
+    /// the slot index. The kernel accepts the call and touches no byte.
+    #[test]
+    fn zero_length_dynptr_read_at_the_frame_bottom_is_clean() {
+        let cfg = helper_cfg();
+        let prog = dynptr_read_at_prog(-(cfg.stack_limit as i32), 0);
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        assert_eq!(out.trace.retval, Some(0));
+    }
+
+    /// A zero-length `bpf_dynptr_write` whose source is the frame bottom is
+    /// equally clean.
+    #[test]
+    fn zero_length_dynptr_write_from_the_frame_bottom_is_clean() {
+        let cfg = helper_cfg();
+        let prog = dynptr_write_from_prog(-(cfg.stack_limit as i32), 0);
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        assert_eq!(out.trace.retval, Some(0));
+    }
+
+    /// A zero-length access still has to name a byte inside the frame: the
+    /// kernel's `check_stack_slot_within_bounds` rejects `off >= 0` before
+    /// it ever looks at the size, so `r10 + 0` is a violation even with
+    /// `len = 0`.
+    #[test]
+    fn zero_length_stack_access_still_needs_an_in_frame_pointer() {
+        let cfg = helper_cfg();
+        let prog = dynptr_read_at_prog(0, 0);
+        let out = run(&prog, &cfg, &base(&cfg));
+        let v = violation(&out);
+        assert_eq!(v.class, GapClass::G1);
+        assert!(v.detail.contains("outside the stack frame"), "{}", v.detail);
+
+        let prog = dynptr_write_from_prog(0, 0);
+        let out = run(&prog, &cfg, &base(&cfg));
+        let v = violation(&out);
+        assert_eq!(v.class, GapClass::G2);
+        assert!(v.detail.contains("outside the stack frame"), "{}", v.detail);
+    }
+
+    /// A zero-length helper write at a non-8-byte-aligned offset must not
+    /// clear the spill provenance of the slot it points into: the partial
+    /// store afterwards is still rejected (kernel REJECT, G3).
+    #[test]
+    fn zero_length_write_keeps_spilled_pointer_provenance() {
+        let cfg = helper_cfg();
+        let prog = vec![
+            BpfInsn::MovReg { dst: 6, src: 1 }, // 0: r6 = ctx
+            BpfInsn::StMem {
+                src: 6,
+                base: 10,
+                offset: -64,
+                size: MemSize::DW,
+            }, // 1: spill ctx into r10-64
+            map_value(1, 0),                    // 2
+            BpfInsn::MovImm { dst: 2, imm: 8 },
+            BpfInsn::MovImm { dst: 3, imm: 0 },
+            BpfInsn::MovReg { dst: 4, src: 10 },
+            BpfInsn::AddImm { dst: 4, imm: -16 },
+            call(197), // 7: dynptr over the map value
+            BpfInsn::MovReg { dst: 1, src: 10 },
+            BpfInsn::AddImm { dst: 1, imm: -60 }, // 9: dst inside the r10-64 slot
+            BpfInsn::MovImm { dst: 2, imm: 0 },   // 10: len = 0
+            BpfInsn::MovReg { dst: 3, src: 10 },
+            BpfInsn::AddImm { dst: 3, imm: -16 },
+            BpfInsn::MovImm { dst: 4, imm: 0 },
+            BpfInsn::MovImm { dst: 5, imm: 0 },
+            call(201), // 15: zero-length dynptr_read
+            BpfInsn::StMem {
+                src: 0,
+                base: 10,
+                offset: -64,
+                size: MemSize::W,
+            }, // 16: partial store over the spilled pointer
+            BpfInsn::LdMem {
+                dst: 7,
+                base: 10,
+                offset: -64,
+                size: MemSize::DW,
+                sign_extend: false,
+            }, // 17: 8-byte reload keeps the slot live across the calls
+            exit(),    // 18
+        ];
+        let out = run(&prog, &cfg, &base(&cfg));
+        let v = violation(&out);
+        assert_eq!(v.class, GapClass::G3);
+        assert!(
+            v.detail
+                .contains("partial store corrupts a spilled pointer slot"),
+            "{}",
+            v.detail
+        );
+    }
+
+    /// A zero-length helper write must not destroy a dynptr whose 16-byte
+    /// slot merely straddles the write offset: the following 8-byte read
+    /// still succeeds.
+    #[test]
+    fn zero_length_write_does_not_invalidate_a_straddling_dynptr() {
+        let cfg = helper_cfg();
+        let prog = vec![
+            map_value(1, 0),
+            BpfInsn::MovImm { dst: 2, imm: 8 },
+            BpfInsn::MovImm { dst: 3, imm: 0 },
+            BpfInsn::MovReg { dst: 4, src: 10 },
+            BpfInsn::AddImm { dst: 4, imm: -16 },
+            call(197), // 5: dynptr in the 16-byte slot r10-16..r10
+            BpfInsn::MovReg { dst: 1, src: 10 },
+            BpfInsn::AddImm { dst: 1, imm: -8 }, // 7: r10-8 is inside that slot
+            BpfInsn::MovImm { dst: 2, imm: 0 },  // 8: len = 0
+            BpfInsn::MovReg { dst: 3, src: 10 },
+            BpfInsn::AddImm { dst: 3, imm: -16 },
+            BpfInsn::MovImm { dst: 4, imm: 0 },
+            BpfInsn::MovImm { dst: 5, imm: 0 },
+            call(201), // 13: zero-length read
+            BpfInsn::MovReg { dst: 1, src: 10 },
+            BpfInsn::AddImm { dst: 1, imm: -32 }, // 15: a real 8-byte read
+            BpfInsn::MovImm { dst: 2, imm: 8 },
+            BpfInsn::MovReg { dst: 3, src: 10 },
+            BpfInsn::AddImm { dst: 3, imm: -16 },
+            BpfInsn::MovImm { dst: 4, imm: 0 },
+            BpfInsn::MovImm { dst: 5, imm: 0 },
+            call(201), // 21
+            exit(),    // 22
+        ];
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        assert_eq!(out.trace.retval, Some(0));
+    }
+
+    /// The nonzero paths keep their old behaviour: a helper write over a
+    /// dynptr slot ends that dynptr's life, and a helper write over a
+    /// spilled-pointer slot drops its provenance.
+    #[test]
+    fn nonzero_write_still_invalidates_dynptr_and_clears_provenance() {
+        let cfg = helper_cfg();
+        // 8-byte write over the dynptr slot r10-16..r10 (dst = r10 - 8
+        // covers the upper half) -> the dynptr dies, so the next read no
+        // longer sees an initialized dynptr (G4, matching a verifier reject).
+        let prog = vec![
+            map_value(1, 0),
+            BpfInsn::MovImm { dst: 2, imm: 8 },
+            BpfInsn::MovImm { dst: 3, imm: 0 },
+            BpfInsn::MovReg { dst: 4, src: 10 },
+            BpfInsn::AddImm { dst: 4, imm: -16 },
+            call(197), // 5
+            BpfInsn::MovReg { dst: 1, src: 10 },
+            BpfInsn::AddImm { dst: 1, imm: -8 }, // 7: dst = r10 - 8
+            BpfInsn::MovImm { dst: 2, imm: 8 },  // 8: len = 8
+            BpfInsn::MovReg { dst: 3, src: 10 },
+            BpfInsn::AddImm { dst: 3, imm: -16 },
+            BpfInsn::MovImm { dst: 4, imm: 0 },
+            BpfInsn::MovImm { dst: 5, imm: 0 },
+            call(201), // 13: nonzero read over the dynptr slot
+            BpfInsn::MovReg { dst: 1, src: 10 },
+            BpfInsn::AddImm { dst: 1, imm: -32 },
+            BpfInsn::MovImm { dst: 2, imm: 8 },
+            BpfInsn::MovReg { dst: 3, src: 10 },
+            BpfInsn::AddImm { dst: 3, imm: -16 },
+            BpfInsn::MovImm { dst: 4, imm: 0 },
+            BpfInsn::MovImm { dst: 5, imm: 0 },
+            call(201), // 21: the destroyed dynptr is not usable
+            exit(),
+        ];
+        let out = run(&prog, &cfg, &base(&cfg));
+        let v = violation(&out);
+        assert_eq!(v.class, GapClass::G4);
+        assert_eq!(v.pc, 21);
+
+        // An 8-byte helper write over the spilled-pointer slot r10-64
+        // clears its provenance, so the partial store afterwards is accepted.
+        let prog = vec![
+            BpfInsn::MovReg { dst: 6, src: 1 }, // 0: r6 = ctx
+            BpfInsn::StMem {
+                src: 6,
+                base: 10,
+                offset: -64,
+                size: MemSize::DW,
+            }, // 1: spill ctx into r10-64
+            map_value(1, 0),                    // 2
+            BpfInsn::MovImm { dst: 2, imm: 8 },
+            BpfInsn::MovImm { dst: 3, imm: 0 },
+            BpfInsn::MovReg { dst: 4, src: 10 },
+            BpfInsn::AddImm { dst: 4, imm: -16 },
+            call(197), // 7
+            BpfInsn::MovReg { dst: 1, src: 10 },
+            BpfInsn::AddImm { dst: 1, imm: -64 }, // 9: dst = r10 - 64
+            BpfInsn::MovImm { dst: 2, imm: 8 },   // 10: len = 8
+            BpfInsn::MovReg { dst: 3, src: 10 },
+            BpfInsn::AddImm { dst: 3, imm: -16 },
+            BpfInsn::MovImm { dst: 4, imm: 0 },
+            BpfInsn::MovImm { dst: 5, imm: 0 },
+            call(201), // 15: writes 8 bytes over the spilled pointer
+            BpfInsn::StMem {
+                src: 0,
+                base: 10,
+                offset: -64,
+                size: MemSize::W,
+            }, // 16: partial store
+            BpfInsn::LdMem {
+                dst: 7,
+                base: 10,
+                offset: -64,
+                size: MemSize::DW,
+                sign_extend: false,
+            }, // 17
+            exit(),    // 18
+        ];
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
     }
 
     fn dynptr_data_slice_prog() -> Vec<BpfInsn> {
