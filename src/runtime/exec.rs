@@ -56,9 +56,25 @@ const MAX_REGISTER_OBSERVATIONS: usize = 64;
 const EINVAL: u64 = -22i64 as u64;
 const E2BIG: u64 = -7i64 as u64;
 
-/// Modelled ring buffer capacity: reservations above it fail like a full
-/// ring. The runtime does not know the map's real ring size.
+/// Upper bound on a modelled ring buffer's capacity and on a single
+/// reservation (#227). The kernel's `RINGBUF_MAX_RECORD_SZ` is `UINT_MAX/4`;
+/// the model caps both so map metadata cannot make it allocate unbounded
+/// memory.
 const RINGBUF_MODEL_CAPACITY: u64 = 1 << 20;
+
+/// `BPF_RINGBUF_HDR_SZ` (`kernel/bpf/ringbuf.c`): every reservation carries an
+/// 8-byte header that counts towards the ring's occupancy.
+const RINGBUF_HDR_SZ: u64 = 8;
+
+/// `PAGE_SIZE`: the kernel only accepts ring buffers that are a power of two
+/// and page aligned (`ringbuf_map_alloc`), so the model never goes below a
+/// page.
+const RINGBUF_MIN_CAPACITY: u64 = 4096;
+
+/// Per-execution cap on the bytes retained by live ring buffer reservations
+/// (#227). Reaching it is a model limitation (`Unsupported`), not a program
+/// violation.
+const MAX_RINGBUF_RETAINED_BYTES: usize = 8 << 20;
 
 /// `DYNPTR_MAX_SIZE` (`kernel/bpf/helpers.c`): the upper 8 bits of the
 /// dynptr size are reserved.
@@ -138,6 +154,11 @@ struct RingSlice {
     bytes: Vec<u8>,
     defined: Vec<bool>,
     released: bool,
+    /// Ring map fd this reservation was made on.
+    map_fd: u32,
+    /// Ring bytes the reservation occupies
+    /// (`round_up(size + BPF_RINGBUF_HDR_SZ, 8)`); released with the slice.
+    reserved: usize,
 }
 
 /// A dynptr over a local memory range. `valid == false` records the empty
@@ -197,6 +218,8 @@ struct Memory {
     /// `MAX_EXEC_MAP_BYTES` (#226).
     cell_bytes: usize,
     ring: Vec<RingSlice>,
+    /// Occupied bytes per ring map fd (live reservations only, #227).
+    ring_occupied: HashMap<u32, usize>,
     dynptrs: HashMap<DynptrKey, DynptrSlot>,
     /// Slices issued from each dynptr slot (invalidated with the slot).
     dynptr_slices: HashMap<DynptrKey, Vec<SliceKey>>,
@@ -214,6 +237,7 @@ impl Memory {
             cells: BTreeMap::new(),
             cell_bytes: 0,
             ring: Vec::new(),
+            ring_occupied: HashMap::new(),
             dynptrs: HashMap::new(),
             dynptr_slices: HashMap::new(),
             invalid_slices: HashSet::new(),
@@ -410,6 +434,17 @@ fn next_ordinal(map: &mut HashMap<u32, u32>, pc: u32) -> u32 {
     let ordinal = *entry;
     *entry += 1;
     ordinal
+}
+
+/// Modelled capacity of a ring buffer map: for `BPF_MAP_TYPE_RINGBUF`
+/// `max_entries` is the ring size in bytes. The kernel rejects ring buffers
+/// that are not a power of two and not page aligned (`ringbuf_map_alloc`), so
+/// the model rounds up to the next power of two, never below a page, and caps
+/// the result at `RINGBUF_MODEL_CAPACITY` (#227).
+fn ringbuf_capacity(info: &MapInfo) -> u64 {
+    (info.max_entries as u64)
+        .next_power_of_two()
+        .clamp(RINGBUF_MIN_CAPACITY, RINGBUF_MODEL_CAPACITY)
 }
 
 fn ptr_region_kind(region: PtrRegion) -> &'static str {
@@ -3894,17 +3929,39 @@ impl Exec<'_> {
             let result = sym.ringbuf_reserve_result(d, size, size_sym.as_ref(), nonzero_bits);
             self.call_sym = Some(result);
         }
-        // Size 0 is a legal (empty) reservation; only a full ring (modeled
-        // by a fixed capacity) or explicit failure yields NULL.
+        // Size 0 is a legal (empty) reservation; only an explicit failure, a
+        // size above the model cap or a full ring yields NULL.
         if decision & 1 != 0 || flags != 0 || size > RINGBUF_MODEL_CAPACITY {
             return Ok(RtValue::scalar(0, Origin::Helper { id: 131, pc }));
         }
+        // `__bpf_ringbuf_reserve` charges `round_up(size + hdr, 8)` bytes
+        // against the ring and fails when that exceeds `rb->mask`
+        // (`bpf_ringbuf_has_space`: `new_prod_pos - cons_pos > rb->mask`), so
+        // one byte of the ring always stays free (#227).
+        let reserved = (size + RINGBUF_HDR_SZ).next_multiple_of(8) as usize;
+        let capacity = ringbuf_capacity(&info) as usize;
+        let occupied = self.mem.ring_occupied.get(&fd).copied().unwrap_or(0);
+        if occupied + reserved > capacity - 1 {
+            // A full ring returns NULL; keep the symbolic result in sync.
+            self.call_sym = self.sym_const(0);
+            return Ok(RtValue::scalar(0, Origin::Helper { id: 131, pc }));
+        }
+        let retained: usize = self.mem.ring_occupied.values().sum();
+        if retained + reserved > MAX_RINGBUF_RETAINED_BYTES {
+            return Err(self.unsupported(
+                pc,
+                format!("ringbuf reservations retain more than {MAX_RINGBUF_RETAINED_BYTES} bytes"),
+            ));
+        }
         let len = size as usize;
         let id_slice = self.mem.ring.len() as u32;
+        *self.mem.ring_occupied.entry(fd).or_insert(0) += reserved;
         self.mem.ring.push(RingSlice {
             bytes: vec![0u8; len],
             defined: vec![true; len],
             released: false,
+            map_fd: fd,
+            reserved,
         });
         Ok(RtValue::Ptr(Ptr::new(
             PtrRegion::Ringbuf { id: id_slice },
@@ -3949,6 +4006,19 @@ impl Exec<'_> {
             ));
         }
         slice.released = true;
+        // Submit/discard reclaims the record: drop the payload buffers and
+        // the ring bytes the reservation occupied (#227). The slice entry
+        // itself stays so a stale pointer still reports access-after-release
+        // and a second release still reports a double release.
+        slice.bytes = Vec::new();
+        slice.defined = Vec::new();
+        let (map_fd, reserved) = (slice.map_fd, slice.reserved);
+        if let Some(occupied) = self.mem.ring_occupied.get_mut(&map_fd) {
+            *occupied = occupied.saturating_sub(reserved);
+            if *occupied == 0 {
+                self.mem.ring_occupied.remove(&map_fd);
+            }
+        }
         // RET_VOID: the model keeps the historical zero result (a program
         // that reads R0 afterwards is rejected by the kernel at load time).
         Ok(RtValue::scalar(0, Origin::Helper { id, pc }))
@@ -6628,6 +6698,196 @@ mod tests {
             "{:?}",
             out.status
         );
+    }
+
+    fn ringbuf_cfg(max_entries: u32) -> RuntimeConfig {
+        let mut cfg = helper_cfg();
+        cfg.maps.insert(
+            2,
+            MapInfo {
+                map_type: MapType::Ringbuf,
+                key_size: 0,
+                value_size: 0,
+                max_entries,
+            },
+        );
+        cfg
+    }
+
+    /// #227: the ring's capacity comes from the map metadata (`max_entries`
+    /// is the ring size in bytes). A 2048-byte reservation occupies
+    /// `round_up(2048 + 8, 8) = 2056` bytes, so a second one does not fit a
+    /// 4096-byte ring and returns NULL like the kernel.
+    #[test]
+    fn ringbuf_full_ring_returns_null() {
+        let cfg = ringbuf_cfg(4096);
+        let mut prog = ringbuf_reserve(0, 2048);
+        prog.extend([
+            BpfInsn::JeqImm {
+                dst: 0,
+                imm: 0,
+                offset: 6,
+            },
+            BpfInsn::LdMapFd {
+                dst: 1,
+                fd: 2,
+                key_size: 0,
+                value_size: 0,
+                map_type: 1,
+            },
+            BpfInsn::MovImm { dst: 2, imm: 2048 },
+            BpfInsn::MovImm { dst: 3, imm: 0 },
+            call(131),
+            BpfInsn::MovImm { dst: 0, imm: 0 },
+            exit(),
+            BpfInsn::MovImm { dst: 0, imm: 1 },
+            exit(),
+        ]);
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        assert_eq!(out.trace.retval, Some(0));
+    }
+
+    /// #227: submit/discard reclaims the reservation, so the same ring bytes
+    /// can be reserved again.
+    #[test]
+    fn ringbuf_release_reclaims_the_reserved_bytes() {
+        let cfg = ringbuf_cfg(4096);
+        let mut prog = ringbuf_reserve(0, 2048);
+        prog.extend([
+            BpfInsn::JeqImm {
+                dst: 0,
+                imm: 0,
+                offset: 11,
+            },
+            BpfInsn::MovReg { dst: 6, src: 0 },
+            BpfInsn::MovReg { dst: 1, src: 6 },
+            BpfInsn::MovImm { dst: 2, imm: 0 },
+            call(132),
+            BpfInsn::LdMapFd {
+                dst: 1,
+                fd: 2,
+                key_size: 0,
+                value_size: 0,
+                map_type: 1,
+            },
+            BpfInsn::MovImm { dst: 2, imm: 2048 },
+            BpfInsn::MovImm { dst: 3, imm: 0 },
+            call(131),
+            BpfInsn::JeqImm {
+                dst: 0,
+                imm: 0,
+                offset: 2,
+            },
+            BpfInsn::MovImm { dst: 0, imm: 0 },
+            exit(),
+            BpfInsn::MovImm { dst: 0, imm: 1 },
+            exit(),
+        ]);
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        assert_eq!(out.trace.retval, Some(0));
+    }
+
+    /// #227: a reserve-in-a-loop reproducer stays bounded — the ring fills
+    /// after three 1024-byte reservations and every further reserve returns
+    /// NULL instead of allocating another buffer.
+    #[test]
+    fn ringbuf_reserve_loop_fills_the_ring_and_stops() {
+        let cfg = ringbuf_cfg(4096);
+        let prog = vec![
+            BpfInsn::MovImm { dst: 6, imm: 0 },
+            BpfInsn::LdMapFd {
+                dst: 1,
+                fd: 2,
+                key_size: 0,
+                value_size: 0,
+                map_type: 1,
+            },
+            BpfInsn::MovImm { dst: 2, imm: 1024 },
+            BpfInsn::MovImm { dst: 3, imm: 0 },
+            call(131),
+            BpfInsn::JeqImm {
+                dst: 0,
+                imm: 0,
+                offset: 2,
+            },
+            BpfInsn::AddImm { dst: 6, imm: 1 },
+            BpfInsn::Jmp { offset: -7 },
+            BpfInsn::MovReg { dst: 0, src: 6 },
+            exit(),
+        ];
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        assert_eq!(out.trace.retval, Some(3));
+    }
+
+    /// #227: the issue's reproducer (a counter loop reserving 1 MiB with a
+    /// 4096-byte ring) retains nothing: every reservation returns NULL, so a
+    /// later 4080-byte reservation still fits the empty ring.
+    #[test]
+    fn ringbuf_oversized_reserve_loop_retains_nothing() {
+        let cfg = ringbuf_cfg(4096);
+        let prog = vec![
+            BpfInsn::MovImm { dst: 6, imm: 0 },
+            BpfInsn::LdMapFd {
+                dst: 1,
+                fd: 2,
+                key_size: 0,
+                value_size: 0,
+                map_type: 1,
+            },
+            BpfInsn::MovImm {
+                dst: 2,
+                imm: 1 << 20,
+            },
+            BpfInsn::MovImm { dst: 3, imm: 0 },
+            call(131),
+            BpfInsn::AddImm { dst: 6, imm: 1 },
+            BpfInsn::JltImm {
+                dst: 6,
+                imm: 64,
+                offset: -6,
+            },
+            BpfInsn::LdMapFd {
+                dst: 1,
+                fd: 2,
+                key_size: 0,
+                value_size: 0,
+                map_type: 1,
+            },
+            BpfInsn::MovImm { dst: 2, imm: 4080 },
+            BpfInsn::MovImm { dst: 3, imm: 0 },
+            call(131),
+            BpfInsn::JeqImm {
+                dst: 0,
+                imm: 0,
+                offset: 2,
+            },
+            BpfInsn::MovImm { dst: 0, imm: 64 },
+            exit(),
+            BpfInsn::MovImm { dst: 0, imm: 1 },
+            exit(),
+        ];
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        assert_eq!(out.trace.retval, Some(64));
     }
 
     // ── released-dynptr slices and callee frames ───────────────────────────
