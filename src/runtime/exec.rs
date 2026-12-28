@@ -7154,7 +7154,6 @@ mod tests {
             );
         }
     }
-}
 
     /// Issue #228: a nested subprogram that leaves a stack pointer in R0 is
     /// accepted by the kernel — `prepare_func_exit` copies R0 to the caller and

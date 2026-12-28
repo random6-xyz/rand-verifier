@@ -983,18 +983,12 @@ fn verify_mini_core(
         // check_global_subprog_return_code; BTF-less programs have no
         // global subprogs (mseed-202608161-1098 etc.: kernel ACCEPTs a
         // subprog that never writes R0, mini rejected — model gap).
-        // prepare_func_exit DOES reject one thing: returning the
-        // callee's own stack pointer ("cannot return stack pointer to
-        // the caller") — the pointer dies with the frame (verified in
-        // the bpf-next guest).
+        // A returned stack pointer is not rejected either:
+        // hide_returned_stack_ptrs marks it not-init in the caller
+        // ("the caller cannot read the stack pointer in R%d"), which
+        // `return_from_subprog` models as an uninitialized R0 (#228).
         let is_exit = matches!(insn, BpfInsn::Exit | BpfInsn::UnwindExit);
         if (unwound_arrival || is_exit) && item.state.curframe > 0 {
-            if !unwound_arrival && matches!(item.state.regs[0], RegState::PtrToStack { .. }) {
-                return Err(VerificationFailure::new(
-                    pc,
-                    "cannot return stack pointer to the caller",
-                ));
-            }
             // the callee's return address (its call site + 1); after
             // the pop, the state's ret_pc is the caller frame's own
             // return address for ITS eventual return
@@ -2640,5 +2634,54 @@ mod loop_fixed_point_tests {
         let heads = crate::cfg::check_cfg(&program, &subprogs).unwrap();
         let err = verify_mini(&program, &heads).unwrap_err();
         assert_eq!(err.message, "r0 is not a scalar value at exit");
+    }
+}
+
+#[cfg(test)]
+mod fp_in_r0_tests {
+    use super::*;
+    use crate::insn::BpfInsn;
+
+    /// Issue #228: `fp_in_r0` — `r1 = 0; call sub (+2); r0 = 0; exit;
+    /// sub: r0 = r10; exit`. The kernel ACCEPTs it: prepare_func_exit hides
+    /// the returned stack pointer from the caller (hide_returned_stack_ptrs),
+    /// so the caller overwriting R0 is legal.
+    #[test]
+    fn returned_stack_pointer_overwritten_by_the_caller_is_accepted() {
+        let program = vec![
+            BpfInsn::MovImm { dst: 1, imm: 0 },  // pc 0
+            BpfInsn::CallSub { offset: 2 },      // pc 1 -> pc 4
+            BpfInsn::MovImm { dst: 0, imm: 0 },  // pc 2: overwrite R0
+            BpfInsn::Exit,                       // pc 3
+            BpfInsn::MovReg { dst: 0, src: 10 }, // pc 4: leave R10 in R0
+            BpfInsn::Exit,                       // pc 5
+        ];
+        let subprogs = crate::cfg::add_subprog(&program).unwrap();
+        let heads = crate::cfg::check_cfg(&program, &subprogs).unwrap();
+        assert!(verify_mini(&program, &heads).is_ok());
+    }
+
+    /// Issue #228: `fp_in_r0_bad` — the caller reads R0 after the call.
+    /// Kernel: REJECT "the caller cannot read the stack pointer in R0" /
+    /// "R0 !read_ok".
+    #[test]
+    fn caller_reading_the_returned_stack_pointer_is_rejected() {
+        let program = vec![
+            BpfInsn::MovImm { dst: 1, imm: 0 },  // pc 0
+            BpfInsn::CallSub { offset: 3 },      // pc 1 -> pc 5
+            BpfInsn::MovReg { dst: 0, src: 0 },  // pc 2: read the hidden R0
+            BpfInsn::MovImm { dst: 0, imm: 0 },  // pc 3
+            BpfInsn::Exit,                       // pc 4
+            BpfInsn::MovReg { dst: 0, src: 10 }, // pc 5: leave R10 in R0
+            BpfInsn::Exit,                       // pc 6
+        ];
+        let subprogs = crate::cfg::add_subprog(&program).unwrap();
+        let heads = crate::cfg::check_cfg(&program, &subprogs).unwrap();
+        let err = verify_mini(&program, &heads).unwrap_err();
+        assert!(
+            err.message.contains("r0 is uninitialized"),
+            "{}",
+            err.message
+        );
     }
 }
