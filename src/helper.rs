@@ -216,7 +216,7 @@ pub(crate) struct HelperPrototype {
 /// concrete return value is covered).
 const UNKNOWN_SCALAR: RegState = RegState::Scalar(ScalarBounds::unknown());
 
-/// The scalar constant 0 (RET_VOID returns).
+/// The scalar constant 0 (the void kfunc return, bpf_obj_drop).
 const UNKNOWN_SCALAR_ZERO: RegState = RegState::Scalar(ScalarBounds::constant(0));
 
 /// Helper return for the unknown scalar family (the kernel's
@@ -480,6 +480,31 @@ mod tests {
         assert!(helper_prototype(17).is_none());
         assert!(helper_prototype(42).is_some());
         assert!(helper_prototype(99).is_none());
+    }
+
+    #[test]
+    fn helper_return_types_follow_the_kernel_ret_type() {
+        // #222: RET_INTEGER helpers (map_update_elem, dynptr_from_mem,
+        // dynptr_read, dynptr_write) return an unknown scalar, and the
+        // RET_VOID ringbuf_submit / ringbuf_discard leave R0 uninit.
+        for id in [2, 197, 201, 202] {
+            let proto = helper_prototype(id).unwrap_or_else(|| panic!("helper {id}"));
+            assert_eq!(proto.return_type, UNKNOWN_SCALAR_RET, "helper {id}");
+            assert_eq!(
+                proto.return_type.resolve(1),
+                RegState::Scalar(ScalarBounds::unknown()),
+                "helper {id}"
+            );
+        }
+        for id in [132, 133] {
+            let proto = helper_prototype(id).unwrap_or_else(|| panic!("helper {id}"));
+            assert_eq!(proto.return_type, HelperReturn::Uninit, "helper {id}");
+            assert_eq!(
+                proto.return_type.resolve(1),
+                RegState::Uninit,
+                "helper {id}"
+            );
+        }
     }
 
     #[test]

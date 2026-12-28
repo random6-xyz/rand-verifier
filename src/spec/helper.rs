@@ -235,6 +235,21 @@ mod tests {
     }
 
     #[test]
+    fn helper_returns_follow_the_kernel_ret_type() {
+        // #222: RET_INTEGER helpers (map_update_elem, dynptr_from_mem,
+        // dynptr_read, dynptr_write) return an unknown scalar, and the
+        // RET_VOID ringbuf_submit / ringbuf_discard leave R0 uninit.
+        for id in [2, 197, 201, 202] {
+            let proto = spec_helper(id).unwrap_or_else(|| panic!("helper {id}"));
+            assert_eq!(proto.ret, SpecRet::UnknownScalar, "helper {id}");
+        }
+        for id in [132, 133] {
+            let proto = spec_helper(id).unwrap_or_else(|| panic!("helper {id}"));
+            assert_eq!(proto.ret, SpecRet::Uninit, "helper {id}");
+        }
+    }
+
+    #[test]
     fn dynptr_slots() {
         // r10-based offsets: -32 → bytes 480..496 → slots 60,61
         let (a, b) = dynptr_slots_of(-32).unwrap();
