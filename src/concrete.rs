@@ -15,7 +15,9 @@ use crate::env::MapInfo;
 use crate::exec::{
     AluOp, AluWidth, CondOp, alu_const32, alu_const64, branch_target, call_branch_target,
 };
-use crate::helper::{ArgType, HelperPrototype, HelperReturn, helper_prototype};
+use crate::helper::{
+    ArgType, HelperPrototype, HelperReturn, helper_prototype, mem_size_or_zero_args,
+};
 use crate::insn::{BpfInsn, disassemble};
 use crate::liveness::{Liveness, analyze};
 use crate::state::{
@@ -2319,7 +2321,7 @@ fn concrete_call(
     // the immediate is the helper id (kernel convention); BPF-to-BPF
     // calls are rejected at decode time (issue #56)
     let helper = helper_prototype(imm).ok_or(ConcreteFailure::UnknownHelper { pc, imm })?;
-    check_concrete_helper_args(pc, helper, state)?;
+    check_concrete_helper_args(pc, imm, helper, state)?;
     // argument registers are scratch — invalidated by the call (mirror
     // of the abstract step() Call)
     let mut base = *state;
@@ -2342,6 +2344,7 @@ fn concrete_call(
 /// concrete counterpart yet, so no actual kind can match it.
 fn check_concrete_helper_args(
     pc: u32,
+    id: i32,
     helper: &HelperPrototype,
     state: &ConcreteState,
 ) -> Result<(), ConcreteFailure> {
@@ -2360,9 +2363,27 @@ fn check_concrete_helper_args(
                     ConcreteValue::MapPtr { index: Some(_), .. }
                 )
         );
-        if !ok {
-            return Err(ConcreteFailure::HelperArgMismatch { pc, arg: reg });
+        if ok {
+            continue;
         }
+        // The kernel's `check_helper_mem_access` default branch accepts a
+        // constant NULL pointer for an `ARG_MEM_SIZE_OR_ZERO` memory argument
+        // whose size argument is the constant 0 (#233).
+        if let Some((mem_arg, size_arg)) = mem_size_or_zero_args(id)
+            && mem_arg == i
+            && matches!(
+                expected,
+                ArgType::PtrToStack | ArgType::PtrToMem | ArgType::PtrToMapValue
+            )
+            && matches!(actual, ConcreteValue::Scalar(0))
+            && matches!(
+                state.regs[size_arg + 1],
+                Some(ConcreteValue::Scalar(0))
+            )
+        {
+            continue;
+        }
+        return Err(ConcreteFailure::HelperArgMismatch { pc, arg: reg });
     }
     Ok(())
 }
