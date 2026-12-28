@@ -394,38 +394,94 @@ fn arg_matches(expected: ArgType, actual: RegState) -> bool {
     )
 }
 
+/// The zero-based `(mem_arg, size_arg)` argument-index pair of a helper
+/// whose memory argument is paired with an `ARG_MEM_SIZE_OR_ZERO` size
+/// argument (kernel `bpf_func_proto`): `bpf_dynptr_from_mem` (197) and
+/// `bpf_dynptr_read` (201) take the buffer in R1 with the length in R2,
+/// `bpf_dynptr_write` (202) the buffer in R3 with the length in R4.
+///
+/// The kernel's `check_helper_mem_access` default branch accepts a constant
+/// NULL pointer for such an argument when the access size is 0
+/// (`zero_size_allowed && access_size == 0 && bpf_register_is_null(reg)`,
+/// #233).
+pub(crate) fn mem_size_or_zero_args(id: i32) -> Option<(usize, usize)> {
+    match id {
+        197 | 201 => Some((0, 1)),
+        202 => Some((2, 3)),
+        _ => None,
+    }
+}
+
+/// The kernel's `bpf_register_is_null`: a scalar known to be the constant 0.
+fn is_null_scalar(actual: RegState) -> bool {
+    matches!(actual, RegState::Scalar(b) if b.is_constant() && b.smin == 0)
+}
+
+/// Whether argument `index` is the memory buffer of a `size-or-zero` pair
+/// whose size argument holds the constant 0 (#233): the kernel's
+/// `check_helper_mem_access` accepts the constant NULL pointer then.
+fn null_zero_size_arg(
+    pc: u32,
+    index: usize,
+    expected: ArgType,
+    actual: RegState,
+    size_or_zero: Option<(usize, usize)>,
+    state: &VerifierState,
+) -> bool {
+    let Some((mem_arg, size_arg)) = size_or_zero else {
+        return false;
+    };
+    // only the pointer-typed memory arguments take part in the rule
+    if mem_arg != index
+        || !is_null_scalar(actual)
+        || !matches!(
+            expected,
+            ArgType::PtrToStack | ArgType::PtrToMem | ArgType::PtrToMapValue
+        )
+    {
+        return false;
+    }
+    read_reg(pc, state, (size_arg + 1) as u8).is_ok_and(|size| is_null_scalar(size))
+}
+
 /// Validate R1..R5 against the helper's argument types, mirroring the
 /// kernel's check_helper_call (#28).
 pub(crate) fn check_helper_args(
     pc: u32,
+    id: i32,
     helper: &HelperPrototype,
     state: &VerifierState,
 ) -> Result<(), VerificationFailure> {
-    check_call_args(pc, helper.args, state)
+    check_call_args(pc, helper.args, state, mem_size_or_zero_args(id))
 }
 
 /// Validate the R1..R5 registers against the argument types (shared by
-/// the helper table and the kfunc table, #101).
+/// the helper table and the kfunc table, #101). `size_or_zero` names the
+/// `ARG_MEM_SIZE_OR_ZERO` memory/size argument pair of a helper (#233).
 pub(crate) fn check_call_args(
     pc: u32,
     args: &[ArgType],
     state: &VerifierState,
+    size_or_zero: Option<(usize, usize)>,
 ) -> Result<(), VerificationFailure> {
     for (i, expected) in args.iter().enumerate() {
         let reg = (i + 1) as u8; // R1..R5
         let actual = read_reg(pc, state, reg)?;
-        if !arg_matches(*expected, actual) {
-            return Err(VerificationFailure::new(
-                pc,
-                format!(
-                    "helper arg {}: r{} has type {}, expected {:?}",
-                    i + 1,
-                    reg,
-                    actual,
-                    expected
-                ),
-            ));
+        if arg_matches(*expected, actual)
+            || null_zero_size_arg(pc, i, *expected, actual, size_or_zero, state)
+        {
+            continue;
         }
+        return Err(VerificationFailure::new(
+            pc,
+            format!(
+                "helper arg {}: r{} has type {}, expected {:?}",
+                i + 1,
+                reg,
+                actual,
+                expected
+            ),
+        ));
     }
     Ok(())
 }

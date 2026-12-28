@@ -474,7 +474,7 @@ pub(crate) fn step(
             if matches!(*imm, 1..=3) {
                 check_map_helper_args(pc, *imm, state)?;
             } else {
-                check_helper_args(pc, helper, state)?;
+                check_helper_args(pc, *imm, helper, state)?;
             }
             // ringbuf_reserve requires a RINGBUF map (kernel
             // check_map_func_compatibility)
@@ -1496,7 +1496,7 @@ fn kfunc_call(
             format!("unknown kfunc (no BTF): btf_id {}", btf_id),
         ));
     };
-    crate::helper::check_call_args(pc, proto.args, state)?;
+    crate::helper::check_call_args(pc, proto.args, state, None)?;
     let mut next = state.clone();
     if proto.acquires_ref {
         if next.refs_cnt as usize >= crate::state::MAX_REFS {
