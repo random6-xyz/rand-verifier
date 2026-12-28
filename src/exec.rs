@@ -474,7 +474,7 @@ pub(crate) fn step(
             if matches!(*imm, 1..=3) {
                 check_map_helper_args(pc, *imm, state)?;
             } else {
-                check_helper_args(pc, helper, state)?;
+                check_helper_args(pc, *imm, helper, state)?;
             }
             // ringbuf_reserve requires a RINGBUF map (kernel
             // check_map_func_compatibility)
@@ -1496,7 +1496,7 @@ fn kfunc_call(
             format!("unknown kfunc (no BTF): btf_id {}", btf_id),
         ));
     };
-    crate::helper::check_call_args(pc, proto.args, state)?;
+    crate::helper::check_call_args(pc, proto.args, state, None)?;
     let mut next = state.clone();
     if proto.acquires_ref {
         if next.refs_cnt as usize >= crate::state::MAX_REFS {
@@ -9003,6 +9003,63 @@ mod dynptr_kfunc_tests {
         state.regs[3] = RegState::Scalar(ScalarBounds::constant(0));
         state.regs[4] = ptr_stack(-32);
         step(0, &state, &BpfInsn::Call { imm: 197 }).unwrap()
+    }
+
+    /// #233: a constant NULL pointer is accepted for an
+    /// `ARG_MEM_SIZE_OR_ZERO` memory argument whose size argument is the
+    /// constant 0 (`bpf_dynptr_from_mem(NULL, 0, 0, fp-32)`); a non-zero
+    /// size keeps rejecting it.
+    #[test]
+    fn null_memory_argument_with_zero_size_is_accepted() {
+        let mut state = VerifierState::initial();
+        state.regs[1] = RegState::Scalar(ScalarBounds::constant(0));
+        state.regs[2] = RegState::Scalar(ScalarBounds::constant(0));
+        state.regs[3] = RegState::Scalar(ScalarBounds::constant(0));
+        state.regs[4] = ptr_stack(-32);
+        let after = step(0, &state, &BpfInsn::Call { imm: 197 }).unwrap();
+        assert!(matches!(after.regs[0], RegState::Scalar(_)));
+
+        let mut state = VerifierState::initial();
+        state.regs[1] = RegState::Scalar(ScalarBounds::constant(0));
+        state.regs[2] = RegState::Scalar(ScalarBounds::constant(8));
+        state.regs[3] = RegState::Scalar(ScalarBounds::constant(0));
+        state.regs[4] = ptr_stack(-32);
+        let err = step(0, &state, &BpfInsn::Call { imm: 197 }).unwrap_err();
+        assert!(err.message.contains("helper arg 1"), "{}", err.message);
+    }
+
+    /// #233: the zero-length `bpf_dynptr_read`/`bpf_dynptr_write` shapes with
+    /// a NULL destination/source buffer are accepted as well.
+    #[test]
+    fn zero_length_dynptr_read_and_write_accept_a_null_buffer() {
+        let state = dynptr_setup();
+        // read(NULL, 0, src = fp-32, 0, 0)
+        let mut s = state.clone();
+        s.regs[1] = RegState::Scalar(ScalarBounds::constant(0));
+        s.regs[2] = RegState::Scalar(ScalarBounds::constant(0));
+        s.regs[3] = ptr_stack(-32);
+        s.regs[4] = RegState::Scalar(ScalarBounds::constant(0));
+        s.regs[5] = RegState::Scalar(ScalarBounds::constant(0));
+        step(0, &s, &BpfInsn::Call { imm: 201 }).unwrap();
+
+        // write(dst = fp-32, 0, NULL, 0, 0)
+        let mut s = state.clone();
+        s.regs[1] = ptr_stack(-32);
+        s.regs[2] = RegState::Scalar(ScalarBounds::constant(0));
+        s.regs[3] = RegState::Scalar(ScalarBounds::constant(0));
+        s.regs[4] = RegState::Scalar(ScalarBounds::constant(0));
+        s.regs[5] = RegState::Scalar(ScalarBounds::constant(0));
+        step(0, &s, &BpfInsn::Call { imm: 202 }).unwrap();
+
+        // a non-zero length still rejects the NULL buffer
+        let mut s = state.clone();
+        s.regs[1] = RegState::Scalar(ScalarBounds::constant(0));
+        s.regs[2] = RegState::Scalar(ScalarBounds::constant(8));
+        s.regs[3] = ptr_stack(-32);
+        s.regs[4] = RegState::Scalar(ScalarBounds::constant(0));
+        s.regs[5] = RegState::Scalar(ScalarBounds::constant(0));
+        let err = step(0, &s, &BpfInsn::Call { imm: 201 }).unwrap_err();
+        assert!(err.message.contains("helper arg 1"), "{}", err.message);
     }
 
     #[test]

@@ -39,7 +39,7 @@ use crate::env::{MapInfo, MapType};
 use crate::exec::{AluOp, AluWidth, alu_const32, alu_const64, branch_target};
 use crate::helper::{
     ArgType, HelperReturn, KfuncArgKind, KfuncOp, KfuncReturnKind, helper_prototype,
-    kfunc_prototype, kfunc_runtime_contract,
+    kfunc_prototype, kfunc_runtime_contract, mem_size_or_zero_args,
 };
 use crate::insn::{BpfInsn, Jmp32Op, MemSize, MulHigh, disassemble};
 use crate::prog_type::ProgType;
@@ -172,6 +172,16 @@ struct DynptrSlot {
     len: u32,
     valid: bool,
 }
+
+/// Placeholder target of the empty dynptr a constant NULL
+/// `bpf_dynptr_from_mem` data pointer leaves behind (#233). The slot is
+/// `valid == false`, so the target is never dereferenced; a non-stack region
+/// keeps `invalidate_frame_dynptrs` from dropping the slot with its frame.
+const NULL_DYNPTR_TARGET: Ptr = Ptr {
+    region: PtrRegion::MapValue { fd: 0, index: 0 },
+    offset: 0,
+    origin: Origin::Const,
+};
 
 /// Identity of a dynptr stack slot: (call frame, r10-relative offset).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -3305,6 +3315,12 @@ impl Exec<'_> {
             ArgType::PtrToBtf => false,
         };
         if !ok {
+            // The kernel's `check_helper_mem_access` default branch accepts a
+            // constant NULL pointer for an `ARG_MEM_SIZE_OR_ZERO` memory
+            // argument whose size is the constant 0 (#233).
+            if self.null_zero_size_mem_arg(id, expected, reg, v) {
+                return Ok(());
+            }
             return Err(self.viol(
                 pc,
                 insn,
@@ -3317,6 +3333,35 @@ impl Exec<'_> {
             ));
         }
         Ok(())
+    }
+
+    /// Whether `reg` holds the constant NULL scalar for a memory argument
+    /// whose paired size argument is `ARG_MEM_SIZE_OR_ZERO` and holds the
+    /// constant 0 (kernel `check_helper_mem_access`: `zero_size_allowed &&
+    /// access_size == 0 && bpf_register_is_null(reg)`, #233).
+    fn null_zero_size_mem_arg(&self, id: i32, expected: ArgType, reg: u8, v: RtValue) -> bool {
+        let Some((mem_arg, size_arg)) = mem_size_or_zero_args(id) else {
+            return false;
+        };
+        if usize::from(reg) != mem_arg + 1
+            || !matches!(
+                expected,
+                ArgType::PtrToStack | ArgType::PtrToMem | ArgType::PtrToMapValue
+            )
+            || !matches!(v, RtValue::Scalar { bits: 0, .. })
+        {
+            return false;
+        }
+        let size_reg = size_arg + 1;
+        size_reg < NUM_REGS
+            && matches!(
+                self.regs[size_reg],
+                Some(RtValue::Scalar {
+                    bits: 0,
+                    defined: true,
+                    ..
+                })
+            )
     }
 
     fn map_arg(&mut self, pc: u32, insn: &BpfInsn, id: i32, reg: u8) -> R<(u32, MapInfo)> {
@@ -4157,6 +4202,11 @@ impl Exec<'_> {
         size: usize,
         what: &str,
     ) -> R<Vec<u8>> {
+        // A zero-length read of the constant NULL pointer is kernel-accepted
+        // for an `ARG_MEM_SIZE_OR_ZERO` buffer (#233) and touches no byte.
+        if size == 0 && matches!(value, RtValue::Scalar { bits: 0, .. }) {
+            return Ok(Vec::new());
+        }
         let RtValue::Ptr(p) = value else {
             return Err(self.viol(
                 pc,
@@ -4259,6 +4309,11 @@ impl Exec<'_> {
         bytes: &[u8],
         what: &str,
     ) -> R<()> {
+        // A zero-length write to the constant NULL pointer is kernel-accepted
+        // for an `ARG_MEM_SIZE_OR_ZERO` buffer (#233) and touches no byte.
+        if bytes.is_empty() && matches!(value, RtValue::Scalar { bits: 0, .. }) {
+            return Ok(());
+        }
         let RtValue::Ptr(p) = value else {
             return Err(self.viol(
                 pc,
@@ -4409,17 +4464,24 @@ impl Exec<'_> {
 
     fn helper_dynptr_from_mem(&mut self, pc: u32, insn: &BpfInsn) -> R<RtValue> {
         let data_val = self.read_reg(pc, insn, 1)?;
-        let RtValue::Ptr(data) = data_val else {
-            return Err(self.viol(
-                pc,
-                insn,
-                GapClass::G4,
-                "helper-arg",
-                1,
-                8,
-                "dynptr_from_mem expects a memory buffer",
-                Origin::Unknown,
-            ));
+        // A constant NULL data pointer is only accepted with a zero size
+        // (`ARG_MEM_SIZE_OR_ZERO`, #233); `bpf_dynptr_init` then records
+        // data = NULL, which leaves the dynptr empty.
+        let data = match data_val {
+            RtValue::Ptr(p) => Some(p),
+            RtValue::Scalar { bits: 0, .. } => None,
+            _ => {
+                return Err(self.viol(
+                    pc,
+                    insn,
+                    GapClass::G4,
+                    "helper-arg",
+                    1,
+                    8,
+                    "dynptr_from_mem expects a memory buffer",
+                    Origin::Unknown,
+                ));
+            }
         };
         let (size, _) = self.read_bits_allow_ptr_leaks(pc, insn, 2)?;
         let (flags, _) = self.read_bits_allow_ptr_leaks(pc, insn, 3)?;
@@ -4469,15 +4531,24 @@ impl Exec<'_> {
         let empty = |mem: &mut Memory, valid: bool, target: Ptr, len: u32| {
             mem.dynptrs.insert(key, DynptrSlot { target, len, valid });
         };
+        let target = data.unwrap_or(NULL_DYNPTR_TARGET);
         if size > DYNPTR_MAX_SIZE {
-            empty(&mut self.mem, false, data, 0);
+            empty(&mut self.mem, false, target, 0);
             return Ok(RtValue::scalar(E2BIG, Origin::Helper { id: 197, pc }));
         }
         // `flags` is unsupported by the helper: -EINVAL, empty dynptr.
         if flags != 0 {
-            empty(&mut self.mem, false, data, 0);
+            empty(&mut self.mem, false, target, 0);
             return Ok(RtValue::scalar(EINVAL, Origin::Helper { id: 197, pc }));
         }
+        let Some(data) = data else {
+            // NULL data with size 0: the kernel records data = NULL, so every
+            // later dynptr read/write returns -EINVAL (`__bpf_dynptr_read`:
+            // `!src->data`) and `bpf_dynptr_data` returns NULL — the empty
+            // dynptr this model already tracks with `valid == false`.
+            empty(&mut self.mem, false, NULL_DYNPTR_TARGET, 0);
+            return Ok(RtValue::scalar(0, Origin::Helper { id: 197, pc }));
+        };
         let capacity = self.dynptr_target_capacity(pc, insn, data)?;
         if size > capacity {
             // The kernel verifier enforces `size <= region` before the call;
@@ -6080,6 +6151,187 @@ mod tests {
             out.status
         );
         assert_eq!(out.trace.retval, Some(0));
+    }
+
+    // ── constant NULL with a zero-length size argument (#233) ─────────────
+
+    /// `bpf_dynptr_from_mem(NULL, 0, 0, r10-16)`: the kernel's
+    /// `check_helper_mem_access` default branch accepts the constant NULL
+    /// pointer because the paired size argument is `ARG_MEM_SIZE_OR_ZERO`
+    /// and holds 0. `bpf_dynptr_init` records data = NULL, so the dynptr
+    /// stays empty: a later read returns -EINVAL (`__bpf_dynptr_read`:
+    /// `!src->data`), never a helper-contract violation.
+    #[test]
+    fn dynptr_from_mem_null_with_zero_size_is_clean() {
+        let cfg = helper_cfg();
+        let prog = vec![
+            BpfInsn::MovImm { dst: 1, imm: 0 }, // data = NULL
+            BpfInsn::MovImm { dst: 2, imm: 0 }, // size = 0
+            BpfInsn::MovImm { dst: 3, imm: 0 }, // flags = 0
+            BpfInsn::MovReg { dst: 4, src: 10 },
+            BpfInsn::AddImm { dst: 4, imm: -16 },
+            call(197),
+            exit(),
+        ];
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        assert_eq!(out.trace.retval, Some(0));
+
+        // the empty dynptr the call left behind reads as -EINVAL
+        let prog = vec![
+            BpfInsn::MovImm { dst: 1, imm: 0 },
+            BpfInsn::MovImm { dst: 2, imm: 0 },
+            BpfInsn::MovImm { dst: 3, imm: 0 },
+            BpfInsn::MovReg { dst: 4, src: 10 },
+            BpfInsn::AddImm { dst: 4, imm: -16 },
+            call(197),
+            BpfInsn::MovReg { dst: 1, src: 10 },
+            BpfInsn::AddImm { dst: 1, imm: -32 },
+            BpfInsn::MovImm { dst: 2, imm: 8 },
+            BpfInsn::MovReg { dst: 3, src: 10 },
+            BpfInsn::AddImm { dst: 3, imm: -16 },
+            BpfInsn::MovImm { dst: 4, imm: 0 },
+            BpfInsn::MovImm { dst: 5, imm: 0 },
+            call(201),
+            exit(),
+        ];
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        assert_eq!(out.trace.retval, Some(EINVAL));
+    }
+
+    /// A NULL memory argument with a non-zero size stays a helper-contract
+    /// violation: the kernel only exempts the zero-length access.
+    #[test]
+    fn null_memory_argument_with_nonzero_size_still_rejects() {
+        let cfg = helper_cfg();
+        let prog = vec![
+            BpfInsn::MovImm { dst: 1, imm: 0 },
+            BpfInsn::MovImm { dst: 2, imm: 8 },
+            BpfInsn::MovImm { dst: 3, imm: 0 },
+            BpfInsn::MovReg { dst: 4, src: 10 },
+            BpfInsn::AddImm { dst: 4, imm: -16 },
+            call(197),
+            exit(),
+        ];
+        let out = run(&prog, &cfg, &base(&cfg));
+        let v = violation(&out);
+        assert_eq!(v.class, GapClass::G4);
+        assert!(
+            v.detail
+                .contains("helper 197 argument r1 has the wrong runtime type"),
+            "{}",
+            v.detail
+        );
+
+        // the same for a zero-length dynptr_read whose len is not 0
+        let prog = vec![
+            map_value(1, 0),
+            BpfInsn::MovImm { dst: 2, imm: 8 },
+            BpfInsn::MovImm { dst: 3, imm: 0 },
+            BpfInsn::MovReg { dst: 4, src: 10 },
+            BpfInsn::AddImm { dst: 4, imm: -16 },
+            call(197),
+            BpfInsn::MovImm { dst: 1, imm: 0 }, // dst = NULL
+            BpfInsn::MovImm { dst: 2, imm: 8 }, // len = 8
+            BpfInsn::MovReg { dst: 3, src: 10 },
+            BpfInsn::AddImm { dst: 3, imm: -16 },
+            BpfInsn::MovImm { dst: 4, imm: 0 },
+            BpfInsn::MovImm { dst: 5, imm: 0 },
+            call(201),
+            exit(),
+        ];
+        let out = run(&prog, &cfg, &base(&cfg));
+        let v = violation(&out);
+        assert_eq!(v.class, GapClass::G4);
+        assert!(
+            v.detail
+                .contains("helper 201 argument r1 has the wrong runtime type"),
+            "{}",
+            v.detail
+        );
+    }
+
+    /// `bpf_dynptr_read(NULL, 0, dynptr, 0, 0)`: a zero-length read with a
+    /// NULL destination is accepted like the kernel (`memmove(NULL, .., 0)`
+    /// touches no byte).
+    #[test]
+    fn zero_length_dynptr_read_with_null_dst_is_clean() {
+        let cfg = helper_cfg();
+        let prog = vec![
+            map_value(1, 0),
+            BpfInsn::MovImm { dst: 2, imm: 8 },
+            BpfInsn::MovImm { dst: 3, imm: 0 },
+            BpfInsn::MovReg { dst: 4, src: 10 },
+            BpfInsn::AddImm { dst: 4, imm: -16 },
+            call(197),
+            BpfInsn::MovImm { dst: 1, imm: 0 }, // dst = NULL
+            BpfInsn::MovImm { dst: 2, imm: 0 }, // len = 0
+            BpfInsn::MovReg { dst: 3, src: 10 },
+            BpfInsn::AddImm { dst: 3, imm: -16 },
+            BpfInsn::MovImm { dst: 4, imm: 0 },
+            BpfInsn::MovImm { dst: 5, imm: 0 },
+            call(201),
+            exit(),
+        ];
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        assert_eq!(out.trace.retval, Some(0));
+    }
+
+    /// `bpf_dynptr_write(dynptr, 0, NULL, 0, 0)`: the zero-length source
+    /// buffer may be the constant NULL pointer as well.
+    #[test]
+    fn zero_length_dynptr_write_with_null_src_is_clean() {
+        let cfg = helper_cfg();
+        let prog = vec![
+            map_value(1, 0),
+            BpfInsn::MovImm { dst: 2, imm: 8 },
+            BpfInsn::MovImm { dst: 3, imm: 0 },
+            BpfInsn::MovReg { dst: 4, src: 10 },
+            BpfInsn::AddImm { dst: 4, imm: -16 },
+            call(197),
+            BpfInsn::MovReg { dst: 1, src: 10 },
+            BpfInsn::AddImm { dst: 1, imm: -16 }, // the dynptr slot
+            BpfInsn::MovImm { dst: 2, imm: 0 },   // offset = 0
+            BpfInsn::MovImm { dst: 3, imm: 0 },   // src = NULL
+            BpfInsn::MovImm { dst: 4, imm: 0 },   // len = 0
+            BpfInsn::MovImm { dst: 5, imm: 0 },
+            call(202),
+            exit(),
+        ];
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        assert_eq!(out.trace.retval, Some(0));
+
+        // a non-zero length still rejects the NULL source buffer
+        let mut prog = prog;
+        prog[10] = BpfInsn::MovImm { dst: 4, imm: 8 };
+        let out = run(&prog, &cfg, &base(&cfg));
+        let v = violation(&out);
+        assert_eq!(v.class, GapClass::G4);
+        assert!(
+            v.detail
+                .contains("helper 202 argument r3 has the wrong runtime type"),
+            "{}",
+            v.detail
+        );
     }
 
     /// The nonzero paths keep their old behaviour: a helper write over a
