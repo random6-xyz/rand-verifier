@@ -429,8 +429,7 @@ fn next_ordinal(map: &mut HashMap<u32, u32>, pc: u32) -> u32 {
 fn ringbuf_capacity(info: &MapInfo) -> u64 {
     (info.max_entries as u64)
         .next_power_of_two()
-        .max(RINGBUF_MIN_CAPACITY)
-        .min(RINGBUF_MODEL_CAPACITY)
+        .clamp(RINGBUF_MIN_CAPACITY, RINGBUF_MODEL_CAPACITY)
 }
 
 fn ptr_region_kind(region: PtrRegion) -> &'static str {
