@@ -102,8 +102,9 @@ const MAX_BTF_OBJECTS: usize = 64;
 
 use super::solve::{MAX_BRANCHES, SymState, SymVal};
 use super::{
-    BranchConstraint, BranchOp, GapClass, Origin, Ptr, PtrRegion, RegObservation, RtValue,
-    RuntimeConfig, RuntimeInput, RuntimeOutcome, RuntimeStatus, TraceSummary, Violation,
+    BranchConstraint, BranchOp, GapClass, MAX_EXEC_MAP_BYTES, MAX_EXEC_MAP_CELLS,
+    MAX_MAP_VALUE_BYTES, Origin, Ptr, PtrRegion, RegObservation, RtValue, RuntimeConfig,
+    RuntimeInput, RuntimeOutcome, RuntimeStatus, TraceSummary, Violation,
 };
 
 type R<T> = Result<T, ExecError>;
@@ -203,6 +204,9 @@ enum KptrKey {
 
 struct Memory {
     cells: BTreeMap<(u32, u64), MapCell>,
+    /// Bytes held by `cells` (`bytes` + `defined`), charged against
+    /// `MAX_EXEC_MAP_BYTES` (#226).
+    cell_bytes: usize,
     ring: Vec<RingSlice>,
     /// Occupied bytes per ring map fd (live reservations only, #227).
     ring_occupied: HashMap<u32, usize>,
@@ -221,6 +225,7 @@ impl Memory {
     fn new() -> Self {
         Self {
             cells: BTreeMap::new(),
+            cell_bytes: 0,
             ring: Vec::new(),
             ring_occupied: HashMap::new(),
             dynptrs: HashMap::new(),
@@ -864,7 +869,13 @@ impl Exec<'_> {
 
     // ── memory helpers ─────────────────────────────────────────────────────
 
-    fn ensure_cell(&mut self, fd: u32, index: u64) -> &mut MapCell {
+    /// Materialize the cell for `(fd, index)`. A cell costs `2 * value_size`
+    /// bytes (payload + defined bits) and `value_size` is external input, so
+    /// the allocation is capped per map and budgeted per execution (#226).
+    /// Exceeding either cap is reported as `Unsupported` rather than
+    /// allocated or silently clamped (a clamped cell would change the
+    /// bounds-check result).
+    fn ensure_cell(&mut self, pc: u32, fd: u32, index: u64) -> R<&mut MapCell> {
         if !self.mem.cells.contains_key(&(fd, index)) {
             let vsize = self
                 .cfg
@@ -872,6 +883,33 @@ impl Exec<'_> {
                 .get(&fd)
                 .map(|m| m.value_size as usize)
                 .unwrap_or(0);
+            if vsize > MAX_MAP_VALUE_BYTES {
+                return Err(self.unsupported(
+                    pc,
+                    format!(
+                        "map fd {fd} value_size {vsize} exceeds the runtime cap of {MAX_MAP_VALUE_BYTES} bytes"
+                    ),
+                ));
+            }
+            let cost = vsize.saturating_mul(2);
+            if self.mem.cells.len() >= MAX_EXEC_MAP_CELLS {
+                return Err(self.unsupported(
+                    pc,
+                    format!(
+                        "map cell budget exceeded: {} cells materialized (cap {MAX_EXEC_MAP_CELLS})",
+                        self.mem.cells.len()
+                    ),
+                ));
+            }
+            if self.mem.cell_bytes.saturating_add(cost) > MAX_EXEC_MAP_BYTES {
+                return Err(self.unsupported(
+                    pc,
+                    format!(
+                        "map cell byte budget exceeded: {} bytes materialized (cap {MAX_EXEC_MAP_BYTES})",
+                        self.mem.cell_bytes
+                    ),
+                ));
+            }
             let mut bytes = vec![0u8; vsize];
             if let Some(src) = self.input.map_values.get(&(fd, index)) {
                 let n = src.len().min(vsize);
@@ -881,8 +919,9 @@ impl Exec<'_> {
             self.mem
                 .cells
                 .insert((fd, index), MapCell { bytes, defined });
+            self.mem.cell_bytes += cost;
         }
-        self.mem.cells.get_mut(&(fd, index)).expect("just inserted")
+        Ok(self.mem.cells.get_mut(&(fd, index)).expect("just inserted"))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1455,7 +1494,7 @@ impl Exec<'_> {
     ) -> R<RtValue> {
         let (fd, index, map_off, _) = self.map_resolve(pc, insn, ptr, insn_off, size, false)?;
         let (raw, uninit) = {
-            let cell = self.ensure_cell(fd, index);
+            let cell = self.ensure_cell(pc, fd, index)?;
             let mut uninit = None;
             for i in 0..size {
                 if !cell.defined[map_off as usize + i] {
@@ -1540,7 +1579,7 @@ impl Exec<'_> {
         let bits = value.bits();
         let src = bits.to_le_bytes();
         let too_big = {
-            let cell = self.ensure_cell(fd, index);
+            let cell = self.ensure_cell(pc, fd, index)?;
             if map_off as usize + size > cell.bytes.len() {
                 true
             } else {
@@ -3754,7 +3793,7 @@ impl Exec<'_> {
             Ok(RtValue::scalar(0, Origin::Helper { id: 1, pc }))
         } else {
             // ensure the entry exists so the read is recorded
-            let _ = self.ensure_cell(fd, index);
+            self.ensure_cell(pc, fd, index)?;
             Ok(RtValue::Ptr(Ptr::new(PtrRegion::MapValue { fd, index }, 0)))
         }
     }
@@ -3792,7 +3831,7 @@ impl Exec<'_> {
             ));
         }
         let (n, copied) = {
-            let cell = self.ensure_cell(fd, index);
+            let cell = self.ensure_cell(pc, fd, index)?;
             let n = value_bytes.len().min(cell.bytes.len());
             cell.bytes[..n].copy_from_slice(&value_bytes[..n]);
             for d in &mut cell.defined[..n] {
@@ -4047,7 +4086,7 @@ impl Exec<'_> {
         match target.region {
             PtrRegion::MapValue { fd, index } => {
                 let start = target.offset + dyn_off as i64;
-                let cell = self.ensure_cell(fd, index);
+                let cell = self.ensure_cell(pc, fd, index)?;
                 if start < 0 || start as usize + len > cell.bytes.len() {
                     return Err(self.unsupported(pc, "dynptr target range outside the map value"));
                 }
@@ -4095,7 +4134,7 @@ impl Exec<'_> {
         match target.region {
             PtrRegion::MapValue { fd, index } => {
                 let start = target.offset + dyn_off as i64;
-                let cell = self.ensure_cell(fd, index);
+                let cell = self.ensure_cell(pc, fd, index)?;
                 if start < 0 || start as usize + bytes.len() > cell.bytes.len() {
                     return Err(self.unsupported(pc, "dynptr target range outside the map value"));
                 }
@@ -4163,7 +4202,7 @@ impl Exec<'_> {
                 }
                 let start = p.offset as usize;
                 let privileged = self.cfg.privileged;
-                let cell = self.ensure_cell(fd, index);
+                let cell = self.ensure_cell(pc, fd, index)?;
                 for i in start..start + size {
                     if !cell.defined[i] && !privileged {
                         return Err(self.viol(
@@ -4205,7 +4244,7 @@ impl Exec<'_> {
                     ));
                 }
                 let start = (base + p.offset) as usize;
-                let cell = self.ensure_cell(fd, index);
+                let cell = self.ensure_cell(pc, fd, index)?;
                 Ok((start..start + size).map(|i| cell.bytes[i]).collect())
             }
             _ => Err(self.viol(
@@ -4264,7 +4303,7 @@ impl Exec<'_> {
                     ));
                 }
                 let start = p.offset as usize;
-                let cell = self.ensure_cell(fd, index);
+                let cell = self.ensure_cell(pc, fd, index)?;
                 cell.bytes[start..start + bytes.len()].copy_from_slice(bytes);
                 for d in &mut cell.defined[start..start + bytes.len()] {
                     *d = true;
@@ -4290,7 +4329,7 @@ impl Exec<'_> {
                     ));
                 }
                 let start = (base + p.offset) as usize;
-                let cell = self.ensure_cell(fd, index);
+                let cell = self.ensure_cell(pc, fd, index)?;
                 cell.bytes[start..start + bytes.len()].copy_from_slice(bytes);
                 for d in &mut cell.defined[start..start + bytes.len()] {
                     *d = true;
@@ -6973,6 +7012,136 @@ mod tests {
                 v.detail.contains("uninitialized register r6"),
                 "{}",
                 v.detail
+            );
+        }
+    }
+
+    /// Issue #226: `ensure_cell` allocates `2 * value_size` bytes per distinct
+    /// `(fd, index)` cell, and `value_size` comes from the external maps
+    /// sidecar. The runtime caps the per-map value size and budgets the cell
+    /// count and bytes per execution, so a large `value_size` lookup loop
+    /// stays bounded and an oversized map reports `Unsupported`.
+    mod map_cell_budget {
+        use super::*;
+
+        fn map_cfg(value_size: u32, max_entries: u32) -> RuntimeConfig {
+            let mut maps = HashMap::new();
+            maps.insert(
+                1,
+                MapInfo {
+                    map_type: MapType::Array,
+                    key_size: 4,
+                    value_size,
+                    max_entries,
+                },
+            );
+            RuntimeConfig {
+                maps,
+                ..RuntimeConfig::default()
+            }
+        }
+
+        /// `r6 = 0; loop: r1 = map_fd(1); r2 = r10 - 8; *(u64 *)(r10 - 8) = r6;
+        /// call 1; r6 += 1; if r6 < iters goto loop; r0 = 0; exit`
+        /// (the map fd occupies two instruction slots, as the decoder emits).
+        /// Every iteration looks up a distinct in-range key, so each one
+        /// materializes a fresh cell.
+        fn lookup_loop(value_size: u32, iters: i32) -> Vec<BpfInsn> {
+            vec![
+                BpfInsn::MovImm { dst: 6, imm: 0 },
+                BpfInsn::LdMapFd {
+                    dst: 1,
+                    fd: 1,
+                    key_size: 4,
+                    value_size,
+                    map_type: 0,
+                },
+                BpfInsn::LdImm64Second { imm_hi: 0 },
+                BpfInsn::MovReg { dst: 2, src: 10 },
+                BpfInsn::AddImm { dst: 2, imm: -8 },
+                BpfInsn::StMem {
+                    src: 6,
+                    base: 10,
+                    offset: -8,
+                    size: MemSize::DW,
+                },
+                call(1),
+                BpfInsn::AddImm { dst: 6, imm: 1 },
+                BpfInsn::JltImm {
+                    dst: 6,
+                    imm: iters,
+                    offset: -8,
+                },
+                BpfInsn::MovImm { dst: 0, imm: 0 },
+                exit(),
+            ]
+        }
+
+        #[test]
+        fn oversized_value_size_map_reports_unsupported() {
+            // A kernel-legal ARRAY map may carry a huge `value_size`
+            // (up to KMALLOC_MAX_SIZE); the sidecar is external input, so
+            // touching such a map must not allocate a cell.
+            let vsize = MAX_MAP_VALUE_BYTES as u32 + 1;
+            let cfg = map_cfg(vsize, 1000);
+            let prog = lookup_loop(vsize, 1);
+            let out = run(&prog, &cfg, &base(&cfg));
+            let reason = unsupported_reason(&out);
+            assert!(reason.contains("value_size"), "{reason}");
+            assert!(reason.contains("runtime cap"), "{reason}");
+        }
+
+        #[test]
+        fn oversized_value_size_lookup_loop_stays_bounded() {
+            // The issue reproducer: a 1 MiB value_size with a loop that would
+            // otherwise materialize one cell per iteration (~200 GiB at
+            // max_pc_visits = 100000). The first lookup reports Unsupported,
+            // so the execution stops before a second cell exists.
+            let vsize = 1024 * 1024;
+            let cfg = map_cfg(vsize, 1000);
+            let prog = lookup_loop(vsize, 100_000);
+            let out = run(&prog, &cfg, &base(&cfg));
+            assert!(
+                matches!(out.status, RuntimeStatus::Unsupported { .. }),
+                "{:?}",
+                out.status
+            );
+            assert!(unsupported_reason(&out).contains("runtime cap"));
+            assert_eq!(out.trace.helper_calls.len(), 1);
+        }
+
+        #[test]
+        fn large_but_legal_value_size_loop_hits_the_cell_byte_budget() {
+            // `value_size` at the cap: one cell costs 2 * 64 KiB, so the
+            // per-execution byte budget admits `MAX_EXEC_MAP_BYTES / 128 KiB`
+            // cells. A loop over more distinct keys than that stops there.
+            let vsize = MAX_MAP_VALUE_BYTES as u32;
+            let cfg = map_cfg(vsize, 100_000);
+            let prog = lookup_loop(vsize, 5000);
+            let out = run(&prog, &cfg, &base(&cfg));
+            let reason = unsupported_reason(&out);
+            assert!(reason.contains("byte budget"), "{reason}");
+            let allowed = MAX_EXEC_MAP_BYTES / (2 * MAX_MAP_VALUE_BYTES);
+            assert!(
+                out.trace.helper_calls.len() <= allowed + 1,
+                "lookups: {}",
+                out.trace.helper_calls.len()
+            );
+        }
+
+        #[test]
+        fn cell_count_budget_bounds_a_loop_over_many_distinct_keys() {
+            // Small values: the byte budget is loose, so the cell-count
+            // budget is what stops a loop over many distinct keys.
+            let cfg = map_cfg(8, 100_000);
+            let prog = lookup_loop(8, MAX_EXEC_MAP_CELLS as i32 + 8);
+            let out = run(&prog, &cfg, &base(&cfg));
+            let reason = unsupported_reason(&out);
+            assert!(reason.contains("map cell budget exceeded"), "{reason}");
+            assert!(
+                out.trace.helper_calls.len() <= MAX_EXEC_MAP_CELLS + 1,
+                "lookups: {}",
+                out.trace.helper_calls.len()
             );
         }
     }

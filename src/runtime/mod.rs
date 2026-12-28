@@ -587,6 +587,19 @@ pub const MAX_INPUT_CHANNELS: usize = 256;
 /// Whole-input byte budget (ctx + packet + map payloads).
 pub const MAX_INPUT_BYTES: usize = 64 * 1024;
 
+/// Runtime caps on executor map-cell memory (#226). `ensure_cell` allocates
+/// `2 * value_size` bytes (payload + defined bits) for every distinct
+/// `(fd, index)` cell a program touches, and `value_size` comes from the
+/// external maps sidecar, so a kernel-legal ARRAY map could make one
+/// execution allocate without bound. The executor therefore refuses a map
+/// whose `value_size` exceeds [`MAX_MAP_VALUE_BYTES`], and charges every
+/// materialized cell against a per-execution cell-count and byte budget. A
+/// program that needs more reports [`RuntimeStatus::Unsupported`] instead of
+/// allocating (a clamped cell would change the bounds-check result).
+pub const MAX_MAP_VALUE_BYTES: usize = 64 * 1024;
+pub const MAX_EXEC_MAP_CELLS: usize = 8192;
+pub const MAX_EXEC_MAP_BYTES: usize = 8 * 1024 * 1024;
+
 /// The attacker-controlled input of one deterministic execution.
 ///
 /// Helpers without fixed return semantics consume `helper_scalars` in call
