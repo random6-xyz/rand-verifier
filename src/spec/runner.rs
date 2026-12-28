@@ -2612,7 +2612,13 @@ fn unsigned_cmp_refine(d: Range2, s: Range2, cmp: Cmp) -> (Vec<Range2>, Vec<Rang
                 }
             }
             Cmp::Lt => {
-                if s.0 == 0 || d.0 > s.1 {
+                // dst < src is infeasible only when src is exactly 0
+                // (s.1 == 0 implies s.0 == 0, so the s.1 - 1 below
+                // cannot underflow). A src interval that merely
+                // *starts* at 0 (e.g. a byte loaded from the packet,
+                // [0, 255]) still admits dst < src for dst values up
+                // to s.1 - 1 (#236).
+                if s.1 == 0 || d.0 > s.1 {
                     vec![]
                 } else {
                     let hi = d.1.min(s.1 - 1);
@@ -3463,6 +3469,13 @@ mod tests {
         assert!(t.is_empty(), "100 < 100 is infeasible: {t:?}");
         let (t, _f) = unsigned_cmp_refine((5, 10), (10, 10), Cmp::Lt);
         assert_eq!(t, vec![(5, 9)]);
+        // Lt with a src interval that starts at 0: the taken branch is
+        // feasible (src is not the constant 0) — regression for #236
+        let (t, _f) = unsigned_cmp_refine((0, 255), (0, 255), Cmp::Lt);
+        assert_eq!(t, vec![(0, 254)]);
+        // Lt against the constant 0 is the only infeasible case
+        let (t, _f) = unsigned_cmp_refine((0, 255), (0, 0), Cmp::Lt);
+        assert!(t.is_empty(), "dst < 0 is infeasible: {t:?}");
         // Gt
         let (t, _f) = unsigned_cmp_refine((0, 100), (10, 10), Cmp::Gt);
         assert_eq!(t, vec![(11, 100)]);
@@ -3581,6 +3594,45 @@ mod tests {
             insn_bytes(0x95, 0, 0, 0, 0),
         ];
         assert_eq!(run(&insns), SpecVerdict::Accept);
+    }
+
+    /// Regression for #236: the spec dropped the feasible taken branch
+    /// of an unsigned jlt when the src interval starts at 0, so a
+    /// 6-instruction socket filter whose taken path exits with an
+    /// uninitialized r0 was accepted.
+    #[test]
+    fn spec_jlt_with_byte_src_range_starting_at_zero() {
+        // 0: r6 = *(u8 *)(r1 + 0)   ; r6 in [0,255]
+        // 1: r7 = *(u8 *)(r1 + 1)   ; r7 in [0,255]
+        // 2: if r6 < r7 goto +2     ; taken path jumps to pc 5
+        // 3: r0 = 0
+        // 4: exit                   ; fall-through: safe
+        // 5: exit                   ; taken path: r0 uninitialized
+        let insns = [
+            insn_bytes(0x71, 6, 1, 0, 0),
+            insn_bytes(0x71, 7, 1, 1, 0),
+            insn_bytes(0xad, 6, 7, 2, 0),
+            insn_bytes(0xb7, 0, 0, 0, 0),
+            insn_bytes(0x95, 0, 0, 0, 0),
+            insn_bytes(0x95, 0, 0, 0, 0),
+        ];
+        assert!(
+            reject_contains(&insns, "R0 is uninitialized at exit"),
+            "taken branch must be explored: {:?}",
+            run(&insns)
+        );
+        // sanity: the same program with the taken path made safe is
+        // accepted (the refinement still prunes the infeasible case)
+        let safe = [
+            insn_bytes(0x71, 6, 1, 0, 0),
+            insn_bytes(0x71, 7, 1, 1, 0),
+            insn_bytes(0xad, 6, 7, 2, 0),
+            insn_bytes(0xb7, 0, 0, 0, 0),
+            insn_bytes(0x95, 0, 0, 0, 0),
+            insn_bytes(0xb7, 0, 0, 0, 0),
+            insn_bytes(0x95, 0, 0, 0, 0),
+        ];
+        assert_eq!(run(&safe), SpecVerdict::Accept);
     }
 
     #[test]
