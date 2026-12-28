@@ -3536,7 +3536,10 @@ mod tests {
                 for (lo, hi) in unsigned_cmp_refine(d, src, Cmp::Ne).0 {
                     assert!(
                         lo <= hi,
-                        "inverted interval {(lo, hi)} for {d:?} vs {src:?}"
+                        "inverted interval {:?} for {:?} vs {:?}",
+                        (lo, hi),
+                        d,
+                        src
                     );
                     assert!(
                         d.0 <= lo && hi <= d.1,
@@ -3595,7 +3598,10 @@ mod tests {
                 for (lo, hi) in signed_cmp_refine(d, src, Cmp::Ne).0 {
                     assert!(
                         lo <= hi,
-                        "inverted interval {(lo, hi)} for {d:?} vs {src:?}"
+                        "inverted interval {:?} for {:?} vs {:?}",
+                        (lo, hi),
+                        d,
+                        src
                     );
                     assert!(
                         d.0 <= lo && hi <= d.1,
@@ -3624,6 +3630,36 @@ mod tests {
             insn_bytes(opcode::MOV_IMM, 0, 0, 0, 0),
             insn_bytes(opcode::EXIT, 0, 0, 0, 0),
             insn_bytes(opcode::JLT_IMM, 2, 0, 2, 10), // jlt r2, 10, +2 -> pc 9
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0), // r0 uninitialized
+        ];
+        let v = run(&insns);
+        assert!(
+            matches!(v, SpecVerdict::Accept),
+            "#241: kernel-accepted program must not be rejected: {v:?}"
+        );
+    }
+
+    /// Regression for #241, in the shape that actually exposes the
+    /// widening: scalar_with_tnum clamps lo/hi to the tnum, so a
+    /// constant dst hides the bug. Here the dst range is [10,25] with
+    /// an unknown tnum (/ 16 has no tnum rule), so the un-clamped Ne
+    /// taken interval (8, 25) really does widen the range to [8,25]
+    /// and the jlt r6, 10 at pc 8 keeps a phantom taken path to the
+    /// uninitialized exit at pc 11.
+    #[test]
+    fn spec_jne_taken_widening_exposed_with_loose_tnum() {
+        let insns = [
+            insn_bytes(0x71, 6, 1, 0, 0), // r6 = *(u8 *)(r1 + 0) -> [0,255]
+            insn_bytes(opcode::DIV_IMM, 6, 0, 0, 16), // r6 /= 16 -> [0,15]
+            insn_bytes(opcode::ADD_IMM, 6, 0, 0, 10), // r6 += 10 -> [10,25]
+            insn_bytes(0x71, 7, 1, 1, 0), // r7 = *(u8 *)(r1 + 1) -> [0,255]
+            insn_bytes(opcode::AND_IMM, 7, 0, 0, 7), // r7 &= 7 -> [0,7]
+            insn_bytes(opcode::JNE, 6, 7, 2, 0), // jne r6, r7, +2 -> pc 8 (always taken)
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+            insn_bytes(opcode::JLT_IMM, 6, 0, 2, 10), // jlt r6, 10, +2 -> pc 11 (never taken)
             insn_bytes(opcode::MOV_IMM, 0, 0, 0, 0),
             insn_bytes(opcode::EXIT, 0, 0, 0, 0),
             insn_bytes(opcode::EXIT, 0, 0, 0, 0), // r0 uninitialized
