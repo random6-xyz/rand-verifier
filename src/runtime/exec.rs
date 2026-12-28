@@ -56,9 +56,25 @@ const MAX_REGISTER_OBSERVATIONS: usize = 64;
 const EINVAL: u64 = -22i64 as u64;
 const E2BIG: u64 = -7i64 as u64;
 
-/// Modelled ring buffer capacity: reservations above it fail like a full
-/// ring. The runtime does not know the map's real ring size.
+/// Upper bound on a modelled ring buffer's capacity and on a single
+/// reservation (#227). The kernel's `RINGBUF_MAX_RECORD_SZ` is `UINT_MAX/4`;
+/// the model caps both so map metadata cannot make it allocate unbounded
+/// memory.
 const RINGBUF_MODEL_CAPACITY: u64 = 1 << 20;
+
+/// `BPF_RINGBUF_HDR_SZ` (`kernel/bpf/ringbuf.c`): every reservation carries an
+/// 8-byte header that counts towards the ring's occupancy.
+const RINGBUF_HDR_SZ: u64 = 8;
+
+/// `PAGE_SIZE`: the kernel only accepts ring buffers that are a power of two
+/// and page aligned (`ringbuf_map_alloc`), so the model never goes below a
+/// page.
+const RINGBUF_MIN_CAPACITY: u64 = 4096;
+
+/// Per-execution cap on the bytes retained by live ring buffer reservations
+/// (#227). Reaching it is a model limitation (`Unsupported`), not a program
+/// violation.
+const MAX_RINGBUF_RETAINED_BYTES: usize = 8 << 20;
 
 /// `DYNPTR_MAX_SIZE` (`kernel/bpf/helpers.c`): the upper 8 bits of the
 /// dynptr size are reserved.
@@ -86,8 +102,9 @@ const MAX_BTF_OBJECTS: usize = 64;
 
 use super::solve::{MAX_BRANCHES, SymState, SymVal};
 use super::{
-    BranchConstraint, BranchOp, GapClass, Origin, Ptr, PtrRegion, RegObservation, RtValue,
-    RuntimeConfig, RuntimeInput, RuntimeOutcome, RuntimeStatus, TraceSummary, Violation,
+    BranchConstraint, BranchOp, GapClass, MAX_EXEC_MAP_BYTES, MAX_EXEC_MAP_CELLS,
+    MAX_MAP_VALUE_BYTES, Origin, Ptr, PtrRegion, RegObservation, RtValue, RuntimeConfig,
+    RuntimeInput, RuntimeOutcome, RuntimeStatus, TraceSummary, Violation,
 };
 
 type R<T> = Result<T, ExecError>;
@@ -137,6 +154,11 @@ struct RingSlice {
     bytes: Vec<u8>,
     defined: Vec<bool>,
     released: bool,
+    /// Ring map fd this reservation was made on.
+    map_fd: u32,
+    /// Ring bytes the reservation occupies
+    /// (`round_up(size + BPF_RINGBUF_HDR_SZ, 8)`); released with the slice.
+    reserved: usize,
 }
 
 /// A dynptr over a local memory range. `valid == false` records the empty
@@ -182,7 +204,12 @@ enum KptrKey {
 
 struct Memory {
     cells: BTreeMap<(u32, u64), MapCell>,
+    /// Bytes held by `cells` (`bytes` + `defined`), charged against
+    /// `MAX_EXEC_MAP_BYTES` (#226).
+    cell_bytes: usize,
     ring: Vec<RingSlice>,
+    /// Occupied bytes per ring map fd (live reservations only, #227).
+    ring_occupied: HashMap<u32, usize>,
     dynptrs: HashMap<DynptrKey, DynptrSlot>,
     /// Slices issued from each dynptr slot (invalidated with the slot).
     dynptr_slices: HashMap<DynptrKey, Vec<SliceKey>>,
@@ -198,7 +225,9 @@ impl Memory {
     fn new() -> Self {
         Self {
             cells: BTreeMap::new(),
+            cell_bytes: 0,
             ring: Vec::new(),
+            ring_occupied: HashMap::new(),
             dynptrs: HashMap::new(),
             dynptr_slices: HashMap::new(),
             invalid_slices: HashSet::new(),
@@ -395,6 +424,17 @@ fn next_ordinal(map: &mut HashMap<u32, u32>, pc: u32) -> u32 {
     let ordinal = *entry;
     *entry += 1;
     ordinal
+}
+
+/// Modelled capacity of a ring buffer map: for `BPF_MAP_TYPE_RINGBUF`
+/// `max_entries` is the ring size in bytes. The kernel rejects ring buffers
+/// that are not a power of two and not page aligned (`ringbuf_map_alloc`), so
+/// the model rounds up to the next power of two, never below a page, and caps
+/// the result at `RINGBUF_MODEL_CAPACITY` (#227).
+fn ringbuf_capacity(info: &MapInfo) -> u64 {
+    (info.max_entries as u64)
+        .next_power_of_two()
+        .clamp(RINGBUF_MIN_CAPACITY, RINGBUF_MODEL_CAPACITY)
 }
 
 fn ptr_region_kind(region: PtrRegion) -> &'static str {
@@ -829,7 +869,13 @@ impl Exec<'_> {
 
     // ── memory helpers ─────────────────────────────────────────────────────
 
-    fn ensure_cell(&mut self, fd: u32, index: u64) -> &mut MapCell {
+    /// Materialize the cell for `(fd, index)`. A cell costs `2 * value_size`
+    /// bytes (payload + defined bits) and `value_size` is external input, so
+    /// the allocation is capped per map and budgeted per execution (#226).
+    /// Exceeding either cap is reported as `Unsupported` rather than
+    /// allocated or silently clamped (a clamped cell would change the
+    /// bounds-check result).
+    fn ensure_cell(&mut self, pc: u32, fd: u32, index: u64) -> R<&mut MapCell> {
         if !self.mem.cells.contains_key(&(fd, index)) {
             let vsize = self
                 .cfg
@@ -837,6 +883,33 @@ impl Exec<'_> {
                 .get(&fd)
                 .map(|m| m.value_size as usize)
                 .unwrap_or(0);
+            if vsize > MAX_MAP_VALUE_BYTES {
+                return Err(self.unsupported(
+                    pc,
+                    format!(
+                        "map fd {fd} value_size {vsize} exceeds the runtime cap of {MAX_MAP_VALUE_BYTES} bytes"
+                    ),
+                ));
+            }
+            let cost = vsize.saturating_mul(2);
+            if self.mem.cells.len() >= MAX_EXEC_MAP_CELLS {
+                return Err(self.unsupported(
+                    pc,
+                    format!(
+                        "map cell budget exceeded: {} cells materialized (cap {MAX_EXEC_MAP_CELLS})",
+                        self.mem.cells.len()
+                    ),
+                ));
+            }
+            if self.mem.cell_bytes.saturating_add(cost) > MAX_EXEC_MAP_BYTES {
+                return Err(self.unsupported(
+                    pc,
+                    format!(
+                        "map cell byte budget exceeded: {} bytes materialized (cap {MAX_EXEC_MAP_BYTES})",
+                        self.mem.cell_bytes
+                    ),
+                ));
+            }
             let mut bytes = vec![0u8; vsize];
             if let Some(src) = self.input.map_values.get(&(fd, index)) {
                 let n = src.len().min(vsize);
@@ -846,8 +919,9 @@ impl Exec<'_> {
             self.mem
                 .cells
                 .insert((fd, index), MapCell { bytes, defined });
+            self.mem.cell_bytes += cost;
         }
-        self.mem.cells.get_mut(&(fd, index)).expect("just inserted")
+        Ok(self.mem.cells.get_mut(&(fd, index)).expect("just inserted"))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1420,7 +1494,7 @@ impl Exec<'_> {
     ) -> R<RtValue> {
         let (fd, index, map_off, _) = self.map_resolve(pc, insn, ptr, insn_off, size, false)?;
         let (raw, uninit) = {
-            let cell = self.ensure_cell(fd, index);
+            let cell = self.ensure_cell(pc, fd, index)?;
             let mut uninit = None;
             for i in 0..size {
                 if !cell.defined[map_off as usize + i] {
@@ -1505,7 +1579,7 @@ impl Exec<'_> {
         let bits = value.bits();
         let src = bits.to_le_bytes();
         let too_big = {
-            let cell = self.ensure_cell(fd, index);
+            let cell = self.ensure_cell(pc, fd, index)?;
             if map_off as usize + size > cell.bytes.len() {
                 true
             } else {
@@ -3719,7 +3793,7 @@ impl Exec<'_> {
             Ok(RtValue::scalar(0, Origin::Helper { id: 1, pc }))
         } else {
             // ensure the entry exists so the read is recorded
-            let _ = self.ensure_cell(fd, index);
+            self.ensure_cell(pc, fd, index)?;
             Ok(RtValue::Ptr(Ptr::new(PtrRegion::MapValue { fd, index }, 0)))
         }
     }
@@ -3757,7 +3831,7 @@ impl Exec<'_> {
             ));
         }
         let (n, copied) = {
-            let cell = self.ensure_cell(fd, index);
+            let cell = self.ensure_cell(pc, fd, index)?;
             let n = value_bytes.len().min(cell.bytes.len());
             cell.bytes[..n].copy_from_slice(&value_bytes[..n]);
             for d in &mut cell.defined[..n] {
@@ -3810,17 +3884,39 @@ impl Exec<'_> {
             let result = sym.ringbuf_reserve_result(d, size, size_sym.as_ref(), nonzero_bits);
             self.call_sym = Some(result);
         }
-        // Size 0 is a legal (empty) reservation; only a full ring (modeled
-        // by a fixed capacity) or explicit failure yields NULL.
+        // Size 0 is a legal (empty) reservation; only an explicit failure, a
+        // size above the model cap or a full ring yields NULL.
         if decision & 1 != 0 || flags != 0 || size > RINGBUF_MODEL_CAPACITY {
             return Ok(RtValue::scalar(0, Origin::Helper { id: 131, pc }));
         }
+        // `__bpf_ringbuf_reserve` charges `round_up(size + hdr, 8)` bytes
+        // against the ring and fails when that exceeds `rb->mask`
+        // (`bpf_ringbuf_has_space`: `new_prod_pos - cons_pos > rb->mask`), so
+        // one byte of the ring always stays free (#227).
+        let reserved = (size + RINGBUF_HDR_SZ).next_multiple_of(8) as usize;
+        let capacity = ringbuf_capacity(&info) as usize;
+        let occupied = self.mem.ring_occupied.get(&fd).copied().unwrap_or(0);
+        if occupied + reserved > capacity - 1 {
+            // A full ring returns NULL; keep the symbolic result in sync.
+            self.call_sym = self.sym_const(0);
+            return Ok(RtValue::scalar(0, Origin::Helper { id: 131, pc }));
+        }
+        let retained: usize = self.mem.ring_occupied.values().sum();
+        if retained + reserved > MAX_RINGBUF_RETAINED_BYTES {
+            return Err(self.unsupported(
+                pc,
+                format!("ringbuf reservations retain more than {MAX_RINGBUF_RETAINED_BYTES} bytes"),
+            ));
+        }
         let len = size as usize;
         let id_slice = self.mem.ring.len() as u32;
+        *self.mem.ring_occupied.entry(fd).or_insert(0) += reserved;
         self.mem.ring.push(RingSlice {
             bytes: vec![0u8; len],
             defined: vec![true; len],
             released: false,
+            map_fd: fd,
+            reserved,
         });
         Ok(RtValue::Ptr(Ptr::new(
             PtrRegion::Ringbuf { id: id_slice },
@@ -3865,6 +3961,19 @@ impl Exec<'_> {
             ));
         }
         slice.released = true;
+        // Submit/discard reclaims the record: drop the payload buffers and
+        // the ring bytes the reservation occupied (#227). The slice entry
+        // itself stays so a stale pointer still reports access-after-release
+        // and a second release still reports a double release.
+        slice.bytes = Vec::new();
+        slice.defined = Vec::new();
+        let (map_fd, reserved) = (slice.map_fd, slice.reserved);
+        if let Some(occupied) = self.mem.ring_occupied.get_mut(&map_fd) {
+            *occupied = occupied.saturating_sub(reserved);
+            if *occupied == 0 {
+                self.mem.ring_occupied.remove(&map_fd);
+            }
+        }
         // RET_VOID: the model keeps the historical zero result (a program
         // that reads R0 afterwards is rejected by the kernel at load time).
         Ok(RtValue::scalar(0, Origin::Helper { id, pc }))
@@ -3977,7 +4086,7 @@ impl Exec<'_> {
         match target.region {
             PtrRegion::MapValue { fd, index } => {
                 let start = target.offset + dyn_off as i64;
-                let cell = self.ensure_cell(fd, index);
+                let cell = self.ensure_cell(pc, fd, index)?;
                 if start < 0 || start as usize + len > cell.bytes.len() {
                     return Err(self.unsupported(pc, "dynptr target range outside the map value"));
                 }
@@ -4025,7 +4134,7 @@ impl Exec<'_> {
         match target.region {
             PtrRegion::MapValue { fd, index } => {
                 let start = target.offset + dyn_off as i64;
-                let cell = self.ensure_cell(fd, index);
+                let cell = self.ensure_cell(pc, fd, index)?;
                 if start < 0 || start as usize + bytes.len() > cell.bytes.len() {
                     return Err(self.unsupported(pc, "dynptr target range outside the map value"));
                 }
@@ -4093,7 +4202,7 @@ impl Exec<'_> {
                 }
                 let start = p.offset as usize;
                 let privileged = self.cfg.privileged;
-                let cell = self.ensure_cell(fd, index);
+                let cell = self.ensure_cell(pc, fd, index)?;
                 for i in start..start + size {
                     if !cell.defined[i] && !privileged {
                         return Err(self.viol(
@@ -4135,7 +4244,7 @@ impl Exec<'_> {
                     ));
                 }
                 let start = (base + p.offset) as usize;
-                let cell = self.ensure_cell(fd, index);
+                let cell = self.ensure_cell(pc, fd, index)?;
                 Ok((start..start + size).map(|i| cell.bytes[i]).collect())
             }
             _ => Err(self.viol(
@@ -4194,7 +4303,7 @@ impl Exec<'_> {
                     ));
                 }
                 let start = p.offset as usize;
-                let cell = self.ensure_cell(fd, index);
+                let cell = self.ensure_cell(pc, fd, index)?;
                 cell.bytes[start..start + bytes.len()].copy_from_slice(bytes);
                 for d in &mut cell.defined[start..start + bytes.len()] {
                     *d = true;
@@ -4220,7 +4329,7 @@ impl Exec<'_> {
                     ));
                 }
                 let start = (base + p.offset) as usize;
-                let cell = self.ensure_cell(fd, index);
+                let cell = self.ensure_cell(pc, fd, index)?;
                 cell.bytes[start..start + bytes.len()].copy_from_slice(bytes);
                 for d in &mut cell.defined[start..start + bytes.len()] {
                     *d = true;
@@ -6339,6 +6448,196 @@ mod tests {
         );
     }
 
+    fn ringbuf_cfg(max_entries: u32) -> RuntimeConfig {
+        let mut cfg = helper_cfg();
+        cfg.maps.insert(
+            2,
+            MapInfo {
+                map_type: MapType::Ringbuf,
+                key_size: 0,
+                value_size: 0,
+                max_entries,
+            },
+        );
+        cfg
+    }
+
+    /// #227: the ring's capacity comes from the map metadata (`max_entries`
+    /// is the ring size in bytes). A 2048-byte reservation occupies
+    /// `round_up(2048 + 8, 8) = 2056` bytes, so a second one does not fit a
+    /// 4096-byte ring and returns NULL like the kernel.
+    #[test]
+    fn ringbuf_full_ring_returns_null() {
+        let cfg = ringbuf_cfg(4096);
+        let mut prog = ringbuf_reserve(0, 2048);
+        prog.extend([
+            BpfInsn::JeqImm {
+                dst: 0,
+                imm: 0,
+                offset: 6,
+            },
+            BpfInsn::LdMapFd {
+                dst: 1,
+                fd: 2,
+                key_size: 0,
+                value_size: 0,
+                map_type: 1,
+            },
+            BpfInsn::MovImm { dst: 2, imm: 2048 },
+            BpfInsn::MovImm { dst: 3, imm: 0 },
+            call(131),
+            BpfInsn::MovImm { dst: 0, imm: 0 },
+            exit(),
+            BpfInsn::MovImm { dst: 0, imm: 1 },
+            exit(),
+        ]);
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        assert_eq!(out.trace.retval, Some(0));
+    }
+
+    /// #227: submit/discard reclaims the reservation, so the same ring bytes
+    /// can be reserved again.
+    #[test]
+    fn ringbuf_release_reclaims_the_reserved_bytes() {
+        let cfg = ringbuf_cfg(4096);
+        let mut prog = ringbuf_reserve(0, 2048);
+        prog.extend([
+            BpfInsn::JeqImm {
+                dst: 0,
+                imm: 0,
+                offset: 11,
+            },
+            BpfInsn::MovReg { dst: 6, src: 0 },
+            BpfInsn::MovReg { dst: 1, src: 6 },
+            BpfInsn::MovImm { dst: 2, imm: 0 },
+            call(132),
+            BpfInsn::LdMapFd {
+                dst: 1,
+                fd: 2,
+                key_size: 0,
+                value_size: 0,
+                map_type: 1,
+            },
+            BpfInsn::MovImm { dst: 2, imm: 2048 },
+            BpfInsn::MovImm { dst: 3, imm: 0 },
+            call(131),
+            BpfInsn::JeqImm {
+                dst: 0,
+                imm: 0,
+                offset: 2,
+            },
+            BpfInsn::MovImm { dst: 0, imm: 0 },
+            exit(),
+            BpfInsn::MovImm { dst: 0, imm: 1 },
+            exit(),
+        ]);
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        assert_eq!(out.trace.retval, Some(0));
+    }
+
+    /// #227: a reserve-in-a-loop reproducer stays bounded — the ring fills
+    /// after three 1024-byte reservations and every further reserve returns
+    /// NULL instead of allocating another buffer.
+    #[test]
+    fn ringbuf_reserve_loop_fills_the_ring_and_stops() {
+        let cfg = ringbuf_cfg(4096);
+        let prog = vec![
+            BpfInsn::MovImm { dst: 6, imm: 0 },
+            BpfInsn::LdMapFd {
+                dst: 1,
+                fd: 2,
+                key_size: 0,
+                value_size: 0,
+                map_type: 1,
+            },
+            BpfInsn::MovImm { dst: 2, imm: 1024 },
+            BpfInsn::MovImm { dst: 3, imm: 0 },
+            call(131),
+            BpfInsn::JeqImm {
+                dst: 0,
+                imm: 0,
+                offset: 2,
+            },
+            BpfInsn::AddImm { dst: 6, imm: 1 },
+            BpfInsn::Jmp { offset: -7 },
+            BpfInsn::MovReg { dst: 0, src: 6 },
+            exit(),
+        ];
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        assert_eq!(out.trace.retval, Some(3));
+    }
+
+    /// #227: the issue's reproducer (a counter loop reserving 1 MiB with a
+    /// 4096-byte ring) retains nothing: every reservation returns NULL, so a
+    /// later 4080-byte reservation still fits the empty ring.
+    #[test]
+    fn ringbuf_oversized_reserve_loop_retains_nothing() {
+        let cfg = ringbuf_cfg(4096);
+        let prog = vec![
+            BpfInsn::MovImm { dst: 6, imm: 0 },
+            BpfInsn::LdMapFd {
+                dst: 1,
+                fd: 2,
+                key_size: 0,
+                value_size: 0,
+                map_type: 1,
+            },
+            BpfInsn::MovImm {
+                dst: 2,
+                imm: 1 << 20,
+            },
+            BpfInsn::MovImm { dst: 3, imm: 0 },
+            call(131),
+            BpfInsn::AddImm { dst: 6, imm: 1 },
+            BpfInsn::JltImm {
+                dst: 6,
+                imm: 64,
+                offset: -6,
+            },
+            BpfInsn::LdMapFd {
+                dst: 1,
+                fd: 2,
+                key_size: 0,
+                value_size: 0,
+                map_type: 1,
+            },
+            BpfInsn::MovImm { dst: 2, imm: 4080 },
+            BpfInsn::MovImm { dst: 3, imm: 0 },
+            call(131),
+            BpfInsn::JeqImm {
+                dst: 0,
+                imm: 0,
+                offset: 2,
+            },
+            BpfInsn::MovImm { dst: 0, imm: 64 },
+            exit(),
+            BpfInsn::MovImm { dst: 0, imm: 1 },
+            exit(),
+        ];
+        let out = run(&prog, &cfg, &base(&cfg));
+        assert!(
+            matches!(out.status, RuntimeStatus::Clean),
+            "{:?}",
+            out.status
+        );
+        assert_eq!(out.trace.retval, Some(64));
+    }
+
     // ── released-dynptr slices and callee frames ───────────────────────────
 
     #[test]
@@ -6713,6 +7012,136 @@ mod tests {
                 v.detail.contains("uninitialized register r6"),
                 "{}",
                 v.detail
+            );
+        }
+    }
+
+    /// Issue #226: `ensure_cell` allocates `2 * value_size` bytes per distinct
+    /// `(fd, index)` cell, and `value_size` comes from the external maps
+    /// sidecar. The runtime caps the per-map value size and budgets the cell
+    /// count and bytes per execution, so a large `value_size` lookup loop
+    /// stays bounded and an oversized map reports `Unsupported`.
+    mod map_cell_budget {
+        use super::*;
+
+        fn map_cfg(value_size: u32, max_entries: u32) -> RuntimeConfig {
+            let mut maps = HashMap::new();
+            maps.insert(
+                1,
+                MapInfo {
+                    map_type: MapType::Array,
+                    key_size: 4,
+                    value_size,
+                    max_entries,
+                },
+            );
+            RuntimeConfig {
+                maps,
+                ..RuntimeConfig::default()
+            }
+        }
+
+        /// `r6 = 0; loop: r1 = map_fd(1); r2 = r10 - 8; *(u64 *)(r10 - 8) = r6;
+        /// call 1; r6 += 1; if r6 < iters goto loop; r0 = 0; exit`
+        /// (the map fd occupies two instruction slots, as the decoder emits).
+        /// Every iteration looks up a distinct in-range key, so each one
+        /// materializes a fresh cell.
+        fn lookup_loop(value_size: u32, iters: i32) -> Vec<BpfInsn> {
+            vec![
+                BpfInsn::MovImm { dst: 6, imm: 0 },
+                BpfInsn::LdMapFd {
+                    dst: 1,
+                    fd: 1,
+                    key_size: 4,
+                    value_size,
+                    map_type: 0,
+                },
+                BpfInsn::LdImm64Second { imm_hi: 0 },
+                BpfInsn::MovReg { dst: 2, src: 10 },
+                BpfInsn::AddImm { dst: 2, imm: -8 },
+                BpfInsn::StMem {
+                    src: 6,
+                    base: 10,
+                    offset: -8,
+                    size: MemSize::DW,
+                },
+                call(1),
+                BpfInsn::AddImm { dst: 6, imm: 1 },
+                BpfInsn::JltImm {
+                    dst: 6,
+                    imm: iters,
+                    offset: -8,
+                },
+                BpfInsn::MovImm { dst: 0, imm: 0 },
+                exit(),
+            ]
+        }
+
+        #[test]
+        fn oversized_value_size_map_reports_unsupported() {
+            // A kernel-legal ARRAY map may carry a huge `value_size`
+            // (up to KMALLOC_MAX_SIZE); the sidecar is external input, so
+            // touching such a map must not allocate a cell.
+            let vsize = MAX_MAP_VALUE_BYTES as u32 + 1;
+            let cfg = map_cfg(vsize, 1000);
+            let prog = lookup_loop(vsize, 1);
+            let out = run(&prog, &cfg, &base(&cfg));
+            let reason = unsupported_reason(&out);
+            assert!(reason.contains("value_size"), "{reason}");
+            assert!(reason.contains("runtime cap"), "{reason}");
+        }
+
+        #[test]
+        fn oversized_value_size_lookup_loop_stays_bounded() {
+            // The issue reproducer: a 1 MiB value_size with a loop that would
+            // otherwise materialize one cell per iteration (~200 GiB at
+            // max_pc_visits = 100000). The first lookup reports Unsupported,
+            // so the execution stops before a second cell exists.
+            let vsize = 1024 * 1024;
+            let cfg = map_cfg(vsize, 1000);
+            let prog = lookup_loop(vsize, 100_000);
+            let out = run(&prog, &cfg, &base(&cfg));
+            assert!(
+                matches!(out.status, RuntimeStatus::Unsupported { .. }),
+                "{:?}",
+                out.status
+            );
+            assert!(unsupported_reason(&out).contains("runtime cap"));
+            assert_eq!(out.trace.helper_calls.len(), 1);
+        }
+
+        #[test]
+        fn large_but_legal_value_size_loop_hits_the_cell_byte_budget() {
+            // `value_size` at the cap: one cell costs 2 * 64 KiB, so the
+            // per-execution byte budget admits `MAX_EXEC_MAP_BYTES / 128 KiB`
+            // cells. A loop over more distinct keys than that stops there.
+            let vsize = MAX_MAP_VALUE_BYTES as u32;
+            let cfg = map_cfg(vsize, 100_000);
+            let prog = lookup_loop(vsize, 5000);
+            let out = run(&prog, &cfg, &base(&cfg));
+            let reason = unsupported_reason(&out);
+            assert!(reason.contains("byte budget"), "{reason}");
+            let allowed = MAX_EXEC_MAP_BYTES / (2 * MAX_MAP_VALUE_BYTES);
+            assert!(
+                out.trace.helper_calls.len() <= allowed + 1,
+                "lookups: {}",
+                out.trace.helper_calls.len()
+            );
+        }
+
+        #[test]
+        fn cell_count_budget_bounds_a_loop_over_many_distinct_keys() {
+            // Small values: the byte budget is loose, so the cell-count
+            // budget is what stops a loop over many distinct keys.
+            let cfg = map_cfg(8, 100_000);
+            let prog = lookup_loop(8, MAX_EXEC_MAP_CELLS as i32 + 8);
+            let out = run(&prog, &cfg, &base(&cfg));
+            let reason = unsupported_reason(&out);
+            assert!(reason.contains("map cell budget exceeded"), "{reason}");
+            assert!(
+                out.trace.helper_calls.len() <= MAX_EXEC_MAP_CELLS + 1,
+                "lookups: {}",
+                out.trace.helper_calls.len()
             );
         }
     }
