@@ -56,7 +56,7 @@ class GapCampaignSelftestTests(unittest.TestCase):
             {"id": "plain_accept", "expected": "ACCEPT", "prog_type": "socket_filter", "fixups": []},
             {"id": "fixup_accept", "expected": "ACCEPT", "prog_type": "socket_filter", "fixups": ["map_fd"]},
             {"id": "fixup_verbose", "expected": "VERBOSE_ACCEPT", "prog_type": "", "fixups": ["kfunc_call"]},
-            {"id": "no_fixup_key", "expected": "VERBOSE_ACCEPT", "prog_type": "xdp"},
+            {"id": "no_fixup_key", "expected": "VERBOSE_ACCEPT"},
             {"id": "reject_row", "expected": "REJECT", "prog_type": "socket_filter", "fixups": []},
         ]
         (corpus / "manifest.jsonl").write_text(
