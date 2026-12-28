@@ -1792,7 +1792,7 @@ impl<'a> SpecRunner<'a> {
             return Err(self.failure(pc, format!("release of unacquired reference id={ref_id}")));
         }
         match proto.ret {
-            SpecRet::Zero => state.set_reg(0, SpecValue::const_scalar(0)),
+            SpecRet::Uninit => state.set_reg(0, SpecValue::Uninit),
             SpecRet::UnknownScalar => state.set_reg(0, SpecValue::unknown_scalar()),
             SpecRet::UnknownU32 => {
                 state.set_reg(0, SpecValue::scalar_range(0, u32::MAX as u64));
