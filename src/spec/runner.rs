@@ -30,6 +30,12 @@ use super::value::{
     SpecValue, as_signed, range32, rng_add, rng_and, rng_arsh, rng_lsh, rng_mul, rng_or, rng_rsh,
     rng_sub, rng_xor,
 };
+use crate::helper::mem_size_or_zero_args;
+
+/// The kernel's `bpf_register_is_null`: a scalar known to be the constant 0.
+fn is_const_zero(v: SpecValue) -> bool {
+    matches!(v, SpecValue::Scalar { lo: 0, hi: 0, .. })
+}
 
 /// A safety violation — the spec's rejection reason (displayed in the
 /// verdict report).
@@ -1921,13 +1927,26 @@ impl<'a> SpecRunner<'a> {
             }
         };
         if ok {
-            Ok(())
-        } else {
-            Err(self.failure(
-                pc,
-                format!("R{reg} type mismatch for helper argument {expected:?}"),
-            ))
+            return Ok(());
         }
+        // The kernel's `check_helper_mem_access` default branch accepts a
+        // constant NULL pointer for an `ARG_MEM_SIZE_OR_ZERO` memory argument
+        // whose size argument is the constant 0 (#233).
+        if let Some((mem_arg, size_arg)) = mem_size_or_zero_args(id)
+            && mem_arg == arg_idx
+            && matches!(
+                expected,
+                SpecArg::PtrToStack | SpecArg::PtrToMem | SpecArg::PtrToMapValue
+            )
+            && is_const_zero(actual)
+            && is_const_zero(state.reg((size_arg + 1) as u8))
+        {
+            return Ok(());
+        }
+        Err(self.failure(
+            pc,
+            format!("R{reg} type mismatch for helper argument {expected:?}"),
+        ))
     }
 
     // ── memory access ─────────────────────────────────────────────────
@@ -4013,6 +4032,80 @@ mod tests {
             insn_bytes(opcode::EXIT, 0, 0, 0, 0),
         ]);
         assert!(matches!(v, SpecVerdict::Accept), "jmp32 jset: {v:?}");
+    }
+
+    /// #233: a constant NULL pointer is accepted for the
+    /// `ARG_MEM_SIZE_OR_ZERO` memory arguments when the paired size argument
+    /// is the constant 0; a non-zero size keeps rejecting it.
+    #[test]
+    fn spec_null_buffer_with_zero_size_is_accepted() {
+        let program: [BpfInsn; 0] = [];
+        let maps = HashMap::new();
+        let mut runner = spec_runner(&program, &maps);
+
+        // dynptr_from_mem(NULL, 0, 0, fp-16)
+        let mut state = SpecState::initial();
+        state.set_reg(1, SpecValue::const_scalar(0));
+        state.set_reg(2, SpecValue::const_scalar(0));
+        state.set_reg(3, SpecValue::const_scalar(0));
+        state.set_reg(
+            4,
+            SpecValue::PtrToStack {
+                lo: -16,
+                hi: -16,
+                frameno: 0,
+            },
+        );
+        runner.helper_call(&mut state, 0, 197).unwrap();
+
+        // dynptr_read(NULL, 0, src = fp-16, 0, 0)
+        state.set_reg(1, SpecValue::const_scalar(0));
+        state.set_reg(2, SpecValue::const_scalar(0));
+        state.set_reg(
+            3,
+            SpecValue::PtrToStack {
+                lo: -16,
+                hi: -16,
+                frameno: 0,
+            },
+        );
+        state.set_reg(4, SpecValue::const_scalar(0));
+        state.set_reg(5, SpecValue::const_scalar(0));
+        runner.helper_call(&mut state, 0, 201).unwrap();
+
+        // dynptr_write(dst = fp-16, 0, NULL, 0, 0)
+        state.set_reg(
+            1,
+            SpecValue::PtrToStack {
+                lo: -16,
+                hi: -16,
+                frameno: 0,
+            },
+        );
+        state.set_reg(2, SpecValue::const_scalar(0));
+        state.set_reg(3, SpecValue::const_scalar(0));
+        state.set_reg(4, SpecValue::const_scalar(0));
+        state.set_reg(5, SpecValue::const_scalar(0));
+        runner.helper_call(&mut state, 0, 202).unwrap();
+
+        // NULL with a non-zero size still rejects
+        let mut state = SpecState::initial();
+        state.set_reg(1, SpecValue::const_scalar(0));
+        state.set_reg(2, SpecValue::const_scalar(8));
+        state.set_reg(3, SpecValue::const_scalar(0));
+        state.set_reg(
+            4,
+            SpecValue::PtrToStack {
+                lo: -16,
+                hi: -16,
+                frameno: 0,
+            },
+        );
+        let err = runner.helper_call(&mut state, 0, 197).unwrap_err();
+        assert!(
+            matches!(err, SpecVerdict::Reject(ref f) if f.message.contains("type mismatch")),
+            "{err:?}"
+        );
     }
 
     #[test]
