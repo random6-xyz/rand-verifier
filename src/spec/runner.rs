@@ -25,12 +25,12 @@ use crate::insn::{BpfInsn, MemSize};
 use crate::tnum::Tnum;
 
 use super::helper::{SpecArg, SpecRet, dynptr_slots_of, spec_helper};
-use crate::helper::mem_size_or_zero_args;
 use super::state::{SPEC_SLOTS, SPEC_STACK_SIZE, SpecFrame, SpecStack, SpecState, Spill};
 use super::value::{
     SpecValue, as_signed, range32, rng_add, rng_and, rng_arsh, rng_lsh, rng_mul, rng_or, rng_rsh,
     rng_sub, rng_xor,
 };
+use crate::helper::mem_size_or_zero_args;
 
 /// The kernel's `bpf_register_is_null`: a scalar known to be the constant 0.
 fn is_const_zero(v: SpecValue) -> bool {
@@ -4003,7 +4003,6 @@ mod tests {
         runner.helper_call(&mut state, 0, 197).unwrap();
 
         // dynptr_read(NULL, 0, src = fp-16, 0, 0)
-        let mut state = state;
         state.set_reg(1, SpecValue::const_scalar(0));
         state.set_reg(2, SpecValue::const_scalar(0));
         state.set_reg(

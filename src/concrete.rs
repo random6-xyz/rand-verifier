@@ -2376,10 +2376,7 @@ fn check_concrete_helper_args(
                 ArgType::PtrToStack | ArgType::PtrToMem | ArgType::PtrToMapValue
             )
             && matches!(actual, ConcreteValue::Scalar(0))
-            && matches!(
-                state.regs[size_arg + 1],
-                Some(ConcreteValue::Scalar(0))
-            )
+            && matches!(state.regs[size_arg + 1], Some(ConcreteValue::Scalar(0)))
         {
             continue;
         }

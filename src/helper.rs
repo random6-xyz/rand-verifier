@@ -441,7 +441,7 @@ fn null_zero_size_arg(
     {
         return false;
     }
-    read_reg(pc, state, (size_arg + 1) as u8).is_ok_and(|size| is_null_scalar(size))
+    read_reg(pc, state, (size_arg + 1) as u8).is_ok_and(is_null_scalar)
 }
 
 /// Validate R1..R5 against the helper's argument types, mirroring the
