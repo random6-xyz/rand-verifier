@@ -191,22 +191,6 @@ class ProgMetadataTests(unittest.TestCase):
         self.assertIsNone(corpus.prog_type_from_section("unknown/kind"))
         self.assertIsNone(corpus.prog_type_from_section(None))
 
-    def test_extract_map_defs(self) -> None:
-        source = """
-        struct {
-            __uint(type, BPF_MAP_TYPE_HASH);
-            __uint(max_entries, 16);
-        } z_hash SEC(".maps");
-        struct {
-            __uint(type, BPF_MAP_TYPE_ARRAY);
-        } a_array SEC(".maps");
-        struct plain { int x; };
-        """
-        maps = corpus.extract_map_defs(source)
-        self.assertEqual([m["name"] for m in maps], ["a_array", "z_hash"])
-        self.assertEqual(maps[0]["type"], "BPF_MAP_TYPE_ARRAY")
-        self.assertEqual(maps[1]["max_entries"], "16")
-
     def test_prog_attrs_handles_success_failure_skip_and_unpriv(self) -> None:
         source = textwrap.dedent(
             """
@@ -471,16 +455,9 @@ class ExtractProgsTests(unittest.TestCase):
             self.assertEqual(simple["expected"], "ACCEPT")
             self.assertEqual(simple["prog_type"], "BPF_PROG_TYPE_SOCKET_FILTER")
             self.assertEqual(simple["insn_cnt"], 2)
-            self.assertEqual(
-                simple["maps"],
-                [
-                    {
-                        "name": "my_map",
-                        "type": "BPF_MAP_TYPE_ARRAY",
-                        "max_entries": "4",
-                    }
-                ],
-            )
+            # the dead ``maps`` manifest field is gone (#246)
+            self.assertNotIn("maps", simple)
+            self.assertEqual(simple["fixups"], [])
             self.assertEqual(rows["failing_tc"]["expected"], "REJECT")
             self.assertEqual(rows["failing_tc"]["prog_type"], "BPF_PROG_TYPE_SCHED_CLS")
             for row in rows.values():
@@ -488,6 +465,52 @@ class ExtractProgsTests(unittest.TestCase):
                     (out / "programs" / f"{row['id']}.bin").stat().st_size,
                     row["insn_cnt"] * 8,
                 )
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def test_skips_rows_with_unresolved_relocations(self) -> None:
+        # A map reference leaves an unrelocated ld_imm64 (src_reg = 0,
+        # imm = 0) in the emitted bytecode and no .maps sidecar is written,
+        # so such a row would claim ACCEPT for a program the kernel rejects
+        # (#246).  It is dropped at the source, like gap_mine::load_selftest
+        # drops rows with fixups.
+        source = textwrap.dedent(
+            """
+            #define SEC(name) __attribute__((section(name), used))
+            #define __uint(name, val) int (*name)[val]
+            #define BPF_MAP_TYPE_ARRAY 2
+            static void *(*bpf_map_lookup_elem)(void *map, const void *key) = (void *) 1;
+            struct {
+                __uint(type, BPF_MAP_TYPE_ARRAY);
+                __uint(max_entries, 4);
+            } my_map SEC(".maps");
+            SEC("socket")
+            int lookup_socket(void *ctx) {
+                int key = 0;
+                int *v = bpf_map_lookup_elem(&my_map, &key);
+                return v ? *v : 0;
+            }
+            SEC("tc")
+            int plain_tc(void *ctx) { return 0; }
+            """
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tree = root / "tree"
+            progs = tree / "tools/testing/selftests/bpf/progs"
+            progs.mkdir(parents=True)
+            (progs / "maps.c").write_text(source)
+            out = root / "out"
+            result = corpus.extract_progs(tree, out, "clang")
+            rows = {row["name"]: row for row in result["rows"]}
+            self.assertEqual(set(rows), {"plain_tc"})
+            self.assertEqual(result["skipped"], 1)
+            self.assertEqual(rows["plain_tc"]["fixups"], [])
+            self.assertNotIn("maps", rows["plain_tc"])
+            emitted = sorted(p.name for p in (out / "programs").iterdir())
+            self.assertEqual(emitted, [f"{rows['plain_tc']['id']}.bin"])
+            self.assertFalse(
+                (out / "programs" / "progs_maps__lookup_socket.bin").exists()
+            )
 
 
 if __name__ == "__main__":

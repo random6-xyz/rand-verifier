@@ -34,7 +34,11 @@ Usage:
 
 ``--include-progs`` is opt-in: it additionally compiles
 ``progs/*.c`` with clang's BPF target and extracts every SEC() program's
-bytecode plus simple prog_type/map metadata.  Files that fail to compile
+bytecode plus simple prog_type metadata.  Programs whose ELF section still
+carries relocations (map fd loads, subprogram calls, .data references) are
+skipped: the tool never applies them and writes no ``<id>.maps`` sidecar, so
+the emitted bytecode would keep the unrelocated ``ld_imm64`` (``src_reg =
+0``) while the row still claims ``ACCEPT`` (#246).  Files that fail to compile
 (missing generated headers such as vmlinux.h, kernel-version-specific
 features) are skipped gracefully.  The default invocation still extracts
 only ``verifier/*.c`` so the pinned corpus lock stays stable.
@@ -351,13 +355,6 @@ SEC_PROG_TYPES = {
 }
 
 SEC_RE = re.compile(r'SEC\s*\(\s*"([^"]+)"\s*\)')
-MAP_DEF_RE = re.compile(
-    r"struct\s*(?:[A-Za-z_]\w*\s*)?\{(?P<body>[^{}]*)\}\s*"
-    r"(?P<name>[A-Za-z_]\w*)\s*SEC\s*\(\s*\"\.maps\"\s*\)",
-    re.S,
-)
-MAP_TYPE_RE = re.compile(r"__uint\s*\(\s*type\s*,\s*([A-Za-z0-9_]+)\s*\)")
-MAP_MAX_RE = re.compile(r"__uint\s*\(\s*max_entries\s*,\s*([^)]+?)\s*\)")
 
 
 def safe_id(text: str) -> str:
@@ -379,23 +376,6 @@ def prog_type_from_section(section: str | None) -> str | None:
         if root in SEC_PROG_TYPES:
             return SEC_PROG_TYPES[root]
     return None
-
-
-def extract_map_defs(source: str) -> list[dict[str, str]]:
-    """Extract simple ``SEC(".maps")`` declarations from a prog source."""
-    maps: list[dict[str, str]] = []
-    for match in MAP_DEF_RE.finditer(source):
-        body = match.group("body")
-        entry = {"name": match.group("name")}
-        type_match = MAP_TYPE_RE.search(body)
-        if type_match:
-            entry["type"] = type_match.group(1)
-        max_match = MAP_MAX_RE.search(body)
-        if max_match:
-            entry["max_entries"] = max_match.group(1).strip()
-        maps.append(entry)
-    maps.sort(key=lambda item: item["name"])
-    return maps
 
 
 def mask_c_literals(text: str) -> str:
@@ -755,7 +735,6 @@ def extract_progs(
         obj = Path(tmp) / "prog.o"
         for frag in files:
             source = frag.read_text(errors="replace")
-            maps = extract_map_defs(source)
             try:
                 proc = subprocess.run(
                     prog_compile_cmd(frag, tree, bpf_dir, cc, obj, sys_includes),
@@ -796,6 +775,17 @@ def extract_progs(
                 if attrs["skip"]:
                     skipped += 1
                     continue
+                # A row is only usable when its bytecode is final: the ELF
+                # relocations (map fd loads, subprogram calls, .data/.rodata
+                # references) are never applied here and no ``<id>.maps``
+                # sidecar is written, so a map-using program keeps the
+                # unrelocated ``ld_imm64`` (``src_reg = 0``) that the kernel
+                # rejects while the row claims ACCEPT (#246).  gap_mine's
+                # load_selftest drops rows with fixups and guest_replay only
+                # does so under --skip-fixups, so drop them at the source.
+                if prog["fixups"]:
+                    skipped += 1
+                    continue
                 section = attrs["section"] or prog["section"]
                 section = str(section)
                 base = f"progs_{safe_id(frag.stem)}__{safe_id(str(prog['name']))}"
@@ -819,7 +809,6 @@ def extract_progs(
                         "insn_cnt": int(prog["insn_cnt"]),
                         "fixups": prog["fixups"],
                         "section": section,
-                        "maps": maps,
                     }
                 )
     return {
