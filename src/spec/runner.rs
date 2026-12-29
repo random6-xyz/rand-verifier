@@ -2629,7 +2629,11 @@ fn unsigned_cmp_refine(d: Range2, s: Range2, cmp: Cmp) -> (Vec<Range2>, Vec<Rang
                         out.push((d.0, d.1.min(s.0 - 1)));
                     }
                     if s.1 < d.1 {
-                        out.push((s.1 + 1, d.1));
+                        // clamp to dst: when src lies entirely below
+                        // dst (s.1 < d.0) the whole dst range survives
+                        // and the interval must not be widened below
+                        // d.0 (#241)
+                        out.push(((s.1 + 1).max(d.0), d.1));
                     }
                     out
                 }
@@ -2705,7 +2709,10 @@ fn signed_cmp_refine(d: Range2, s: Range2, cmp: Cmp) -> (Vec<Range2>, Vec<Range2
                         out.push((dlo as u64, dhi.min(slo - 1) as u64));
                     }
                     if shi < dhi {
-                        out.push(((shi + 1) as u64, dhi as u64));
+                        // clamp to dst (signed view): a src interval
+                        // entirely below dst leaves the whole dst range
+                        // intact, never widening it (#241)
+                        out.push(((shi + 1).max(dlo) as u64, dhi as u64));
                     }
                     out
                 }
@@ -3505,6 +3512,45 @@ mod tests {
         // Ne against a covering range is infeasible
         let (t, _f) = unsigned_cmp_refine((5, 5), (0, 10), Cmp::Ne);
         assert!(t.is_empty());
+        // Ne with src strictly below dst: the taken branch keeps the
+        // whole dst range and must NOT be widened below d.0 (#241)
+        let (t, f) = unsigned_cmp_refine((10, 10), (0, 7), Cmp::Ne);
+        assert_eq!(t, vec![(10, 10)], "taken must stay inside dst: {t:?}");
+        assert!(f.is_empty(), "10 == [0,7] is infeasible: {f:?}");
+        // Ne with src strictly above dst: same, mirrored
+        let (t, f) = unsigned_cmp_refine((0, 7), (10, 10), Cmp::Ne);
+        assert_eq!(t, vec![(0, 7)], "taken must stay inside dst: {t:?}");
+        assert!(f.is_empty(), "7 == 10 is infeasible: {f:?}");
+        // Ne with src in the middle of dst: exclusion split, both
+        // halves inside dst
+        let (t, f) = unsigned_cmp_refine((0, 10), (5, 7), Cmp::Ne);
+        assert_eq!(t, vec![(0, 4), (8, 10)]);
+        assert_eq!(f, vec![(5, 7)]);
+        // Ne with a partially overlapping src: only the non-overlapping
+        // tail of dst survives
+        let (t, _f) = unsigned_cmp_refine((0, 10), (8, 20), Cmp::Ne);
+        assert_eq!(t, vec![(0, 7)]);
+        // invariant: every Ne-taken interval is a subset of dst
+        for d in [(0, 0), (0, 10), (10, 10), (5, 9)] {
+            for src in [(0, 0), (0, 7), (5, 5), (5, 7), (8, 20), (10, 10), (11, 12)] {
+                for (lo, hi) in unsigned_cmp_refine(d, src, Cmp::Ne).0 {
+                    assert!(
+                        lo <= hi,
+                        "inverted interval {:?} for {:?} vs {:?}",
+                        (lo, hi),
+                        d,
+                        src
+                    );
+                    assert!(
+                        d.0 <= lo && hi <= d.1,
+                        "Ne taken {:?} escapes dst {:?} (src {:?})",
+                        (lo, hi),
+                        d,
+                        src
+                    );
+                }
+            }
+        }
     }
 
     /// The signed refinement compares in the i64 domain, including
@@ -3530,6 +3576,99 @@ mod tests {
         // boundary: -1 jsgt 0 is never taken
         let (t, _f) = signed_cmp_refine((e, e), (0, 0), Cmp::Gt);
         assert!(t.is_empty());
+        // signed Ne with src below dst: the taken branch keeps the
+        // whole dst range instead of widening below dlo (#241)
+        let (t, f) = signed_cmp_refine((10, 10), (0, 7), Cmp::Ne);
+        assert_eq!(t, vec![(10, 10)], "taken must stay inside dst: {t:?}");
+        assert!(f.is_empty());
+        // signed Ne with a negative src below a positive dst
+        let (t, _f) = signed_cmp_refine((10, 10), (neg, e), Cmp::Ne);
+        assert_eq!(t, vec![(10, 10)], "taken must stay inside dst: {t:?}");
+        // invariant: signed Ne-taken intervals stay inside dst
+        for d in [(0u64, 0u64), (0, 10), (10, 10), (5, 9), (e, e)] {
+            for src in [
+                (0u64, 0u64),
+                (0, 7),
+                (5, 5),
+                (5, 7),
+                (8, 20),
+                (10, 10),
+                (neg, e),
+            ] {
+                for (lo, hi) in signed_cmp_refine(d, src, Cmp::Ne).0 {
+                    assert!(
+                        lo <= hi,
+                        "inverted interval {:?} for {:?} vs {:?}",
+                        (lo, hi),
+                        d,
+                        src
+                    );
+                    assert!(
+                        d.0 <= lo && hi <= d.1,
+                        "signed Ne taken {:?} escapes dst {:?} (src {:?})",
+                        (lo, hi),
+                        d,
+                        src
+                    );
+                }
+            }
+        }
+    }
+
+    /// Regression for #241: a jne with a constant dst that lies above
+    /// the src range must not widen the dst range on the taken side,
+    /// otherwise the later jlt r2, 10 keeps a phantom taken path to
+    /// the uninitialized exit at pc 9 and the spec rejects a program
+    /// the kernel accepts.
+    #[test]
+    fn spec_jne_taken_disjoint_src_does_not_widen_dst() {
+        let insns = [
+            insn_bytes(0x71, 6, 1, 0, 0), // r6 = *(u8 *)(r1 + 0) -> [0,255]
+            insn_bytes(opcode::AND_IMM, 6, 0, 0, 7), // r6 &= 7 -> [0,7]
+            insn_bytes(opcode::MOV_IMM, 2, 0, 0, 10), // r2 = 10
+            insn_bytes(opcode::JNE, 2, 6, 2, 0), // jne r2, r6, +2 -> pc 6
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+            insn_bytes(opcode::JLT_IMM, 2, 0, 2, 10), // jlt r2, 10, +2 -> pc 9
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0), // r0 uninitialized
+        ];
+        let v = run(&insns);
+        assert!(
+            matches!(v, SpecVerdict::Accept),
+            "#241: kernel-accepted program must not be rejected: {v:?}"
+        );
+    }
+
+    /// Regression for #241, in the shape that actually exposes the
+    /// widening: scalar_with_tnum clamps lo/hi to the tnum, so a
+    /// constant dst hides the bug. Here the dst range is [10,25] with
+    /// an unknown tnum (/ 16 has no tnum rule), so the un-clamped Ne
+    /// taken interval (8, 25) really does widen the range to [8,25]
+    /// and the jlt r6, 10 at pc 8 keeps a phantom taken path to the
+    /// uninitialized exit at pc 11.
+    #[test]
+    fn spec_jne_taken_widening_exposed_with_loose_tnum() {
+        let insns = [
+            insn_bytes(0x71, 6, 1, 0, 0), // r6 = *(u8 *)(r1 + 0) -> [0,255]
+            insn_bytes(opcode::DIV_IMM, 6, 0, 0, 16), // r6 /= 16 -> [0,15]
+            insn_bytes(opcode::ADD_IMM, 6, 0, 0, 10), // r6 += 10 -> [10,25]
+            insn_bytes(0x71, 7, 1, 1, 0), // r7 = *(u8 *)(r1 + 1) -> [0,255]
+            insn_bytes(opcode::AND_IMM, 7, 0, 0, 7), // r7 &= 7 -> [0,7]
+            insn_bytes(opcode::JNE, 6, 7, 2, 0), // jne r6, r7, +2 -> pc 8 (always taken)
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+            insn_bytes(opcode::JLT_IMM, 6, 0, 2, 10), // jlt r6, 10, +2 -> pc 11 (never taken)
+            insn_bytes(opcode::MOV_IMM, 0, 0, 0, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0),
+            insn_bytes(opcode::EXIT, 0, 0, 0, 0), // r0 uninitialized
+        ];
+        let v = run(&insns);
+        assert!(
+            matches!(v, SpecVerdict::Accept),
+            "#241: kernel-accepted program must not be rejected: {v:?}"
+        );
     }
 
     /// A BPF-to-BPF call returns the callee's R0 to the caller
