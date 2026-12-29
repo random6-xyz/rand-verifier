@@ -81,6 +81,9 @@ run_one() {
     local args=("$file" --max-enum "$MAX_ENUM" --fuzz-iters "$FUZZ_ITERS" \
         --seed "$SEED" --quiet --out-dir "$OUT/findings/$name")
     if [ -n "$prog_type" ]; then args+=(--prog-type "$prog_type"); fi
+    # The selftest corpus expectation is the kernel ground truth, so selftest
+    # mode judges with the mock accepting verifier instead of the host kernel.
+    if [ "$MODE" = "selftest" ]; then args+=(--assume-accept); fi
     "$GAP_FIND" "${args[@]}" "${EXTRA[@]}" || true
 }
 
@@ -98,6 +101,11 @@ for line in (root / "manifest.jsonl").read_text().splitlines():
         continue
     row = json.loads(line)
     if row.get("expected") not in ("ACCEPT", "VERBOSE_ACCEPT"):
+        continue
+    # Rows with fixups keep unresolved relocations (map fd 0), so replaying
+    # them raw makes the kernel reject them; gap_mine::load_selftest skips
+    # exactly these rows too.
+    if row.get("fixups") or []:
         continue
     prog = root / "programs" / f"{row['id']}.bin"
     if prog.exists():
